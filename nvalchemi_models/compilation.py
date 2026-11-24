@@ -1,0 +1,1068 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Compile complete caller-owned numerical calculations with live state."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx import GraphModule, Node
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import (
+    DimDynamic,
+    ShapeEnv,
+    StatelessSymbolicContext,
+)
+
+from nvalchemi_models._runtime.compilation_context import capture_derivative_route
+from nvalchemi_models._runtime.compile import create_compiled_runner
+from nvalchemi_models.execution import (
+    DerivativeSupport,
+    TransformSupport,
+    _prepared_executions,
+    _state_signature,
+    _validate_prepared_operations,
+    _validate_request_report,
+)
+
+__all__ = ("compile_calculation",)
+
+
+@dataclass(frozen=True)
+class _ShapeGuard:
+    """Bind one symbolic metadata predicate to the input metadata that controls it.
+
+    Attributes
+    ----------
+    expression : Any
+        SymPy-compatible predicate recorded by Torch's ``ShapeEnv``.
+    bindings : tuple
+        Symbol-to-input name, metadata property, and axis locations used to
+        evaluate ``expression`` for each invocation.
+    expected : bool
+        Truth value observed for the example inputs used to trace this variant.
+    """
+
+    expression: Any
+    bindings: tuple[tuple[Any, str, str, int], ...]
+    expected: bool
+
+
+def _attribute(root: nn.Module, target: str) -> Any:
+    """Resolve an FX ``get_attr`` target through nested module attributes."""
+    value: Any = root
+    for name in target.split("."):
+        value = getattr(value, name)
+    return value
+
+
+def _participants(calculation: nn.Module) -> tuple[tuple[DerivativeSupport, TransformSupport], ...]:
+    """Collect and validate execution declarations for modules with a ModelSpec.
+
+    Parameters
+    ----------
+    calculation : torch.nn.Module
+        Complete module tree whose numerical route will be traced.
+
+    Returns
+    -------
+    tuple of (DerivativeSupport, TransformSupport)
+        Declarations found on modules that expose a ``ModelSpec``. Modules may
+        share the same spec object; one declaration pair for that spec object is
+        sufficient for modules that omit the pair.
+
+    Raises
+    ------
+    TypeError
+        If a unique spec object has no declaration pair, or a present pair uses
+        values other than the public support record types.
+    """
+    declarations: list[tuple[DerivativeSupport, TransformSupport]] = []
+    declared_specs: set[int] = set()
+    missing: dict[int, tuple[str, ...]] = {}
+    for name, module in calculation.named_modules(remove_duplicate=False):
+        spec = getattr(module, "spec", None)
+        if spec is None:
+            continue
+        derivatives = getattr(module, "canonical_derivatives", None)
+        transforms = getattr(module, "canonical_transforms", None)
+        missing_fields = tuple(
+            field
+            for field, value in (
+                ("canonical_derivatives", derivatives),
+                ("canonical_transforms", transforms),
+            )
+            if value is None
+        )
+        identity = id(spec)
+        if missing_fields:
+            missing.setdefault(identity, (name or "<calculation>", *missing_fields))
+            continue
+        if not isinstance(derivatives, DerivativeSupport) or not isinstance(
+            transforms, TransformSupport
+        ):
+            raise TypeError(
+                "modules with a ModelSpec must declare canonical_derivatives and "
+                "canonical_transforms using the public support records"
+            )
+        declarations.append((derivatives, transforms))
+        declared_specs.add(identity)
+    for identity, fields in missing.items():
+        if identity not in declared_specs:
+            path, *properties = fields
+            raise TypeError(
+                f"{path} is missing required execution declarations: {', '.join(properties)}"
+            )
+    return tuple(declarations)
+
+
+def _validate_prepared_associations(calculation: nn.Module) -> tuple[Any, ...]:
+    """Validate and snapshot prepared callables stored on a calculation module.
+
+    Parameters
+    ----------
+    calculation : torch.nn.Module
+        Caller-owned calculation whose registered tree supplies canonical model
+        associations for any prepared callables it retains.
+
+    Returns
+    -------
+    tuple
+        Distinct prepared callables found on the calculation tree, in traversal
+        order.
+
+    Raises
+    ------
+    ValueError
+        If a prepared callable's canonical model is not registered on the
+        calculation.
+    TypeError
+        If a prepared callable declares an invalid support report.
+
+    Notes
+    -----
+    A prepared callable's associated model must be registered on the caller-owned
+    calculation. Ordinary specialized calculations retain their source association
+    and therefore remain subject to that registered source's compiler guards.
+    Generated specialized convenience calculations use a shallow private binding
+    to their already-owned snapshot and register that same snapshot. Specialized
+    state is validated independently across tracing and replay.
+    """
+    registered = {id(module) for module in calculation.modules()}
+    prepared = _prepared_executions(calculation)
+    _validate_prepared_operations(prepared)
+    for execution in prepared:
+        execution._validate_current_state()
+        canonical = execution._canonical_model
+        if id(canonical) not in registered:
+            raise ValueError(
+                "prepared execution must be associated with a model registered on "
+                "the caller-owned calculation"
+            )
+        _validate_request_report(
+            None,
+            execution.spec,
+            execution._report,
+            require_compilation=True,
+        )
+    return prepared
+
+
+def _state_names_and_values(
+    module: nn.Module,
+) -> tuple[tuple[str, ...], tuple[torch.Tensor, ...], dict[int, int]]:
+    """Return registered state names, identity-deduplicated tensors, and indices.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        Module whose parameters and buffers are lifted into a graph.
+
+    Returns
+    -------
+    names : tuple of str
+        First registered name for each state tensor identity.
+    values : tuple of torch.Tensor
+        Live tensors in the same order as ``names``.
+    indices : dict of int to int
+        Map from each tensor identity to its deduplicated state index.
+
+    Notes
+    -----
+    Aliased parameters and buffers share one returned tensor index, while all
+    registrations remain available to the caller for alias rediscovery.
+    """
+    names: list[str] = []
+    values: list[torch.Tensor] = []
+    indices: dict[int, int] = {}
+    for name, tensor in list(module.named_parameters(remove_duplicate=False)) + list(
+        module.named_buffers(remove_duplicate=False)
+    ):
+        index = indices.get(id(tensor))
+        if index is None:
+            index = len(values)
+            indices[id(tensor)] = index
+            names.append(name)
+            values.append(tensor)
+    return tuple(names), tuple(values), indices
+
+
+def _registered_state_identity(module: nn.Module) -> tuple[tuple[str, str, int], ...]:
+    """Record every parameter and buffer registration without deduplicating aliases."""
+    return tuple(
+        (kind, name, id(tensor))
+        for kind, values in (
+            ("parameter", module.named_parameters(remove_duplicate=False)),
+            ("buffer", module.named_buffers(remove_duplicate=False)),
+        )
+        for name, tensor in values
+    )
+
+
+def _storage_identity(tensor: torch.Tensor) -> tuple[Any, ...] | None:
+    """Identify a storage allocation without conflating independent empty tensors."""
+    try:
+        storage = tensor.untyped_storage()
+        use_storage_handle = storage.nbytes() == 0 or tensor.device.type == "meta"
+        return (
+            tensor.device,
+            use_storage_handle,
+            storage._cdata if use_storage_handle else storage.data_ptr(),
+        )
+    except RuntimeError:
+        return None
+
+
+def _same_storage(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Report whether two tensors share storage on the same device."""
+    identity = _storage_identity(left)
+    return identity is not None and identity == _storage_identity(right)
+
+
+def _validate_input_aliases(
+    batch: Mapping[str, torch.Tensor], state_owners: tuple[nn.Module, ...]
+) -> None:
+    """Reject distinct inputs sharing storage and inputs aliasing registered state."""
+    state_storage = {
+        _storage_identity(tensor)
+        for owner in state_owners
+        for tensor in _state_names_and_values(owner)[1]
+    }
+    state_storage.discard(None)
+    inputs: dict[tuple[Any, ...], str] = {}
+    seen: set[int] = set()
+    for name, value in sorted(batch.items()):
+        if id(value) in seen:
+            continue
+        storage = _storage_identity(value)
+        if storage in state_storage:
+            raise ValueError(f"input {name!r} shares storage with registered model state")
+        if storage is not None:
+            if storage in inputs:
+                raise ValueError(
+                    f"distinct inputs {inputs[storage]!r} and {name!r} share storage; "
+                    "use independent tensors or repeat the same tensor object"
+                )
+            inputs[storage] = name
+        seen.add(id(value))
+
+
+def _copy_trace_state(roots: tuple[nn.Module, ...], memo: dict[int, Any]) -> None:
+    """Seed deepcopy with isolated registered tensors preserving storage and layout.
+
+    Each strided allocation is cloned once. Distinct storage handles retain
+    their sizes as views of that backing copy, and tensors retain their dtype,
+    shape, strides, offset, and gradient requirement. Memoizing tensor objects
+    preserves tied registrations and keeps prepared call targets and bound
+    operations attached to the same copied state.
+    """
+    tensors: dict[int, torch.Tensor] = {}
+    for root in roots:
+        for tensor in _state_names_and_values(root)[1]:
+            if id(tensor) not in memo and tensor.layout == torch.strided:
+                tensors[id(tensor)] = tensor
+    sources: dict[tuple[Any, ...] | None, Any] = {}
+    for tensor in tensors.values():
+        storage = tensor.untyped_storage()
+        key = _storage_identity(tensor)
+        if key not in sources or storage.nbytes() > sources[key].nbytes():
+            sources[key] = storage
+    storages = {key: storage.clone() for key, storage in sources.items()}
+    handles: dict[int, Any] = {}
+    for tensor in tensors.values():
+        storage = tensor.untyped_storage()
+        key = _storage_identity(tensor)
+        if storage._cdata not in handles:
+            backing = storages[key]
+            handles[storage._cdata] = (
+                backing if storage._cdata == sources[key]._cdata else backing[: storage.nbytes()]
+            )
+        value = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+            handles[storage._cdata], tensor.storage_offset(), tensor.shape, tensor.stride()
+        )
+        if tensor.is_conj():
+            value = value.conj()
+        if tensor.is_neg():
+            value = torch._neg_view(value)
+        if isinstance(tensor, nn.Parameter):
+            value = nn.Parameter(value, requires_grad=tensor.requires_grad)
+        else:
+            value.requires_grad_(tensor.requires_grad)
+        memo[id(tensor)] = value
+
+
+def _check_unregistered_tensor_aliases(calculation: nn.Module) -> None:
+    """Reject trainable unregistered tensors and cached aliases of registered state.
+
+    Parameters
+    ----------
+    calculation : torch.nn.Module
+        Complete module tree whose attributes will be inspected.
+
+    Raises
+    ------
+    ValueError
+        If a trainable tensor is unregistered or an attribute caches a view or
+        detached alias of registered state.
+
+    Notes
+    -----
+    The scan visits ordinary attributes and supported mapping/sequence
+    containers. It ignores PyTorch registration and hook bookkeeping.
+    """
+    _, registered, registered_ids = _state_names_and_values(calculation)
+    known_ids = set(registered_ids)
+    seen: set[int] = set()
+    ignored = {
+        "_parameters",
+        "_buffers",
+        "_modules",
+        "_non_persistent_buffers_set",
+        "_backward_hooks",
+        "_backward_pre_hooks",
+        "_is_full_backward_hook",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_hooks_always_called",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "_state_dict_hooks",
+        "_load_state_dict_pre_hooks",
+        "_load_state_dict_post_hooks",
+        "_compiled_call_impl",
+        "training",
+    }
+
+    def visit(value: Any) -> None:
+        """Validate one tensor leaf and recurse through supported containers."""
+        identity = id(value)
+        if identity in seen:
+            return
+        seen.add(identity)
+        if isinstance(value, torch.Tensor):
+            if identity in known_ids:
+                return
+            if value.requires_grad:
+                raise ValueError(
+                    "calculation contains trainable tensor state that is not registered "
+                    "on the calculation module"
+                )
+            if any(_same_storage(value, tensor) for tensor in registered):
+                raise ValueError(
+                    "calculation caches a view or detached alias of registered state; "
+                    "recompute it inside forward"
+                )
+            return
+        if isinstance(value, Mapping):
+            for nested in value.values():
+                visit(nested)
+        elif isinstance(value, (tuple, list, set, frozenset)):
+            for nested in value:
+                visit(nested)
+
+    for _, module in calculation.named_modules(remove_duplicate=False):
+        for name, value in vars(module).items():
+            if name not in ignored:
+                visit(value)
+
+
+def _lift_state(graph: GraphModule, trace_module: nn.Module) -> tuple[GraphModule, tuple[int, ...]]:
+    """Replace traced registered-state attributes with live graph arguments.
+
+    Parameters
+    ----------
+    graph : torch.fx.GraphModule
+        Symbolic graph traced from the private module copy.
+    trace_module : torch.nn.Module
+        Copy whose registered tensors supplied FX ``get_attr`` nodes.
+
+    Returns
+    -------
+    graph : torch.fx.GraphModule
+        Graph with state reads replaced by live-state placeholders.
+    state_indices : tuple of int
+        Identity-deduplicated state indices consumed by the rewritten graph.
+
+    Raises
+    ------
+    ValueError
+        If the graph captures a view, detached alias, or unregistered trainable
+        tensor rather than reading registered state directly.
+
+    Notes
+    -----
+    Traced attributes no longer used after lifting are removed so compiled
+    variants do not retain private tensor copies.
+    """
+    _, state, state_indices = _state_names_and_values(trace_module)
+    used: list[int] = []
+    placeholder_by_index: dict[int, Node] = {}
+    graph_nodes = list(graph.graph.nodes)
+    lifted_targets: set[str] = set()
+    last_placeholder = next(node for node in graph_nodes if node.op == "placeholder")
+    # All input placeholders precede computation; state placeholders are inserted
+    # after the final one to retain the traced function's positional signature.
+    for node in graph_nodes:
+        if node.op != "placeholder":
+            break
+        last_placeholder = node
+    for node in graph_nodes:
+        if node.op != "get_attr":
+            continue
+        value = _attribute(graph, str(node.target))
+        index = state_indices.get(id(value))
+        if index is None:
+            aliases = (
+                [
+                    candidate
+                    for candidate, tensor in enumerate(state)
+                    if _same_storage(value, tensor)
+                ]
+                if isinstance(value, torch.Tensor)
+                else []
+            )
+            if aliases:
+                raise ValueError(
+                    "calculation captures a view or detached alias of registered state; "
+                    "recompute it inside forward"
+                )
+            if isinstance(value, torch.Tensor) and value.requires_grad:
+                raise ValueError(
+                    "calculation captures trainable tensor state that is not registered "
+                    "on the calculation module"
+                )
+            continue
+        if index not in placeholder_by_index:
+            with graph.graph.inserting_after(last_placeholder):
+                placeholder = graph.graph.placeholder(f"live_state_{index}")
+            placeholder.meta.update(node.meta)
+            placeholder_by_index[index] = placeholder
+            used.append(index)
+            last_placeholder = placeholder
+        lifted_targets.add(str(node.target))
+        node.replace_all_uses_with(placeholder_by_index[index])
+        graph.graph.erase_node(node)
+
+    live_targets = {str(node.target) for node in graph.graph.nodes if node.op == "get_attr"}
+    for target in lifted_targets - live_targets:
+        parent: nn.Module = graph
+        path = target.split(".")
+        for name in path[:-1]:
+            parent = getattr(parent, name)
+        name = path[-1]
+        if name in parent._parameters:
+            del parent._parameters[name]
+        elif name in parent._buffers:
+            del parent._buffers[name]
+        elif name in parent._modules:
+            del parent._modules[name]
+        elif hasattr(parent, name):
+            delattr(parent, name)
+
+    state_index_for_inputs = tuple(used)
+    graph.graph.lint()
+    graph.recompile()
+    return graph, state_index_for_inputs
+
+
+def _has_mutable_state_write(graph: GraphModule) -> bool:
+    """Detect FX writes to lifted state or tensor attributes retained as constants.
+
+    Parameters
+    ----------
+    graph : torch.fx.GraphModule
+        Rewritten graph with registered state represented by placeholders.
+
+    Returns
+    -------
+    bool
+        Whether a schema-marked mutable operator writes to a live-state
+        placeholder, tensor-valued ``get_attr`` root, or a value whose FX
+        metadata aliases one. Input and scratch tensors remain eligible for
+        in-place operations.
+    """
+    state_placeholders = {
+        node
+        for node in graph.graph.nodes
+        if node.op == "placeholder" and str(node.target).startswith("live_state_")
+    }
+    tensor_attributes = {
+        node
+        for node in graph.graph.nodes
+        if node.op == "get_attr"
+        and (
+            isinstance(node.meta.get("val"), torch.Tensor)
+            or isinstance(_attribute(graph, str(node.target)), torch.Tensor)
+        )
+    }
+    protected_roots = state_placeholders | tensor_attributes
+    if not protected_roots:
+        return False
+
+    state_values = tuple(
+        value
+        for node in protected_roots
+        for value in (
+            node.meta.get("val"),
+            _attribute(graph, str(node.target)) if node.op == "get_attr" else None,
+        )
+        if isinstance(value, torch.Tensor)
+    )
+
+    def references_state(value: Any) -> bool:
+        """Check nested FX arguments and aliases against protected state roots."""
+        if isinstance(value, Node):
+            if value in protected_roots:
+                return True
+            candidate = value.meta.get("val")
+            if not isinstance(candidate, torch.Tensor):
+                return False
+            for state_value in state_values:
+                if not isinstance(state_value, torch.Tensor):
+                    continue
+                try:
+                    if torch._C._is_alias_of(candidate, state_value):
+                        return True
+                except RuntimeError:
+                    continue
+            return False
+        if isinstance(value, Mapping):
+            return any(
+                references_state(key) or references_state(nested) for key, nested in value.items()
+            )
+        if isinstance(value, (tuple, list, set, frozenset)):
+            return any(references_state(nested) for nested in value)
+        return False
+
+    for node in graph.graph.nodes:
+        if node.op != "call_function":
+            continue
+        schema = getattr(node.target, "_schema", None)
+        if schema is None or not schema.is_mutable:
+            continue
+        write_arguments = {
+            index
+            for index, argument in enumerate(schema.arguments)
+            if argument.alias_info is not None and argument.alias_info.is_write
+        }
+        for index in write_arguments:
+            argument_name = schema.arguments[index].name
+            mutated = node.args[index] if index < len(node.args) else node.kwargs.get(argument_name)
+            if references_state(mutated):
+                return True
+    return False
+
+
+def _input_shape_symbols(
+    keys: tuple[str, ...], fake_values: tuple[torch.Tensor, ...]
+) -> dict[Any, tuple[str, str, int]]:
+    """Map symbolic input dimensions and strides to observable batch metadata.
+
+    Parameters
+    ----------
+    keys : tuple of str
+        Sorted input names corresponding positionally to ``fake_values``.
+    fake_values : tuple of torch.Tensor
+        FX fake inputs whose symbolic shape or stride values need bindings.
+
+    Returns
+    -------
+    dict
+        Symbolic expressions mapped to the concrete input name, metadata kind
+        (``"shape"`` or ``"stride"``), and axis index.
+    """
+    symbol_locations: dict[Any, tuple[str, str, int]] = {}
+    for name, value in zip(keys, fake_values, strict=True):
+        for property_name, dimensions in (("shape", value.shape), ("stride", value.stride())):
+            for axis, dimension in enumerate(dimensions):
+                expression = getattr(getattr(dimension, "node", None), "expr", None)
+                if getattr(expression, "is_Symbol", False):
+                    symbol_locations.setdefault(expression, (name, property_name, axis))
+    return symbol_locations
+
+
+def _shape_guards(
+    shape_env: ShapeEnv,
+    symbol_locations: Mapping[Any, tuple[str, str, int]],
+    example_batch: Mapping[str, torch.Tensor],
+) -> tuple[_ShapeGuard, ...]:
+    """Capture evaluable Torch shape guards using input shape or stride bindings.
+
+    Parameters
+    ----------
+    shape_env : ShapeEnv
+        Symbolic environment populated by FX tracing.
+    symbol_locations : mapping
+        Mapping from each symbolic expression to an input name, ``"shape"`` or
+        ``"stride"``, and dimension index.
+    example_batch : mapping of str to torch.Tensor
+        Example tensors used to evaluate each guard's expected truth value.
+
+    Returns
+    -------
+    tuple of _ShapeGuard
+        Predicates and input-metadata bindings checked on each invocation.
+
+    Raises
+    ------
+    ValueError
+        If a guard depends on a symbol without an observable tensor-metadata
+        source or cannot be evaluated.
+    """
+    result: list[_ShapeGuard] = []
+    for guard in shape_env.guards:
+        bindings: list[tuple[Any, str, str, int]] = []
+        substitutions: dict[Any, int] = {}
+        for symbol in guard.expr.free_symbols:
+            location = symbol_locations.get(symbol)
+            if location is None:
+                raise ValueError(
+                    "compiled calculation produced a symbolic metadata guard that "
+                    "cannot be checked against tensor inputs"
+                )
+            name, property_name, axis = location
+            bindings.append((symbol, name, property_name, axis))
+            tensor = example_batch[name]
+            metadata = tensor.shape if property_name == "shape" else tensor.stride()
+            substitutions[symbol] = int(metadata[axis])
+        try:
+            expected = bool(guard.expr.subs(substitutions))
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError(
+                "compiled calculation produced a shape guard that cannot be evaluated"
+            ) from error
+        result.append(_ShapeGuard(guard.expr, tuple(bindings), expected))
+    return tuple(result)
+
+
+def _shape_guards_match(guards: tuple[_ShapeGuard, ...], batch: Mapping[str, torch.Tensor]) -> bool:
+    """Check whether a batch satisfies every symbolic metadata guard.
+
+    Parameters
+    ----------
+    guards : tuple of _ShapeGuard
+        Predicates recorded for one traced variant.
+    batch : mapping of str to torch.Tensor
+        Candidate inputs supplying the current sizes and strides.
+
+    Returns
+    -------
+    bool
+        Whether every bound predicate retains its traced truth value.
+    """
+    for guard in guards:
+        substitutions = {
+            symbol: int(
+                batch[name].shape[axis] if property_name == "shape" else batch[name].stride()[axis]
+            )
+            for symbol, name, property_name, axis in guard.bindings
+        }
+        try:
+            observed = bool(guard.expression.subs(substitutions))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        if observed != guard.expected:
+            return False
+    return True
+
+
+def _variant_key(batch: Mapping[str, torch.Tensor]) -> tuple[Any, ...]:
+    """Key a compiled variant by tensor structure and layout metadata.
+
+    Parameters
+    ----------
+    batch : mapping of str to torch.Tensor
+        Tensor mapping whose structural variant is selected.
+
+    Returns
+    -------
+    tuple
+        Sorted names, dtypes, devices, layouts, ranks, input gradient requirements,
+        structural size/stride facts, strided storage offsets, and same-object
+        input equivalence labels in sorted name order.
+
+    Notes
+    -----
+    Symbolic sizes and strides remain eligible for same-graph replay; singleton
+    dimensions, nonpositive strides, and storage offsets distinguish layouts
+    that affect tracing or address semantics.
+    """
+    identities: dict[int, int] = {}
+    identity_pattern = tuple(
+        identities.setdefault(id(batch[name]), len(identities)) for name in sorted(batch)
+    )
+    metadata = tuple(
+        (
+            name,
+            tensor.dtype,
+            tensor.device,
+            tensor.layout,
+            tensor.ndim,
+            tensor.requires_grad,
+            tuple((axis, size) for axis, size in enumerate(tensor.shape) if size <= 1),
+            (
+                tuple((axis, stride) for axis, stride in enumerate(tensor.stride()) if stride <= 1),
+                tensor.storage_offset(),
+            )
+            if tensor.layout == torch.strided
+            else None,
+        )
+        for name, tensor in sorted(batch.items())
+    )
+    return metadata, identity_pattern
+
+
+def _trace_variant(
+    calculation: nn.Module,
+    example_batch: Mapping[str, torch.Tensor],
+    participants: tuple[tuple[DerivativeSupport, TransformSupport], ...],
+    requested_fullgraph: bool,
+) -> tuple[Callable[..., Any], tuple[str, ...], tuple[int, ...], bool, tuple[_ShapeGuard, ...]]:
+    """Symbolically capture, validate, and compile one tensor-key variant.
+
+    Parameters
+    ----------
+    calculation : torch.nn.Module
+        Complete numerical module to trace and compile.
+    example_batch : mapping of str to torch.Tensor
+        Tensor example for the requested input-key variant.
+    participants : tuple of (DerivativeSupport, TransformSupport)
+        Declarations used to validate the route and required graph mode.
+    requested_fullgraph : bool
+        Whether the caller additionally requires a single compiled graph.
+
+    Returns
+    -------
+    runner : callable
+        Backend callable accepting input tensors followed by live state tensors.
+    keys : tuple of str
+        Input names in the positional order used by the runner.
+    state_inputs : tuple of int
+        Identity-deduplicated current model-state indices consumed by the graph.
+    derivative_route : bool
+        Whether tracing entered an energy-derived output route.
+    shape_guards : tuple of _ShapeGuard
+        Observable size/stride predicates required for this variant.
+
+    Raises
+    ------
+    TypeError
+        If the input mapping violates the tensor-only batch contract.
+    ValueError
+        If state is hidden or mutated, metadata guards cannot be observed, or a
+        participating route lacks required support declarations.
+
+    Notes
+    -----
+    The trace runs on a private module copy and lifts registered state to live
+    arguments before backend compilation. Prepared call targets and their
+    operation bindings are copied through the same memo, isolating specialized
+    snapshots during tracing while keeping bound operations attached to the
+    copied target. Registered copied state is lifted into inputs. Hidden specialized
+    tensors used by caller-authored calculations remain independent frozen graph
+    constants; unused copied state is not retained.
+    """
+    keys = tuple(sorted(example_batch))
+    _validate_batch(example_batch)
+    if not keys:
+        raise ValueError("example_batch must contain at least one tensor")
+    immutable_declarations = {
+        id(value): value
+        for _, module in calculation.named_modules(remove_duplicate=False)
+        for value in (
+            getattr(module, "spec", None),
+            getattr(module, "canonical_derivatives", None),
+            getattr(module, "canonical_transforms", None),
+        )
+        if value is not None
+    }
+    prepared_executions = _prepared_executions(calculation)
+    _validate_prepared_operations(prepared_executions)
+    for execution in prepared_executions:
+        execution._validate_current_state()
+    _copy_trace_state(
+        (calculation, *(execution._call_model for execution in prepared_executions)),
+        immutable_declarations,
+    )
+    trace_module = copy.deepcopy(calculation, immutable_declarations)
+    original_trace_state = _registered_state_identity(trace_module)
+    original_trace_signature = _state_signature(trace_module)
+    trace_executions = _prepared_executions(trace_module)
+    trace_execution_signatures = tuple(
+        _state_signature(execution._call_model) for execution in trace_executions
+    )
+    example_values = tuple(example_batch[key] for key in keys)
+    shape_env = ShapeEnv(duck_shape=False)
+    fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=shape_env)
+    fake_values = tuple(
+        fake_mode.from_tensor(
+            value,
+            symbolic_context=StatelessSymbolicContext(
+                dynamic_sizes=[DimDynamic.DYNAMIC] * value.ndim,
+                dynamic_strides=[DimDynamic.DYNAMIC] * value.ndim,
+            ),
+        )
+        for value in example_values
+    )
+    input_symbols = _input_shape_symbols(keys, fake_values)
+
+    def numerical(*values: torch.Tensor) -> Any:
+        """Invoke the trace copy with tensors in sorted input-key order."""
+        return trace_module(dict(zip(keys, values, strict=True)))
+
+    with capture_derivative_route() as route:
+        with torch.enable_grad():
+            graph = make_fx(
+                numerical,
+                tracing_mode="symbolic",
+                _allow_non_fake_inputs=True,
+                _error_on_data_dependent_ops=True,
+            )(*fake_values)
+    if _registered_state_identity(trace_module) != original_trace_state:
+        raise ValueError(
+            "compiled calculations cannot replace registered parameter or buffer state"
+        )
+    if _state_signature(trace_module) != original_trace_signature:
+        raise ValueError("compiled calculation state, structure or mode changed during tracing")
+    current_trace_executions = _prepared_executions(trace_module)
+    if tuple(map(id, current_trace_executions)) != tuple(map(id, trace_executions)):
+        raise ValueError(
+            "compiled calculation changed its prepared execution bindings during tracing"
+        )
+    for execution, signature in zip(trace_executions, trace_execution_signatures, strict=True):
+        if _state_signature(execution._call_model) != signature:
+            raise ValueError("prepared execution state, structure or mode changed during tracing")
+        execution._validate_current_state()
+    shape_guards = _shape_guards(shape_env, input_symbols, example_batch)
+    graph, state_inputs = _lift_state(graph, trace_module)
+    if _has_mutable_state_write(graph):
+        raise ValueError("compiled calculations cannot mutate registered parameter or buffer state")
+
+    derivative_route = route.used
+    for derivative_support, transform_support in participants:
+        if not transform_support.dynamic_fx or not transform_support.compilation:
+            raise ValueError("a participating model route does not support dynamic FX compilation")
+        if derivative_route and not derivative_support.input_adjoints:
+            raise ValueError("a participating model route does not support input adjoints")
+    for execution in prepared_executions:
+        _validate_request_report(
+            None,
+            execution.spec,
+            execution._report,
+            require_input_adjoints=derivative_route,
+            require_compilation=True,
+        )
+    requires_fullgraph = any(
+        transforms.fullgraph_derivatives_required
+        if derivative_route
+        else transforms.fullgraph_forward_required
+        for _, transforms in participants
+    ) or any(
+        execution.report.transforms.fullgraph_derivatives_required
+        if derivative_route
+        else execution.report.transforms.fullgraph_forward_required
+        for execution in prepared_executions
+    )
+    for execution in prepared_executions:
+        execution._validate_current_state()
+    runner = create_compiled_runner(graph, fullgraph=requested_fullgraph or requires_fullgraph)
+    return runner, keys, state_inputs, derivative_route, shape_guards
+
+
+def _validate_batch(batch: Mapping[str, torch.Tensor]) -> None:
+    """Require nonempty string keys and tensor-only values for compiled calls.
+
+    Parameters
+    ----------
+    batch : mapping of str to torch.Tensor
+        Candidate complete-calculation inputs.
+
+    Raises
+    ------
+    TypeError
+        If a key is not a nonempty string or a value is not a tensor.
+    """
+    if any(not isinstance(key, str) or not key for key in batch):
+        raise TypeError("calculation input keys must be nonempty strings")
+    if any(not isinstance(value, torch.Tensor) for value in batch.values()):
+        raise TypeError("calculation inputs must be tensors")
+
+
+def compile_calculation(
+    calculation: nn.Module,
+    example_batch: Mapping[str, torch.Tensor],
+    *,
+    fullgraph: bool = False,
+) -> Callable[[Mapping[str, torch.Tensor]], Any]:
+    """Compile a complete caller-owned calculation with live registered state.
+
+    Parameters
+    ----------
+    calculation : torch.nn.Module
+        Module whose ``forward`` maps the complete tensor batch to numerical
+        outputs. All trainable and mutable numerical state must be registered.
+    example_batch : mapping of str to torch.Tensor
+        Initial tensor inputs used for symbolic FX tracing. Its keys define the
+        first optional-input variant.
+    fullgraph : bool, default False
+        Require one compiled graph. Participating model declarations or selected
+        prepared-execution reports may require this for the active forward or
+        derivative route regardless of this argument.
+
+    Returns
+    -------
+    Callable[[Mapping[str, torch.Tensor]], Any]
+        A checked callable that reuses symbolic variants and reads current live
+        module state on each invocation.
+
+    Raises
+    ------
+    TypeError
+        If ``calculation`` is not a module, batch keys/values are unsupported,
+        or ``fullgraph`` is not boolean.
+    ValueError
+        If trainable state is unregistered, an attribute caches a view or
+        detached alias of registered state, the calculation mutates registered
+        state, distinct inputs share storage, an input shares storage with
+        registered model state, a participating route does not support canonical
+        forward execution, or a participating route does not declare dynamic
+        compilation support. Distinct registered names may refer to the same
+        tensor. These tied aliases are supported.
+    RuntimeError
+        If a later invocation observes module structure, mode, registered-state
+        identity, or tensor-metadata changes. Unlike ``make_predictor``, this
+        callable does not rebuild itself after a compatible state-tensor
+        replacement. Build a new one.
+
+    Notes
+    -----
+    Input variant selection checks same-object relationships and shape and stride
+    predicates observed during symbolic tracing. Structural variants build separate
+    graphs; matching variants reuse their graph with current registered parameters and buffers.
+    In-place numeric state updates remain live.
+    The complete calculation, including geometry construction, model execution,
+    external terms, and requested derivatives, belongs inside ``forward``.
+    Inputs are tensor-only; normalize Python batch sizing at the caller boundary.
+
+    Examples
+    --------
+    Define a complete numerical calculation as a module, then call the returned
+    runner with a compatible tensor mapping:
+
+    >>> import torch
+    >>> from torch import nn
+    >>> from nvalchemi_models.compilation import compile_calculation
+    >>> class TotalEnergy(nn.Module):
+    ...     def forward(self, batch):
+    ...         return {"energy": batch["positions"].square().sum().reshape(1, 1)}
+    >>> runner = compile_calculation(
+    ...     TotalEnergy(), {"positions": torch.zeros((2, 3))}
+    ... )
+    >>> runner({"positions": torch.ones((2, 3))})["energy"]
+    tensor([[6.]])
+
+    """
+    if not isinstance(calculation, nn.Module):
+        raise TypeError("calculation must be a torch.nn.Module")
+    if not isinstance(example_batch, Mapping):
+        raise TypeError("example_batch must be a tensor mapping")
+    _validate_batch(example_batch)
+    if not isinstance(fullgraph, bool):
+        raise TypeError("fullgraph must be boolean")
+    _check_unregistered_tensor_aliases(calculation)
+    participants = _participants(calculation)
+    if any(not derivatives.forward for derivatives, _ in participants):
+        raise ValueError("a participating model route does not support canonical forward execution")
+    prepared_executions = _validate_prepared_associations(calculation)
+    state_owners = (calculation, *(execution._call_model for execution in prepared_executions))
+    _validate_input_aliases(example_batch, state_owners)
+    specialized_signatures = tuple(
+        (execution, _state_signature(execution._call_model))
+        for execution in prepared_executions
+        if execution.report.state == "specialized"
+    )
+    expected_signature = _state_signature(calculation)
+    runners: dict[
+        tuple[Any, ...],
+        list[tuple[Callable[..., Any], tuple[str, ...], tuple[int, ...], tuple[_ShapeGuard, ...]]],
+    ] = {}
+
+    def build(
+        batch: Mapping[str, torch.Tensor],
+    ) -> tuple[Callable[..., Any], tuple[str, ...], tuple[int, ...], tuple[_ShapeGuard, ...]]:
+        """Trace and compile one variant from the supplied tensor batch."""
+        runner, keys, state_inputs, _, shape_guards = _trace_variant(
+            calculation, batch, participants, fullgraph
+        )
+        return runner, keys, state_inputs, shape_guards
+
+    initial_key = _variant_key(example_batch)
+    initial_variant = build(example_batch)
+    if any(
+        _state_signature(execution._call_model) != signature
+        for execution, signature in specialized_signatures
+    ):
+        raise RuntimeError("specialized prepared execution state changed while compiling")
+    runners[initial_key] = [initial_variant]
+
+    def run(batch: Mapping[str, torch.Tensor]) -> Any:
+        """Validate, select or build a matching variant, and replay live state."""
+        if not isinstance(batch, Mapping):
+            raise TypeError("compiled calculation input must be a tensor mapping")
+        _validate_batch(batch)
+        if _state_signature(calculation) != expected_signature:
+            raise RuntimeError(
+                "calculation state, module structure or mode changed; rebuild the compiler"
+            )
+        if any(
+            _state_signature(execution._call_model) != signature
+            for execution, signature in specialized_signatures
+        ):
+            raise RuntimeError("specialized prepared execution state changed; rebuild the compiler")
+        _validate_input_aliases(batch, state_owners)
+        key = _variant_key(batch)
+        variants = runners.setdefault(key, [])
+        variant = next(
+            (candidate for candidate in variants if _shape_guards_match(candidate[3], batch)),
+            None,
+        )
+        if variant is None:
+            variant = build(batch)
+            if not _shape_guards_match(variant[3], batch):
+                raise RuntimeError("compiled shape variant does not match its example inputs")
+            variants.append(variant)
+        runner, keys, state_inputs, _ = variant
+        if set(batch) != set(keys):
+            raise ValueError("compiled calculation input keys differ from the selected variant")
+        values = tuple(batch[name] for name in keys)
+        _, live_state, _ = _state_names_and_values(calculation)
+        return runner(*values, *(live_state[index] for index in state_inputs))
+
+    return run

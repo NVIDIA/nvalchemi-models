@@ -1,0 +1,23 @@
+[project]
+name = "nvalchemi-models-benchmark-mace"
+version = "0.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "cuequivariance==0.11.1",
+    "e3nn==0.4.4",
+    "mace-torch==0.3.16",
+    "pydantic>=2.13.4",
+    "safetensors>=0.8.0",
+    "torch==2.13.0",
+]
+
+[tool.uv]
+exclude-dependencies = ["python-hostlist"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "model": "sevennet-0-2024-07",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://raw.githubusercontent.com/MDIL-SNU/SevenNet/8d9905cc4f4b7ca93be02b37a263785add53c759/sevenn/pretrained_potentials/SevenNet_0__11Jul2024/checkpoint_sevennet_0.pth",
+        "sha256": "7052cb42b7b3be42b40b97fa0d21077a48c54b5548948fc4dcf346629f813c36",
+        "filename": "checkpoint_sevennet_0.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-l3i5",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://raw.githubusercontent.com/MDIL-SNU/SevenNet/8d9905cc4f4b7ca93be02b37a263785add53c759/sevenn/pretrained_potentials/SevenNet_l3i5/checkpoint_l3i5.pth",
+        "sha256": "a7ff190d41efe5b8317a03d20a468e4036a1a3e64e0b14fdbab64ac3f4bfc09d",
+        "filename": "checkpoint_l3i5.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-omat",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.11.0.cp/checkpoint_sevennet_omat.pth",
+        "sha256": "52d7111451a39e6d66b1f4c85cb7cb240dbda48e7bb7341b834ffa0cd8bdc29a",
+        "filename": "checkpoint_sevennet_omat.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-nano-4.5",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.13.1.cp/checkpoint_7net_nano_4.5.pth",
+        "sha256": "91701b8949d95f51b7652492b5da9228c1a48a9af63840046ca9709b9653c63d",
+        "filename": "checkpoint_7net_nano_4.5.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-nano-5.0",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.13.1.cp/checkpoint_7net_nano_5.0.pth",
+        "sha256": "2d13ff210e8201380646e254ad3587b4e03b13b335c7a54c7a84117d339081d0",
+        "filename": "checkpoint_7net_nano_5.0.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-nano-5.5",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.13.1.cp/checkpoint_7net_nano_5.5.pth",
+        "sha256": "17ad9486f2484c17ab3154798c9284e587823661cc16440944034c9d15af4f3e",
+        "filename": "checkpoint_7net_nano_5.5.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-nano-6.0",
+      "family": "sevennet",
+      "task": null,
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.13.1.cp/checkpoint_7net_nano_6.0.pth",
+        "sha256": "f53132f0847aaeba40be9e2e92440ac17d169366b92c8f23edfafbd92e166b39",
+        "filename": "checkpoint_7net_nano_6.0.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-mf-ompa",
+      "family": "sevennet",
+      "task": "mpa",
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.11.0.cp/checkpoint_sevennet_mf_ompa.pth",
+        "sha256": "7b7c97509f063cc49bcd4ce9205524a8ac937cbbbc453026eac14b8f4f1f91c8",
+        "filename": "checkpoint_sevennet_mf_ompa.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-omni",
+      "family": "sevennet",
+      "task": "mpa",
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.12.0.cp/checkpoint_sevennet_omni.pth",
+        "sha256": "ca81bd3aac9fc2696c93dd386615f5a0fe41b92ab9ed7f69fa9526baaa9bab64",
+        "filename": "checkpoint_sevennet_omni.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-omni-i8",
+      "family": "sevennet",
+      "task": "mpa",
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.12.1.cp/checkpoint_sevennet_omni_i8.pth",
+        "sha256": "77bf2b7a5d7ab9e06dffda9cc4e19b0c397613cd89b5417381aa4efcc52b6e26",
+        "filename": "checkpoint_sevennet_omni_i8.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "sevennet-omni-i12",
+      "family": "sevennet",
+      "task": "mpa",
+      "source": {
+        "url": "https://github.com/MDIL-SNU/SevenNet/releases/download/v0.12.1.cp/checkpoint_sevennet_omni_i12.pth",
+        "sha256": "771543388f360d2762e09f62de685bfb85e9f637a06575f2545f03974d6f0522",
+        "filename": "checkpoint_sevennet_omni_i12.pth"
+      },
+      "conversion": "sevennet"
+    },
+    {
+      "model": "aimnet2-wB97M-member-0",
+      "family": "aimnet2",
+      "task": null,
+      "source": {
+        "url": "https://storage.googleapis.com/aimnetcentral/aimnet2v2/AIMNet2/aimnet2_wb97m_d3_0.pt",
+        "sha256": "f0f7c054539ad3261bd36f9b11c56d12f87cb723e25bea7521755bbd3ec24e28",
+        "filename": "aimnet2_wb97m_d3_0.pt"
+      },
+      "conversion": "aimnet2"
+    },
+    {
+      "model": "mace-mpa-0",
+      "family": "mace",
+      "task": null,
+      "source": {
+        "url": "https://github.com/ACEsuit/mace-mp/releases/download/mace_mpa_0/mace-mpa-0-medium.model",
+        "sha256": "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638",
+        "filename": "mace-mpa-0-medium.model"
+      },
+      "conversion": "mace"
+    },
+    {
+      "model": "uma-s-1p2p1-omat",
+      "family": "uma",
+      "task": "omat",
+      "source": {
+        "url": null,
+        "sha256": "b2673b85037b075674c25f55c34ffe1ff1e15db924be977b10a184765df0d5ce",
+        "filename": "uma-s-1p2p1.pt"
+      },
+      "conversion": "uma"
+    },
+    {
+      "model": "uma-m-1p1-omat",
+      "family": "uma",
+      "task": "omat",
+      "source": {
+        "url": null,
+        "sha256": "c30034edbf2e127f703f814cacb632661767da99b3e71c5b2ee5290510a52d68",
+        "filename": "uma-m-1p1.pt"
+      },
+      "conversion": "uma"
+    }
+  ]
+}

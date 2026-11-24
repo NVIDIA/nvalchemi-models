@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.venvs/
+
+# Test/lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+/nvalchemi_models.coverage.xml
+htmlcov/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+.claude/
+
+# ML / local artifacts
+*.model
+*.safetensors
+!tests/data/reference/**/*.safetensors
+*.npz
+*.zarr/
+*.nsys-rep
+*.ncu-rep
+*.log
+*.whl
+
+# Generated benchmark and local experiment artifacts
+/benchmark_results/
+/converted_sevennet/
+/tools/sevennet_benchmark_environments/
+*.workers/
+*.packets/
+*.state/
+*.oracles/
+*.references/
+*.progress.jsonl
+*.prof
+*.tar
+/_md/
+/_orig/
+/outputs/
+/results.jsonl
+/verification/
+/kernelcatcher-main/
+/kernelcatcher-main.tar.gz
+/profile_nvmace_training.py
+/repro_cueq_convolution_double_backward.py
+/cursor_upstream_mace_model_conversion.md
+
+# Env / secrets
+.env
+.env.*
