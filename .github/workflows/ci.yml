@@ -1,0 +1,170 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Lint, CPU and GPU tests, with one summary status.
+
+name: "CI"
+
+on:
+  push:
+    branches:
+      - main
+      - "pull-request/[0-9]+"
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    - cron: "0 7 * * *" # Runs at 7 AM UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -e -u -o pipefail {0}
+
+# Scheduled runs do not cancel push runs, and push runs do not cancel them.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  UV_PYTHON: "3.13"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      PRE_COMMIT_HOME: /tmp/pre-commit-cache
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/setup-uv
+
+      - name: Cache pre-commit
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.PRE_COMMIT_HOME }}
+          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            pre-commit-
+
+      - name: Check the lockfile
+        run: uv lock --check
+
+      - name: Run pre-commit
+        run: uvx pre-commit run --all-files --show-diff-on-failure
+
+  test-cpu:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/setup-uv
+
+      - name: Install dependencies
+        run: |
+          uv sync --frozen --extra dev --extra cu12
+          uv pip install -r tools/bench_requirements.txt
+
+      - name: Run the CPU tests
+        run: uv run --no-sync pytest -m "not cuda and not slow" -n auto
+
+  test-gpu:
+    needs: lint
+    # Pushes to main skip GPU tests; the merge group or PR already ran them.
+    if: |
+      github.event_name == 'schedule' ||
+      github.event_name == 'merge_group' ||
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/heads/pull-request/')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Blocking: H100 (sm_90) and A100 (sm_80).
+          - gpu: h100
+            runner: linux-amd64-gpu-h100-latest-1
+            expected-gpu: "*H100*"
+            capability: "9.0"
+            cuda-extra: cu12
+            blocking: true
+          - gpu: a100
+            runner: linux-amd64-gpu-a100-latest-1
+            expected-gpu: "*A100*"
+            capability: "8.0"
+            cuda-extra: cu12
+            blocking: true
+          # Not blocking: the torch cu126 build has no sm_120 kernels.
+          - gpu: rtxpro6000
+            runner: linux-amd64-gpu-rtxpro6000-latest-1
+            expected-gpu: "*RTX PRO 6000*"
+            capability: "12.0"
+            cuda-extra: cu13
+            blocking: false
+    name: test-gpu (${{ matrix.gpu }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ !matrix.blocking }}
+    timeout-minutes: 60
+    container:
+      image: nvcr.io/nvidia/cuda:13.1.0-runtime-ubuntu24.04
+      options: --gpus all
+    env:
+      # Read by gpu_check.sh and install_env.sh.
+      EXPECTED_GPU: ${{ matrix.expected-gpu }}
+      EXPECTED_CAPABILITY: ${{ matrix.capability }}
+      CUDA_EXTRA: ${{ matrix.cuda-extra }}
+      # Scheduled runs include slow CUDA tests.
+      PYTEST_MARKERS: ${{ github.event_name == 'schedule' && 'cuda' || 'cuda and not slow' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The runtime image lacks curl and a C compiler.
+      - name: Install apt requirements
+        env:
+          DEBIAN_FRONTEND: "noninteractive"
+          TZ: "Etc/UTC"
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential
+
+      - name: Run the GPU tests
+        run: bash tools/ci/run_tests.sh
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-${{ matrix.gpu }}
+          path: report.xml
+          retention-days: 30
+          if-no-files-found: ignore
+
+  verify-status:
+    needs: [lint, test-cpu, test-gpu]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check job statuses
+        run: |
+          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
+            echo "Some jobs have failed or been cancelled!"
+            exit 1
+          fi
+          echo "All jobs have completed successfully or been skipped!"

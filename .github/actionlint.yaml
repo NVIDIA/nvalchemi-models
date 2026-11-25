@@ -1,0 +1,6 @@
+# Self-hosted runner labels from the nv-gha-runners runner groups.
+self-hosted-runner:
+  labels:
+    - linux-amd64-gpu-a100-latest-1
+    - linux-amd64-gpu-h100-latest-1
+    - linux-amd64-gpu-rtxpro6000-latest-1

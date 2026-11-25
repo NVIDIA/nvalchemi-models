@@ -850,7 +850,7 @@ def test_actual_small_cuda_uma_bound_task_and_training_derivatives_under_no_grad
 
     with monkeypatch.context() as patch:
         patch.setattr(toolkit_common, "_toolkit_inputs", unexpected_adaptation)
-        with torch.inference_mode(), pytest.raises(RuntimeError, match="use torch.no_grad\(\)"):
+        with torch.inference_mode(), pytest.raises(RuntimeError, match=r"use torch.no_grad\(\)"):
             wrapper(data)
 
     loss = actual["forces"].square().sum() + actual["stress"].square().sum()
@@ -871,7 +871,7 @@ def test_derivative_requests_reject_inference_mode_before_adaptation(
     monkeypatch.setattr(toolkit_common, "_toolkit_inputs", unexpected_adaptation)
     gradient_context = torch.enable_grad if enable_grad else torch.no_grad
     with torch.inference_mode(), gradient_context():
-        with pytest.raises(RuntimeError, match="use torch.no_grad\(\)"):
+        with pytest.raises(RuntimeError, match=r"use torch.no_grad\(\)"):
             wrapper(_toy_data(family="uma"))
 
 
