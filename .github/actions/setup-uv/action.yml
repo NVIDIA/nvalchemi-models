@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: "Set up uv"
+description: >-
+  Install the uv release that tools/ci/install_env.sh pins, from its release
+  tarball with a checksum check, so every job uses the same uv.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install uv
+      shell: bash -e -u -o pipefail {0}
+      run: |
+        eval "$(grep -E '^UV_(VERSION|SHA256)=' tools/ci/install_env.sh)"
+        uv_dir="$HOME/.uv-bin"
+        mkdir -p "$uv_dir"
+        curl -fsSL -o "$uv_dir/uv.tar.gz" \
+          "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+        echo "${UV_SHA256}  $uv_dir/uv.tar.gz" | sha256sum -c -
+        tar -xzf "$uv_dir/uv.tar.gz" -C "$uv_dir" --strip-components=1
+        echo "$uv_dir" >> "$GITHUB_PATH"
+        "$uv_dir/uv" --version
