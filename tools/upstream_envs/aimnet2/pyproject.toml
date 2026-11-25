@@ -1,0 +1,5 @@
+[project]
+name = "nvalchemi-models-benchmark-aimnet2"
+version = "0.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["aimnet==0.2.0", "safetensors>=0.8.0"]

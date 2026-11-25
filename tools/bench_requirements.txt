@@ -1,0 +1,2 @@
+# Requirements of tools/capacity/plot.py, kept out of pyproject.toml on purpose.
+matplotlib>=3.11.0
