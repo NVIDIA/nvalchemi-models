@@ -518,7 +518,9 @@ def test_geometry_derivative_requests_require_grad_context(
         from nvalchemi_models.geometry import _coo_geometry
 
         factory = _coo_geometry
-        kwargs.update(mode="positions", single_system=True, edge_derivatives=True)
+        kwargs.update(
+            mode="positions", single_system=True, edge_derivatives=True, position_cell_stress=False
+        )
     with context(), torch.set_grad_enabled(enabled):
         if forces or stress:
             message = (

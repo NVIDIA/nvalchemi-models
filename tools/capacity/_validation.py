@@ -95,7 +95,8 @@ def compare_outputs(
                     f"{name} exceeded tolerance: relative_rms={relative_rms:.9g}, "
                     f"limit={limit:.9g}, max_abs={maximum:.9g}"
                 )
-            continue
+            if "max_abs" not in tolerances[name]:
+                continue
         relative = float(tolerances[name].get("relative", 0.0))
         reference_scale = max((abs(value) for value in expected), default=0.0)
         maximum_limit = tolerances[name]["max_abs"] + relative * reference_scale

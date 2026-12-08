@@ -40,6 +40,7 @@ PUBLIC_MODULES = frozenset(
         "nvalchemi_models.models.mace.config",
         "nvalchemi_models.models.mace.model",
         "nvalchemi_models.models.mace.checkpoint",
+        "nvalchemi_models.models.mace.spec",
         "nvalchemi_models.models.sevennet",
         "nvalchemi_models.models.sevennet.config",
         "nvalchemi_models.models.sevennet.model",
@@ -134,6 +135,20 @@ def test_public_module_inventory_and_explicit_exports_are_pinned() -> None:
         module = importlib.import_module(name)
         assert isinstance(module.__all__, tuple), name
         assert all(hasattr(module, export) for export in module.__all__), name
+
+
+@pytest.mark.parametrize("name", ["backends", "kernels"])
+def test_mace_fastf32_implementation_uses_only_private_package_paths(name: str) -> None:
+    """The old package paths must not remain as compatibility shims."""
+    mace = Path(nvalchemi_models.__file__).parent / "models" / "mace"
+    assert not (mace / name).exists()
+    assert not (mace / f"{name}.py").exists()
+    assert (mace / f"_{name}" / "__init__.py").is_file()
+    private_root = f"nvalchemi_models.models.mace._{name}"
+    assert not any(
+        module == private_root or module.startswith(private_root + ".")
+        for module in _public_modules_on_disk()
+    )
 
 
 def test_root_and_models_facades_export_the_approved_types() -> None:

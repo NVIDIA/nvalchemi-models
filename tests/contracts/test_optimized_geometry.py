@@ -48,6 +48,7 @@ def _private_geometry(data, *, forces=False, stress=False, single_system=True):
         validate_inputs=False,
         single_system=single_system,
         edge_derivatives=True,
+        position_cell_stress=False,
     )
 
 
@@ -63,6 +64,7 @@ class _HookModel(_GeometryToyModel):
             validate_inputs=diagnostics,
             single_system=batch["batch_ptr"].shape[0] == 2,
             edge_derivatives=True,
+            position_cell_stress=False,
         )
 
 
@@ -85,6 +87,7 @@ def test_single_system_flag_rejects_multiple_systems_without_reading_values(devi
             validate_inputs=False,
             single_system=True,
             edge_derivatives=True,
+            position_cell_stress=False,
         )
 
 

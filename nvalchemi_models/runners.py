@@ -1643,6 +1643,15 @@ def make_predictor(
     relations may still be described by ``ModelSpec`` and consumed by raw
     calculations.
 
+    Optimized MACE requires a full reciprocal COO neighbor list on every
+    call. Each edge must have a reverse edge with a negated image shift and
+    matching multiplicity. With ``validate_inputs=False``, the caller guarantees
+    reciprocity and that indices and both signs of integer shifts fit int32.
+    Reusing the original versioned species and partition tensors keeps the
+    fixed-system fast path. Fresh metadata uses a live per-batch schedule.
+    Do not mutate the original bound tensors in place. Trusted live inputs
+    must use supported atomic numbers and valid graph indices.
+
     Parameters
     ----------
     model_or_execution : torch.nn.Module or prepared execution
@@ -1792,6 +1801,17 @@ def make_predictor(
                 auto_convert_inputs=auto_convert_inputs,
                 check_index_values=check_index_values,
             )
+        if optimized:
+            wrap = getattr(model_or_execution._call_model, "_wrap_optimized_predictor", None)
+            if wrap is not None:
+                return wrap(
+                    model_or_execution,
+                    runner,
+                    request,
+                    compile_derivatives=compile_derivatives,
+                    auto_convert_inputs=auto_convert_inputs,
+                    check_index_values=check_index_values,
+                )
         return runner
 
 

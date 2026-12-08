@@ -41,7 +41,7 @@ def test_fastf32_capacity_execution_is_an_explicit_uma_inference_variant() -> No
 
 @pytest.mark.parametrize(
     "family,implementation,mode",
-    (("mace", "native", "EFS"), ("uma", "upstream", "EFS"), ("uma", "native", "training")),
+    (("sevennet", "native", "EFS"), ("uma", "upstream", "EFS"), ("uma", "native", "training")),
 )
 def test_fastf32_capacity_rejects_unsupported_execution(
     family: str, implementation: str, mode: str
@@ -153,7 +153,7 @@ def test_fastf32_capacity_controller_uses_matching_canonical_checkpoint_referenc
         assert request.representation == "merged"
         if request.execution.variant == "fastf32":
             assert expected is canonical
-            assert tolerances == run._fastf32_tolerances(576)
+            assert tolerances == run._fastf32_tolerances(576, family="uma")
         else:
             assert expected is upstream
             if not canonical_pass:
@@ -198,7 +198,7 @@ def test_fastf32_capacity_controller_uses_matching_canonical_checkpoint_referenc
 
 
 def test_fastf32_capacity_accuracy_gate_uses_maximum_errors_without_relative_allowance() -> None:
-    tolerances = run._fastf32_tolerances(576)
+    tolerances = run._fastf32_tolerances(576, family="uma")
     reference = {"energy": [100_000.0], "forces": [1000.0], "stress": [1.0]}
     passing = {
         "energy": [100_000.0 + 576 * 4e-5],
