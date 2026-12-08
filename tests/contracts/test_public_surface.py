@@ -48,6 +48,8 @@ PUBLIC_MODULES = frozenset(
         "nvalchemi_models.models.uma.config",
         "nvalchemi_models.models.uma.model",
         "nvalchemi_models.models.uma.checkpoint",
+        "nvalchemi_models.kernels",
+        "nvalchemi_models.kernels.uma",
         "nvalchemi_models.nn",
     }
 )
@@ -86,14 +88,22 @@ PUBLIC_COMPONENT_EXPORTS = {
     "nvalchemi_models.derivatives": {"derive", "resolve_outputs"},
     "nvalchemi_models.execution": {
         "DerivativeSupport",
+        "OperationBinding",
+        "OperationCandidate",
+        "OptimizedGraphInputs",
         "TransformSupport",
         "prepare_execution",
         "validate_execution",
     },
     "nvalchemi_models.compilation": {"compile_calculation"},
     "nvalchemi_models.runners": {"make_predictor", "make_training_runner"},
-    "nvalchemi_models.inputs": {"prepare_inputs"},
-    "nvalchemi_models.models.protocols": {"NativeModel"},
+    "nvalchemi_models.inputs": {"normalize_graph_index", "prepare_inputs", "validate_graph_index"},
+    "nvalchemi_models.nn": {"FastF32Linear"},
+    "nvalchemi_models.models.protocols": {
+        "NativeModel",
+        "OptimizedFamilyExecution",
+        "OptimizedGraphInputs",
+    },
 }
 
 
@@ -185,10 +195,11 @@ def test_family_registry_exports_only_explicit_registration() -> None:
     assert callable(module.register_model_type)
 
 
-def test_nn_namespace_has_no_public_component_exports() -> None:
+def test_nn_exports_only_the_supported_fastf32_layer() -> None:
     nn = importlib.import_module("nvalchemi_models.nn")
 
-    assert nn.__all__ == ()
+    assert nn.__all__ == ("FastF32Linear",)
+    assert callable(nn.FastF32Linear.from_linear)
     assert not any(name.startswith("nvalchemi_models.nn.") for name in PUBLIC_MODULES)
 
 
@@ -222,7 +233,15 @@ def test_potential_request_accepts_iterables_and_rejects_a_bare_string() -> None
 
 
 def test_shared_model_api_exports_are_limited_to_supported_workflows() -> None:
-    for name in ("specs", "inputs", "geometry", "derivatives", "execution", "compilation"):
+    for name in (
+        "specs",
+        "inputs",
+        "geometry",
+        "derivatives",
+        "execution",
+        "compilation",
+        "models.protocols",
+    ):
         module = importlib.import_module(f"nvalchemi_models.{name}")
         assert set(module.__all__) == PUBLIC_COMPONENT_EXPORTS[module.__name__]
 

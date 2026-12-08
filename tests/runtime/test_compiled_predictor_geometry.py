@@ -14,6 +14,7 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 import nvalchemi_models.runners as runners
 from nvalchemi_models.compilation import compile_calculation
+from nvalchemi_models.derivatives import derive
 from nvalchemi_models.execution import prepare_execution
 from nvalchemi_models.geometry import coo_geometry
 from nvalchemi_models.potentials import PotentialRequest
@@ -149,6 +150,42 @@ def _batch(scenario: GraphScenario, mode: GeometryInputMode) -> dict[str, torch.
     return batch
 
 
+@pytest.mark.parametrize("forces", (False, True))
+def test_position_cell_virial_accumulates_in_fp64_before_late_scaling(forces: bool) -> None:
+    batch = {
+        "atomic_numbers": torch.ones(3, dtype=torch.int32),
+        "positions": torch.tensor([[1e8, 0.0, 0.0], [1.0, 0.0, 0.0], [-1e8, 0.0, 0.0]]),
+        "cell": torch.diag(torch.tensor([2.0, 3.0, 4.0])).unsqueeze(0),
+        "batch_idx": torch.zeros(3, dtype=torch.int32),
+        "batch_ptr": torch.tensor([0, 3], dtype=torch.int32),
+        "edge_index": torch.empty((2, 0), dtype=torch.int32),
+        "edge_weights": torch.empty(0, dtype=torch.float32),
+    }
+    scale = torch.tensor(1.342, dtype=torch.float32)
+    owned, geometry = runners._geometry_calculation_inputs(
+        batch,
+        AnalyticalPotential.spec,
+        forces=forces,
+        stress=True,
+        geometry_mode="positions",
+        position_cell_stress=True,
+    )
+    geometry = replace(
+        geometry, _derivative_scale=scale, _derivative_seed=scale.double().reciprocal()
+    )
+    raw = owned["positions"][:, 0].sum().double() + owned["cell"][0, 0, 0].double() * 2
+    physical = (raw * scale.double()).reshape(1, 1)
+    actual = derive(physical, geometry, forces=forces, stress=True, create_graph=False)
+    expected = torch.zeros(1, 3, 3, dtype=torch.float64)
+    expected[0, 0, 0] = 5.0 / 24.0
+    torch.testing.assert_close(actual["stress"], (expected * scale).float(), atol=0, rtol=0)
+    if forces:
+        expected_forces = torch.tensor([[-1.0, 0.0, 0.0]]).repeat(3, 1) * scale
+        torch.testing.assert_close(actual["forces"], expected_forces, atol=0, rtol=0)
+    assert not batch["positions"].requires_grad
+    assert not batch["cell"].requires_grad
+
+
 @pytest.mark.compile
 @pytest.mark.parametrize("initial_mode", ("lattice_shifts", "edge_vectors"))
 def test_default_predictor_rejects_changed_geometry_mode_before_compilation(
@@ -282,9 +319,27 @@ def test_default_energy_predictor_supports_inference_and_replaced_state() -> Non
     replacement = {name: value.detach().clone() for name, value in model.state_dict().items()}
     replacement["energy_scale"].fill_(1.5)
     model.load_state_dict(replacement, assign=True)
+    predictor.validate_state()
     with torch.inference_mode():
         second = predictor(batch)["energy"]
         torch.testing.assert_close(second, 1.5 * expected.to(second), rtol=3e-5, atol=3e-5)
+
+
+@pytest.mark.compile
+def test_complete_plain_predictor_audits_assign_replacement_before_rebuild() -> None:
+    model = AnalyticalPotential().eval()
+    batch = _batch(PERIODIC_THREE_SYSTEMS, "lattice_shifts")
+    predictor = runners.make_predictor(
+        model, batch, PotentialRequest(("energy", "forces")), compile_derivatives=True
+    )
+    original = predictor(batch)
+    replacement = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    replacement["energy_scale"].mul_(2)
+    model.load_state_dict(replacement, assign=True)
+    predictor.validate_state()
+    assert predictor.report.selected_implementations == ()
+    for name, actual in predictor(batch).items():
+        torch.testing.assert_close(actual, original[name] * 2)
 
 
 @pytest.mark.compile

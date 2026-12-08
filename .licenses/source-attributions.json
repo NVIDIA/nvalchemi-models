@@ -1,0 +1,111 @@
+{
+  "schema": 1,
+  "components": [
+    {
+      "name": "CUTLASS Ampere shared-memory B layout",
+      "repository": "https://github.com/NVIDIA/cutlass",
+      "release": "v4.4.2",
+      "revision": "da5e086dab31d63815acafdac9a9c5893b1c69e2",
+      "license": "BSD-3-Clause",
+      "notice": ".licenses/CUTLASS-BSD-3-Clause.txt",
+      "copyright": "Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+      "upstream_files": [
+        {
+          "path": "examples/python/CuTeDSL/ampere/tensorop_gemm.py",
+          "url": "https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/ampere/tensorop_gemm.py",
+          "git_blob_sha": "ad3fe0f0ba6a6976a158e799af3114b147b66962",
+          "local_files": [
+            "nvalchemi_models/_kernels/fastf32/sm80/_layouts.py"
+          ],
+          "portions": [
+            "TensorOpGemm._make_smem_layout_AB row-major layout recipe"
+          ],
+          "adaptation": "Separate layout/swizzle return values and existing FastF32 swizzle base of four are preserved."
+        }
+      ]
+    },
+    {
+      "name": "FairChem quaternion helpers",
+      "repository": "https://github.com/facebookresearch/fairchem",
+      "release": "fairchem_core-2.22.0",
+      "revision": "bb0a062a9a08d8b3ad3995aca5b9765e07804990",
+      "license": "MIT",
+      "notice": ".licenses/FairChem-MIT.txt",
+      "copyright": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+      "upstream_files": [
+        {
+          "path": "src/fairchem/core/models/uma/common/quaternion/quaternion_utils.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/uma/common/quaternion/quaternion_utils.py",
+          "git_blob_sha": "ab46540c7abba40ee79cb92b812bd6fa2ad60269",
+          "local_files": [
+            "nvalchemi_models/nn/_o3/_fairchem_quaternion.py"
+          ],
+          "portions": [
+            "two quaternion charts",
+            "blend window and smooth step",
+            "quaternion multiplication"
+          ]
+        },
+        {
+          "path": "src/fairchem/core/models/uma/common/quaternion/wigner_d_custom_kernels.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/uma/common/quaternion/wigner_d_custom_kernels.py",
+          "git_blob_sha": "7d5eb107c2f455531436b381d0a6dc41a3fadf7c",
+          "local_files": [
+            "nvalchemi_models/nn/_o3/_fairchem_quaternion.py"
+          ],
+          "portions": [
+            "quaternion_to_rotation_matrix"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FairChem Wigner expressions and compact format",
+      "repository": "https://github.com/facebookresearch/fairchem",
+      "release": "fairchem_core-2.23.0",
+      "revision": "db9b17fc6eff8bd167fc2174fddc8f43bab34629",
+      "license": "MIT",
+      "notice": ".licenses/FairChem-MIT.txt",
+      "copyright": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+      "upstream_files": [
+        {
+          "path": "src/fairchem/core/models/uma/triton/kernels.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/db9b17fc6eff8bd167fc2174fddc8f43bab34629/src/fairchem/core/models/uma/triton/kernels.py",
+          "git_blob_sha": "c9387fab837f82016a586e87d266e645340b92a8",
+          "local_files": [
+            "nvalchemi_models/models/uma/_kernels/common/_fairchem_wigner.py",
+            "nvalchemi_models/models/uma/_kernels/common/wigner_conv1_forward.py",
+            "nvalchemi_models/models/uma/_kernels/common/wigner_conv1_backward_warp_owned.py"
+          ],
+          "portions": [
+            "annotated expressions and packed-row mappings from wigner_conv1_fused_fwd_kernel and wigner_conv1_fused_bwd_kernel"
+          ]
+        },
+        {
+          "path": "src/fairchem/core/models/uma/triton/kernels.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/db9b17fc6eff8bd167fc2174fddc8f43bab34629/src/fairchem/core/models/uma/triton/kernels.py",
+          "git_blob_sha": "c9387fab837f82016a586e87d266e645340b92a8",
+          "local_files": [
+            "nvalchemi_models/models/uma/_kernels/common/wigner_conv1_backward.py"
+          ],
+          "portions": [
+            "reference lineage for generated degree visitors"
+          ],
+          "adaptation": "Lineage reference; does not attribute ownership of general matrix algebra."
+        },
+        {
+          "path": "src/fairchem/core/models/uma/common/quaternion/wigner_d_hybrid.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/db9b17fc6eff8bd167fc2174fddc8f43bab34629/src/fairchem/core/models/uma/common/quaternion/wigner_d_hybrid.py",
+          "git_blob_sha": "1e10000de5a791c8ceab6f3f294b045aad281d4b",
+          "local_files": [
+            "nvalchemi_models/nn/_o3/rotation.py"
+          ],
+          "portions": [
+            "axis_angle_wigner_hybrid compact_l2 flatten/transpose format"
+          ],
+          "adaptation": "NVIDIA generalized the compact format to retained rows and additional degrees; the named generalized packing helper is not a public FairChem symbol."
+        }
+      ]
+    }
+  ]
+}

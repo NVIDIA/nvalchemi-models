@@ -9,21 +9,69 @@ import copy
 import inspect
 import numbers
 import types
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
 import torch
 from torch import nn
 
+from nvalchemi_models._runtime.graph_inputs import skip_eager_validation
+from nvalchemi_models._runtime.state_guard import _PreparedStateGuard
+from nvalchemi_models.inputs import _GRAPH_INDEX_FIELDS
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.specs import ForcesFromEnergy, ModelSpec, StressFromEnergy
 
-__all__ = ("DerivativeSupport", "TransformSupport", "prepare_execution", "validate_execution")
+__all__ = (
+    "DerivativeSupport",
+    "OperationBinding",
+    "OperationCandidate",
+    "OptimizedGraphInputs",
+    "TransformSupport",
+    "prepare_execution",
+    "validate_execution",
+)
 
 _ExecutionState = Literal["live", "specialized"]
 _Eligibility = Literal["eligible", "ineligible", "needs_example"]
+_COMPILER_VISIBLE_OPTIMIZED_HOOKS = (
+    "_prepare_optimized_batch",
+    "_prepare_optimized_geometry",
+    "_validate_optimized_raw_inputs",
+    "_validate_optimized_context",
+)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OptimizedGraphInputs:
+    """Declare optional normalization and fixed metadata for a bound family.
+
+    Declared native int32 fields listed in ``wide_indices`` accept valid int64
+    values even without general input conversion. An explicit general conversion
+    still checks representability by default. Family raw hooks receive caller
+    data first and own any requested scientific value checks.
+
+    Fields listed in ``fixed_buffers`` are same-named registered native int32
+    buffers. After caller metadata is structurally validated, runners use those
+    buffers for reporting, sizing and geometry; they are not compiler input
+    aliases. A missing pointer may be supplied by the fixed buffer, while
+    required atom numbers and labels still have to be provided by the caller.
+    """
+
+    wide_indices: frozenset[str] = frozenset()
+    fixed_buffers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "wide_indices", frozenset(self.wide_indices))
+        object.__setattr__(self, "fixed_buffers", tuple(self.fixed_buffers))
+        if self.wide_indices - _GRAPH_INDEX_FIELDS:
+            raise ValueError("optimized wide indices must name declared graph index fields")
+        if set(self.fixed_buffers) - {"atomic_numbers", "batch_idx", "batch_ptr"} or len(
+            set(self.fixed_buffers)
+        ) != len(self.fixed_buffers):
+            raise ValueError("optimized fixed buffers must name distinct fixed graph metadata")
 
 
 def _boolean_fields(record: object, names: tuple[str, ...]) -> None:
@@ -212,11 +260,14 @@ class _ExecutionReport:
     Attributes
     ----------
     mode : str
-        Requested production mode; the current supported mode is ``canonical``.
+        Requested mode, ``canonical`` or model-supported ``optimized``.
     state : {"live", "specialized"}
         Ownership policy for the state observed by calls.
     operations : tuple of _OperationSelection
         Actual selected callables and per-path alternative eligibility reports.
+    selected_implementations : tuple of str
+        Selected implementation names in operation report order, empty when
+        no operation was selected.
     numerical_policy : str
         Selected candidate policy, or ``canonical`` when none was selected.
     restrictions : tuple of str
@@ -245,10 +296,14 @@ class _ExecutionReport:
     assumptions: tuple[str, ...]
     derivatives: DerivativeSupport
     transforms: TransformSupport
+    selected_implementations: tuple[str, ...] = field(init=False)
 
     def __post_init__(self) -> None:
         """Freeze report tuples and validate mode, state, and support records."""
         object.__setattr__(self, "operations", tuple(self.operations))
+        object.__setattr__(
+            self, "selected_implementations", tuple(entry.selected for entry in self.operations)
+        )
         object.__setattr__(self, "restrictions", tuple(self.restrictions))
         object.__setattr__(self, "assumptions", tuple(self.assumptions))
         if not self.mode or not self.numerical_policy:
@@ -345,7 +400,7 @@ class _OperationBinding:
         Report name of the existing fused implementation.
     canonical : callable
         Existing operation that remains the fallback.
-    alternatives : sequence of _OperationCandidate, optional
+    alternatives : sequence of OperationCandidate, optional
         Ordered private candidates; coordinated groups are resolved together.
 
     Raises
@@ -357,7 +412,7 @@ class _OperationBinding:
     -----
     The canonical callable remains the existing call-site fallback. A selected
     candidate used by compiled prepared execution is subject to the narrower
-    compiler binding contract documented on ``_OperationCandidate``.
+    compiler binding contract documented on ``OperationCandidate``.
     """
 
     path: str
@@ -372,6 +427,11 @@ class _OperationBinding:
             raise ValueError("operation bindings require a path, name, and canonical callable")
         if len({alternative.name for alternative in self.alternatives}) != len(self.alternatives):
             raise ValueError(f"operation alternatives must have unique names at {self.path}")
+
+
+# Preserve the existing classes for legacy imports and prepared-record identity.
+OperationBinding = _OperationBinding
+OperationCandidate = _OperationCandidate
 
 
 def _state_signature(model: nn.Module) -> tuple[Any, ...]:
@@ -1058,6 +1118,7 @@ class _ExecutionSummary:
     state: _ExecutionState
     derivatives: DerivativeSupport
     transforms: TransformSupport
+    selected_implementations: tuple[str, ...]
 
 
 class _PreparedExecution:
@@ -1072,9 +1133,9 @@ class _PreparedExecution:
 
     Notes
     -----
-    The read-only ``spec`` and ``report`` attributes are the supported observable
-    protocol. Canonical association, call target, and operation table remain
-    private for factories and complete calculation compilation.
+    The read-only ``spec`` and ``report`` attributes and explicit
+    ``validate_state()`` audit are the supported observable protocol. Canonical
+    association, call target, and operation table remain private.
     """
 
     __slots__ = (
@@ -1083,6 +1144,8 @@ class _PreparedExecution:
         "_report",
         "_operations",
         "_signature",
+        "_versions",
+        "_flat_guard",
         "_model_name",
     )
 
@@ -1117,6 +1180,12 @@ class _PreparedExecution:
         self._operations = MappingProxyType(dict(operations))
         guarded_model = canonical_model if report.state == "live" else call_model
         self._signature = _state_signature(guarded_model)
+        self._versions = (
+            _state_versions(call_model)
+            if report.mode == "optimized" and report.state == "specialized"
+            else None
+        )
+        self._flat_guard = _PreparedStateGuard(call_model) if self._versions is not None else None
         self._model_name = type(canonical_model).__name__
 
     @property
@@ -1128,10 +1197,34 @@ class _PreparedExecution:
     def report(self) -> _ExecutionSummary:
         """Return the selected state and declared capabilities."""
         return _ExecutionSummary(
-            self._report.state, self._report.derivatives, self._report.transforms
+            self._report.state,
+            self._report.derivatives,
+            self._report.transforms,
+            self._report.selected_implementations,
         )
 
-    def _validate_current_state(self) -> None:
+    def validate_state(self) -> None:
+        """Audit the current owned state, raising if preparation is stale.
+
+        Optimized specialized state is fixed after preparation. Normal calls do
+        not audit unsupported private mutations; use this diagnostic explicitly
+        or prepare a new execution after changing weights or plans.
+        """
+        self._validate_current_state(full=True)
+
+    def _validate_call_state(self) -> None:
+        """Keep live guards and cheap context checks outside numerical capture."""
+        if self._report.mode != "optimized" or self._report.state != "specialized":
+            self._validate_current_state()
+        elif not skip_eager_validation():
+            validator = getattr(self._call_model, "_validate_optimized_context", None)
+            if validator is not None:
+                if not callable(validator):
+                    raise TypeError("_validate_optimized_context must be callable")
+                if validator() is not None:
+                    raise TypeError("_validate_optimized_context must return None")
+
+    def _validate_current_state(self, *, full: bool = False) -> None:
         """Reject metadata/mode changes to the state owner without hashing values.
 
         Raises
@@ -1140,11 +1233,53 @@ class _PreparedExecution:
             If live canonical structure is stale or the private specialized model
             has been structurally changed through unsupported internal access.
         """
-        guarded_model = self._canonical_model if self.report.state == "live" else self._call_model
-        if _state_signature(guarded_model) != self._signature:
-            if self.report.state == "live":
+        guarded_model = self._canonical_model if self._report.state == "live" else self._call_model
+        flat_guard = self._flat_guard if not skip_eager_validation() else None
+        metadata_matches = (
+            flat_guard.metadata_matches(guarded_model)
+            if flat_guard is not None
+            else _state_signature(guarded_model) == self._signature
+        )
+        if not metadata_matches:
+            if self._report.state == "live":
                 raise _state_changed_error(self._model_name)
             raise RuntimeError("specialized execution state changed after preparation")
+        if self._report.mode == "optimized" and not skip_eager_validation():
+            # Extra-state hooks cover family-only invariants (for example pack
+            # pointers or unregistered plans) between the mandatory generic
+            # metadata and version checks. Public diagnostics select the full
+            # family hook inside those same generic guard boundaries.
+            extra = getattr(self._call_model, "_validate_optimized_extra_state", None)
+            if extra is not None and not callable(
+                getattr(self._call_model, "_validate_optimized_state", None)
+            ):
+                raise TypeError(
+                    "_validate_optimized_extra_state requires _validate_optimized_state"
+                )
+            hook_name = (
+                "_validate_optimized_extra_state"
+                if extra is not None and not full
+                else "_validate_optimized_state"
+            )
+            validator = getattr(self._call_model, hook_name, None)
+            if validator is not None and not callable(validator):
+                raise TypeError(f"{hook_name} must be callable")
+            if validator is not None and validator() is not None:
+                raise TypeError(f"{hook_name} must return None")
+            if full and not (
+                flat_guard.metadata_matches(guarded_model)
+                if flat_guard is not None
+                else _state_signature(guarded_model) == self._signature
+            ):
+                raise RuntimeError("specialized execution state changed during validation")
+            if self._versions is not None and not (
+                flat_guard.versions_match(self._call_model)
+                if flat_guard is not None
+                else _state_versions(self._call_model) == self._versions
+            ):
+                raise RuntimeError(
+                    "optimized specialized execution values changed after preparation"
+                )
 
     def __call__(self, inputs: Mapping[str, torch.Tensor], *, halo: object | None = None) -> Any:
         """Evaluate one prepared tensor mapping using the selected state.
@@ -1173,10 +1308,12 @@ class _PreparedExecution:
         """
         if not isinstance(inputs, Mapping):
             raise TypeError("prepared execution inputs must be a tensor mapping")
+        if self._report.mode == "optimized" and self._report.numerical_policy == "unbound":
+            raise RuntimeError("optimized execution requires predictor binding; use make_predictor")
         if halo is not None and not self.report.transforms.halo:
             raise ValueError("selected model execution does not support halo execution")
         if not torch.compiler.is_compiling():
-            self._validate_current_state()
+            self._validate_call_state()
         if len(self._operations) == 0:
             return self._call_model(inputs, halo=halo)
         execute = getattr(self._call_model, "_forward_with_operations", None)
@@ -1204,9 +1341,11 @@ class _PreparedExecution:
         Notes
         -----
         The target model and operation callables are copied through the same
-        memo so bound module references follow the trace model. Specialized copies
-        are temporary and isolate tracing mutations from the caller-owned frozen
-        snapshot. The original source model is not rebound as specialized state.
+        memo so bound module references follow the trace model. Copies isolate
+        tracing mutations from the caller-owned frozen snapshot. Compiled
+        optimized variants retain their independent owners for the lifetime of
+        pointer-bound plans, including allocations not read explicitly by FX.
+        The original source model is not rebound as specialized state.
         """
         found = memo.get(id(self))
         if found is not None:
@@ -1224,6 +1363,12 @@ class _PreparedExecution:
         duplicate._canonical_model = duplicate._call_model
         duplicate._operations = MappingProxyType(copy.deepcopy(dict(self._operations), memo))
         duplicate._signature = _state_signature(duplicate._call_model)
+        duplicate._versions = (
+            _state_versions(duplicate._call_model) if self._versions is not None else None
+        )
+        duplicate._flat_guard = (
+            _PreparedStateGuard(duplicate._call_model) if self._flat_guard is not None else None
+        )
         duplicate._report = self._report
         duplicate._model_name = self._model_name
         return duplicate
@@ -1267,7 +1412,13 @@ def _validate_prepared_operations(executions: tuple[Any, ...]) -> None:
     """
     for execution in executions:
         owners = {id(module) for module in execution._call_model.modules()}
-        for path, operation in execution._operations.items():
+        operations = dict(execution._operations)
+        if execution._report.mode == "optimized":
+            for name in _COMPILER_VISIBLE_OPTIMIZED_HOOKS:
+                operation = getattr(execution._call_model, name, None)
+                if operation is not None:
+                    operations[name] = operation
+        for path, operation in operations.items():
             if not inspect.ismethod(operation):
                 raise TypeError(
                     f"prepared operation {path!r} has an unsupported binding; "
@@ -1343,6 +1494,8 @@ def _specialized_execution_for_compilation(value: object) -> object:
     associated._report = value._report
     associated._operations = value._operations
     associated._signature = value._signature
+    associated._versions = value._versions
+    associated._flat_guard = value._flat_guard
     associated._model_name = value._model_name
     return associated
 
@@ -1437,7 +1590,7 @@ def prepare_execution(
     mode: str = "canonical",
     state: _ExecutionState = "specialized",
 ) -> _PreparedExecution:
-    """Prepare an independent callable over a native model's canonical route.
+    """Prepare a callable over a native model's selected numerical route.
 
     Parameters
     ----------
@@ -1447,7 +1600,8 @@ def prepare_execution(
         ``export_construction`` and ``from_construction`` methods; live
         preparation does not.
     mode : str, default="canonical"
-        Requested execution mode. This release provides only ``"canonical"``.
+        ``"canonical"`` preserves native numerics. ``"optimized"`` delegates
+        to a model-owned implementation and requires specialized state.
     state : {"live", "specialized"}, default="specialized"
         ``"live"`` observes in-place parameter and buffer value updates.
         ``"specialized"`` reconstructs an independent frozen-parameter snapshot.
@@ -1478,8 +1632,8 @@ def prepare_execution(
     semantics, and allow gradients with respect to inputs. Specialized parameters
     are frozen,
     so the report removes parameter and mixed force/stress parameter-gradient
-    guarantees without disabling input adjoints. Only ``canonical`` is
-    available in this delivery; unknown mode strings fail explicitly. Optional
+    guarantees without disabling input adjoints. Unsupported optimized families
+    and unknown mode strings fail explicitly. Optional
     family builders can select eligible invocation-local operations or report
     canonical fallback with reasons, but cannot mutate the model or broaden
     canonical support.
@@ -1495,17 +1649,44 @@ def prepare_execution(
         raise TypeError("model must be a torch.nn.Module")
     if not isinstance(mode, str):
         raise TypeError("mode must be a string")
-    if mode != "canonical":
+    if mode not in {"canonical", "optimized"}:
         raise ValueError(
-            f"unknown or unavailable execution mode {mode!r}; available mode is 'canonical'"
+            f"unknown or unavailable execution mode {mode!r}; available modes are "
+            "'canonical' and family-supported 'optimized'"
         )
     if not isinstance(state, str):
         raise TypeError("state must be a string")
     if state not in {"live", "specialized"}:
         raise ValueError("state must be 'live' or 'specialized'")
+    if mode == "optimized" and state != "specialized":
+        raise ValueError("optimized execution currently requires state='specialized'")
     spec, canonical_derivatives, canonical_transforms = _model_declarations(model)
     if not canonical_derivatives.forward:
         raise ValueError("canonical model execution does not support forward")
+    if mode == "optimized":
+        hook = getattr(model, "_prepare_optimized_execution", None)
+        if hook is None:
+            raise ValueError(f"{type(model).__name__} does not support optimized execution")
+        if not callable(hook):
+            raise TypeError("_prepare_optimized_execution must be callable")
+        # Private construction may initialize temporary modules. Do not consume
+        # the application's CPU or already-used CUDA random streams on success
+        # or failure, and do not initialize unrelated devices.
+        with (
+            _versioned_optimized_setup(),
+            torch.random.fork_rng(devices=_optimized_rng_devices(model)),
+        ):
+            snapshot = _specialize_native_model(model)
+            owner = snapshot._prepare_optimized_execution(example_inputs=None)
+            _validate_optimized_owner(owner, spec=spec)
+            return _assemble_execution(
+                model,
+                owner,
+                mode=mode,
+                state="specialized",
+                example_inputs=None,
+                support_ceiling=(canonical_derivatives, canonical_transforms),
+            )
     if state == "specialized":
         call_model = _specialize_native_model(model)
         report_state: _ExecutionState = "specialized"
@@ -1513,12 +1694,212 @@ def prepare_execution(
         call_model = model
         report_state = "live"
 
-    operation_table, selections, selected_candidates = _operation_bindings(
-        call_model,
-        mode=mode,
-        state=report_state,
-        example_inputs=None,
+    return _assemble_execution(
+        model, call_model, mode=mode, state=report_state, example_inputs=None
     )
+
+
+@contextmanager
+def _versioned_optimized_setup() -> Iterator[None]:
+    """Keep newly owned state versioned without changing numerical call context."""
+    if torch.is_inference_mode_enabled():
+        # Disabling inference also enables grad. Optimized packing and binding
+        # remain non-differentiable under the caller's inference context.
+        with torch.inference_mode(False), torch.no_grad():
+            yield
+    else:
+        yield
+
+
+def _optimized_rng_devices(model: nn.Module) -> list[int]:
+    """Limit setup RNG preservation to CUDA devices used by registered state."""
+    return sorted(
+        {
+            tensor.device.index
+            for _, _, tensor in _registered_tensors(model)
+            if tensor.device.type == "cuda" and tensor.device.index is not None
+        }
+    )
+
+
+def _validate_optimized_owner(owner: object, *, spec: ModelSpec) -> OptimizedGraphInputs | None:
+    """Require registered, frozen numerical owners with the native contract."""
+    if not isinstance(owner, nn.Module):
+        raise TypeError("optimized hooks must return a torch.nn.Module owner")
+    owner_spec, _, _ = _model_declarations(owner)
+    if owner_spec != spec:
+        raise ValueError("optimized owner must preserve the native ModelSpec")
+    if any(parameter.requires_grad for parameter in owner.parameters()):
+        raise ValueError("optimized specialized owner parameters must be frozen")
+    graph_inputs = _optimized_graph_inputs(owner)
+    for name in (
+        "_bind_optimized_execution",
+        "_prepare_optimized_batch",
+        "_prepare_optimized_geometry",
+        "_validate_optimized_batch",
+        "_validate_optimized_raw_inputs",
+        "_validate_optimized_context",
+        "_validate_optimized_state",
+        "_validate_optimized_extra_state",
+        "_requires_optimized_rebind",
+    ):
+        hook = getattr(owner, name, None)
+        if hook is not None and not callable(hook):
+            raise TypeError(f"{name} must be callable")
+    if getattr(owner, "_validate_optimized_extra_state", None) is not None and not callable(
+        getattr(owner, "_validate_optimized_state", None)
+    ):
+        raise TypeError("_validate_optimized_extra_state requires _validate_optimized_state")
+    owners = {id(module) for module in owner.modules()}
+    for name in _COMPILER_VISIBLE_OPTIMIZED_HOOKS:
+        hook = getattr(owner, name, None)
+        if hook is not None and (not inspect.ismethod(hook) or id(hook.__self__) not in owners):
+            raise TypeError(f"{name} must be a registered module bound method")
+    return graph_inputs
+
+
+def _optimized_graph_inputs(owner: nn.Module) -> OptimizedGraphInputs | None:
+    """Validate an opted-in graph policy without traversing registered state."""
+    policy = getattr(owner, "_optimized_graph_inputs", None)
+    if policy is None:
+        return None
+    if not isinstance(policy, OptimizedGraphInputs):
+        raise TypeError("_optimized_graph_inputs must be OptimizedGraphInputs")
+    if not callable(getattr(owner, "_validate_optimized_batch", None)):
+        raise TypeError("optimized graph input policy requires _validate_optimized_batch")
+    for name in policy.wide_indices | set(policy.fixed_buffers):
+        declaration = owner.spec.tensors.get(name)
+        if declaration is None or declaration.native_dtype != torch.int32:
+            raise ValueError(f"optimized graph input {name!r} must declare native int32 storage")
+        if name in policy.wide_indices and not (
+            torch.int64 in declaration.convertible_dtypes or "int" in declaration.convertible_dtypes
+        ):
+            raise ValueError(f"optimized graph input {name!r} must declare int64 conversion")
+    for name in policy.fixed_buffers:
+        try:
+            value = owner.get_buffer(name)
+        except AttributeError as error:
+            raise ValueError(f"optimized fixed graph buffer {name!r} must be registered") from error
+        if value.dtype != torch.int32 or value.layout != torch.strided:
+            raise ValueError(f"optimized fixed graph buffer {name!r} must be strided int32")
+    return policy
+
+
+def _storage_byte_interval(tensor: torch.Tensor) -> tuple[torch.device, int, int] | None:
+    """Read an address interval from storage metadata, without reading values."""
+    if tensor.layout != torch.strided or tensor.is_meta:
+        return None
+    storage = tensor.untyped_storage()
+    size = storage.nbytes()
+    if not size:
+        return None
+    start = storage.data_ptr()
+    return (tensor.device, start, start + size) if start else None
+
+
+def _bind_optimized_execution(
+    execution: object,
+    *,
+    example_batch: Mapping[str, torch.Tensor | int | None],
+    request: PotentialRequest,
+) -> object:
+    """Stage a predictor-local owner without changing the shared preparation.
+
+    Family binding hooks must treat static packs as read-only and return a new
+    module. Sharing registered pack children is permitted; mutable system state
+    belongs to the new module. No binding is installed onto the static owner.
+    """
+    if not isinstance(execution, _PreparedExecution) or execution._report.mode != "optimized":
+        return execution
+    execution._validate_current_state()
+    owner = execution._call_model
+    binder = getattr(owner, "_bind_optimized_execution", None)
+    if binder is None:
+        return execution
+    if not isinstance(example_batch, Mapping):
+        raise TypeError("runner batch must be a tensor mapping")
+    caller_tensors = tuple(
+        (name, value) for name, value in example_batch.items() if isinstance(value, torch.Tensor)
+    )
+    versions = _state_versions(owner)
+    with (
+        _versioned_optimized_setup(),
+        torch.random.fork_rng(devices=_optimized_rng_devices(owner)),
+    ):
+        bound = binder(example_batch=example_batch, request=request)
+        if bound is owner:
+            raise TypeError("optimized binding must return a distinct module owner")
+        graph_inputs = _validate_optimized_owner(bound, spec=execution.spec)
+        if graph_inputs is not None and graph_inputs.fixed_buffers:
+            caller_storage = tuple(
+                (name, tensor, _storage_byte_interval(tensor)) for name, tensor in caller_tensors
+            )
+            for name in graph_inputs.fixed_buffers:
+                fixed = bound.get_buffer(name)
+                owned = _storage_byte_interval(fixed)
+                for caller_name, caller_tensor, caller in caller_storage:
+                    # DLPack and similar imports can share memory without
+                    # sharing a StorageImpl or the same start address.
+                    overlaps = (
+                        owned is not None
+                        and caller is not None
+                        and owned[0] == caller[0]
+                        and owned[1] < caller[2]
+                        and caller[1] < owned[2]
+                    )
+                    if overlaps or torch._C._is_alias_of(fixed, caller_tensor):
+                        raise ValueError(
+                            f"optimized fixed graph buffer {name!r} aliases caller input "
+                            f"{caller_name!r}; bind independent owned storage"
+                        )
+        if getattr(bound, "_bind_optimized_execution", None) is not None:
+            raise TypeError("optimized binding must return a bound owner, not another preparation")
+        result = _assemble_execution(
+            execution._canonical_model,
+            bound,
+            mode="optimized",
+            state="specialized",
+            example_inputs=None,
+            support_ceiling=(execution.report.derivatives, execution.report.transforms),
+        )
+        execution._validate_current_state()
+        if _state_versions(owner) != versions:
+            raise RuntimeError("optimized binding modified shared packed state")
+        result._validate_current_state()
+        return result
+
+
+def _assemble_execution(
+    model: nn.Module,
+    call_model: nn.Module,
+    *,
+    mode: str,
+    state: _ExecutionState,
+    example_inputs: Mapping[str, torch.Tensor] | None,
+    support_ceiling: tuple[DerivativeSupport, TransformSupport] | None = None,
+) -> _PreparedExecution:
+    """Select operations and publish a fully validated private call binding."""
+    _, canonical_derivatives, canonical_transforms = _model_declarations(call_model)
+    if support_ceiling is not None:
+        # Use immutable preparation-time declarations, never the mutable source
+        # model's current capabilities when creating another system binding.
+        canonical_derivatives = _supported_derivatives(
+            canonical_derivatives, (support_ceiling[0],), specialized=state == "specialized"
+        )
+        canonical_transforms = _supported_transforms(canonical_transforms, (support_ceiling[1],))
+    report_state = state
+    unbound = (
+        mode == "optimized" and getattr(call_model, "_bind_optimized_execution", None) is not None
+    )
+    if unbound:
+        operation_table, selections, selected_candidates = MappingProxyType({}), (), ()
+    else:
+        operation_table, selections, selected_candidates = _operation_bindings(
+            call_model,
+            mode=mode,
+            state=report_state,
+            example_inputs=example_inputs,
+        )
     derivatives = _supported_derivatives(
         canonical_derivatives,
         tuple(
@@ -1551,11 +1932,16 @@ def prepare_execution(
     if report_state == "specialized":
         restrictions = (*restrictions, "specialized parameters are frozen")
         assumptions = (*assumptions, "specialized values come from typed native reconstruction")
+    if unbound:
+        restrictions = (
+            *restrictions,
+            "system binding required through make_predictor; no numerical route selected",
+        )
     report = _ExecutionReport(
         mode=mode,
         state=report_state,
         operations=selections,
-        numerical_policy=_combine_policy(selected_candidates),
+        numerical_policy="unbound" if unbound else _combine_policy(selected_candidates),
         restrictions=restrictions,
         assumptions=assumptions,
         derivatives=derivatives,
@@ -1563,7 +1949,13 @@ def prepare_execution(
     )
     # The callable is published only after reconstruction, operation selection,
     # and report validation have all succeeded.
-    return _PreparedExecution(model, call_model, report, operation_table)
+    execution = _PreparedExecution(model, call_model, report, operation_table)
+    if mode == "optimized":
+        # Optimized numerical hooks are always registered methods. Enforce this
+        # before eager example preparation too, not only when a compiler runs.
+        _validate_prepared_operations((execution,))
+        execution._validate_current_state()
+    return execution
 
 
 def validate_execution(

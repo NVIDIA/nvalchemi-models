@@ -94,10 +94,10 @@ maintained recipes (`tools.conversion`) are repository tools. The
 [conversion guide](converting_models.md) explains how to run them from a
 checkout and gives a complete custom recipe.
 
-The `nn` namespace contains private implementation modules and has no public
-component re-exports. Its internal neural layers and `CutoffFunctionConfig` are
-not supported extension entry points. Use ordinary PyTorch layers or dependencies
-owned by your application when implementing a custom model.
+`nvalchemi_models.nn` exports `FastF32Linear`. Use
+`FastF32Linear.from_linear(layer)` to prepare a frozen, FP32 CUDA
+`torch.nn.Linear` in evaluation mode. Its preparation and kernel helpers live
+in private modules.
 
 Distributed numerical execution is not yet supported. Built-in models and shared
 runners reject unsupported halo use. A `halo` argument alone does not establish

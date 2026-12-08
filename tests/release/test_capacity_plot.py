@@ -88,6 +88,57 @@ def test_plotter_rejects_input_without_usable_success_rows(tmp_path) -> None:
         plot_benchmark(input_path, tmp_path / "plots")
 
 
+def test_plotter_keeps_fastf32_separate_from_canonical_and_mole_representation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from matplotlib.axes import Axes
+
+    canonical = _row(atom_count=576, model="uma-m-1p1-omat", representation="merged")
+    canonical["implementation"] = "native"
+    fast = {**canonical, "variant": "fastf32", "median_ms": 1.0}
+    series = successful_series([canonical, fast])
+    assert len(series) == 2
+    assert all(
+        item["identity"] == ("uma-m-1p1-omat", "EFS", "compiled", "merged") for item in series
+    )
+    assert {item["variant"] for item in series} == {"nvalchemi_models", "fastf32"}
+    labels, styles = [], []
+    original_legend, original_plot = Axes.legend, Axes.plot
+
+    def legend(self, *args, **kwargs):
+        if kwargs.get("title") == "Execution path":
+            labels.append([handle.get_label() for handle in kwargs["handles"]])
+        return original_legend(self, *args, **kwargs)
+
+    def plot(self, *args, **kwargs):
+        styles.append(kwargs["linestyle"])
+        return original_plot(self, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "legend", legend)
+    monkeypatch.setattr(Axes, "plot", plot)
+    path = tmp_path / "fastf32.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in (canonical, fast)))
+    assert plot_benchmark(path, tmp_path / "plots")
+    assert all(
+        set(value) == {"Native canonical (compiled)", "FastF32 (compiled)"} for value in labels
+    )
+    assert len(set(styles)) == 2
+
+
+def test_plotter_accepts_archived_upstream_and_fastf32_rows(tmp_path) -> None:
+    input_path = tmp_path / "comparison.jsonl"
+    canonical = _row(atom_count=576, model="uma-s-1p2p1-omat")
+    canonical.update(schema_version=2, implementation="native")
+    upstream = dict(canonical)
+    upstream.update(implementation="upstream", variant="upstream")
+    fast = {**canonical, "variant": "fastf32", "median_ms": 1.0}
+    rows = [canonical, upstream, fast]
+    input_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    assert len(successful_series(rows)) == 3
+    assert plot_benchmark(input_path, tmp_path / "plots")
+
+
 def test_plotter_adds_peak_memory_only_for_rows_that_record_it(tmp_path) -> None:
     input_path = tmp_path / "merged-uma.jsonl"
     input_path.write_text(
@@ -176,8 +227,9 @@ def test_plotter_rejects_mixed_representation_for_other_model_ids() -> None:
         successful_series([merged, unmerged])
 
 
+@pytest.mark.parametrize("fastf32", [False, True])
 def test_capacity_run_rows_keep_merged_proof_and_join_shared_plot(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fastf32: bool
 ) -> None:
     model = "uma-m-1p1-omat"
     spec = next(spec for spec in load_manifest() if spec.model == model)
@@ -204,6 +256,7 @@ def test_capacity_run_rows_keep_merged_proof_and_join_shared_plot(
         "forces": [[0.0, 1.0, 0.0]],
         "stress": [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
     }
+    canonical_outputs = {**outputs, "energy": [1.001]}
 
     def measure(
         _python: Path,
@@ -213,17 +266,18 @@ def test_capacity_run_rows_keep_merged_proof_and_join_shared_plot(
         expected: dict[str, Any] | None = None,
         tolerances: dict[str, dict[str, float]] | None = None,
     ) -> list[dict[str, Any]]:
-        measured.append((request.execution.implementation, request.execution.mode))
+        variant = request.execution.variant
+        measured.append((variant, request.execution.mode))
         if request.execution.implementation != "native":
             raise AssertionError("only native requests may be measured")
         if request.model != model or request.representation != "merged":
             raise AssertionError("capacity runner sent an unexpected UMA-M request")
-        if expected is None or tolerances is None:
-            raise AssertionError("native UMA-M measurement skipped upstream parity")
+        assert expected == (canonical_outputs if variant == "fastf32" else outputs)
+        assert tolerances is not None
         return [
             {
                 "status": "PASS",
-                "validation_outputs": outputs,
+                "validation_outputs": canonical_outputs,
                 "validation": {"status": "PASS", "metrics": {}},
                 "samples_ms": [1.0],
                 "median_ms": 1.0,
@@ -275,14 +329,17 @@ def test_capacity_run_rows_keep_merged_proof_and_join_shared_plot(
             str(tmp_path),
             "--upstream-python",
             f"uma={upstream_python}",
+            *(["--fastf32"] if fastf32 else []),
         ]
     )
 
     rows = capacity_run.run(arguments)
 
     assert len(referenced) == 1
-    assert measured == [("native", "EFS")]
-    assert len(rows) == 1
+    variants = ["nvalchemi_models", "fastf32"] if fastf32 else ["nvalchemi_models"]
+    assert measured == [(variant, "EFS") for variant in variants]
+    assert [row["variant"] for row in rows] == variants
+    assert {row["schema_version"] for row in rows} == {1}
     assert {row["implementation"] for row in rows} == {"native"}
     assert {row["mode"] for row in rows} == {"EFS"}
     assert {row["provenance"]["representation"] for row in rows} == {"merged"}
