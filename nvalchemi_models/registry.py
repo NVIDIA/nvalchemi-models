@@ -42,12 +42,14 @@ class _ModelTypeRegistration:
 _BUILTIN_MODEL_MODULES = {
     "aimnet2": "nvalchemi_models.models.aimnet2",
     "mace": "nvalchemi_models.models.mace",
+    "pet": "nvalchemi_models.models.pet",
     "sevennet": "nvalchemi_models.models.sevennet",
     "uma": "nvalchemi_models.models.uma",
 }
 _BUILTIN_MODEL_CLASSES = {
     "aimnet2": "AIMNet2Model",
     "mace": "MACEModel",
+    "pet": "PETModel",
     "sevennet": "SevenNetModel",
     "uma": "UMAModel",
 }
