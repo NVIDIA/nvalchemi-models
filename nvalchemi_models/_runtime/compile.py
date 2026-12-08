@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import random
+import sys
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -13,6 +16,68 @@ from torch._decomp import core_aten_decompositions
 from torch.fx import GraphModule
 
 __all__ = ("create_compiled_runner",)
+
+
+@contextmanager
+def _preserve_rng_state(*, devices: Iterable[int], always_restore: bool) -> Iterator[None]:
+    """Preserve setup RNG, or roll back failed numerical staging transactions.
+
+    NumPy is observed only when its global random module is already imported.
+    Explicit generator objects and concurrent RNG use are outside this scope.
+    """
+    cpu_state = torch.random.get_rng_state()
+    cuda_states = {device: torch.cuda.get_rng_state(device) for device in sorted(set(devices))}
+    python_state = random.getstate()
+    numpy_random = sys.modules.get("numpy.random")
+    numpy_state = None if numpy_random is None else numpy_random.get_state()
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        if failed or always_restore:
+            torch.random.set_rng_state(cpu_state)
+            for device, state in cuda_states.items():
+                torch.cuda.set_rng_state(state, device)
+            random.setstate(python_state)
+            if numpy_random is not None:
+                numpy_random.set_state(numpy_state)
+
+
+def _default_inductor_backend(options: dict[str, Any] | None) -> Callable[..., Any]:
+    """Use Torch's standard Inductor option normalization and reset contract."""
+    configured = dict(options or {})
+    use_aoti = configured.pop("use_aoti", False)
+    # torch.compile consumes this itself, before its backend wrapper is built.
+    configured.pop("guard_filter_fn", None)
+    wrapper = (
+        torch._TorchCompileAOTInductorWrapper if use_aoti else torch._TorchCompileInductorWrapper
+    )
+    return wrapper(mode=None, options=configured, dynamic=True)
+
+
+class _RNGPreservingBackend:
+    """Isolate actual lazy compiler invocation, not numerical graph replay."""
+
+    def __init__(self, backend: Callable[..., Any]) -> None:
+        self.backend = backend
+
+    def __call__(self, graph: GraphModule, inputs: list[Any], **kwargs: Any) -> Any:
+        values = (*graph.parameters(), *graph.buffers(), *inputs)
+        devices = {
+            value.device.index
+            for value in values
+            if isinstance(value, torch.Tensor)
+            and value.device.type == "cuda"
+            and value.device.index is not None
+        }
+        with _preserve_rng_state(devices=devices, always_restore=True):
+            return self.backend(graph, inputs, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        # Keep native backend configuration/reset metadata discoverable.
+        # Copy/pickle may probe an empty instance before restoring its backend.
+        return getattr(object.__getattribute__(self, "backend"), name)
 
 
 def _normalize_symbolic_numel(graph_module: GraphModule) -> None:
@@ -95,6 +160,8 @@ def create_compiled_runner(
     fn: Callable[..., Any],
     *,
     fullgraph: bool = False,
+    compile_options: dict[str, Any] | None = None,
+    preserve_setup_rng: bool = False,
 ) -> Callable[..., Any]:
     """Compile a stateless tensor function with dynamic shape guards.
 
@@ -104,6 +171,11 @@ def create_compiled_runner(
         Tensor function to compile.
     fullgraph : bool, default False
         Whether TorchDynamo must capture the whole function in one graph.
+    compile_options : dict of str to Any or None, optional
+        Options forwarded to ``torch.compile``. ``None`` uses its defaults.
+    preserve_setup_rng : bool, default False
+        Opt-in optimized execution guard around actual lazy backend compilation.
+        Numerical graph replay is not wrapped and advances its RNG normally.
 
     Returns
     -------
@@ -118,7 +190,17 @@ def create_compiled_runner(
         "fullgraph": fullgraph,
         "isolate_recompiles": True,
     }
+    if compile_options is not None:
+        compile_kwargs["options"] = compile_options
     if isinstance(fn, GraphModule):
         _normalize_symbolic_numel(fn)
         _decompose_silu_backward(fn)
+    if preserve_setup_rng:
+        # Passing the native wrapper as a callable preserves Inductor's option
+        # handling. Do not forward its options twice through Torch's generic
+        # callable-backend wrapper. guard_filter_fn belongs to Dynamo itself.
+        options = compile_kwargs.pop("options", None)
+        compile_kwargs["backend"] = _RNGPreservingBackend(_default_inductor_backend(options))
+        if options is not None and "guard_filter_fn" in options:
+            compile_kwargs["options"] = {"guard_filter_fn": options["guard_filter_fn"]}
     return torch.compile(fn, **compile_kwargs)

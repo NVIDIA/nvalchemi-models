@@ -63,6 +63,9 @@ class _UMASession:
         self.device = torch.device(seed_request["device"])
         self.implementation = seed_request["implementation"]
         self.mode = seed_request["mode"]
+        self.variant = seed_request.get(
+            "variant", "nvalchemi_models" if self.implementation == "native" else "upstream"
+        )
         self.representation = seed_request["representation"]
         self.closed = False
         self.model: Any = None
@@ -75,6 +78,7 @@ class _UMASession:
         self._dataset_embedding_trainable: bool | None = None
         self._native_trainability_mask: dict[str, bool] | None = None
         self._representation_proof: dict[str, str] | None = None
+        self._execution_proof: dict[str, Any] | None = None
         self.setup = {"load_convert_wall_ms": None, "compile_prepare_wall_ms": None}
         if self.device.index is not None:
             torch.cuda.set_device(self.device)
@@ -114,6 +118,9 @@ class _UMASession:
     def _load_native(self) -> None:
         from nvalchemi_models.models.uma import UMAModel
 
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
         self.model = UMAModel.from_checkpoint(
             self.seed_request["checkpoint_path"], device=self.device
         )
@@ -139,6 +146,7 @@ class _UMASession:
     def _load_upstream(self) -> None:
         from fairchem.core.units.mlip_unit import InferenceSettings, load_predict_unit
 
+        torch.set_float32_matmul_precision("highest")
         torch.backends.cuda.matmul.allow_tf32 = False
         if hasattr(torch.backends, "cudnn"):
             torch.backends.cudnn.allow_tf32 = False
@@ -172,6 +180,7 @@ class _UMASession:
     def _prepare_execution(self, seed_batch: Any) -> None:
         if self.implementation == "native":
             request = predictor_request(self.mode)
+            torch._inductor.config.triton.cudagraphs = False
             if self.representation == "merged":
                 self.model = self.model.merge_mole(
                     atomic_numbers=seed_batch["atomic_numbers"],
@@ -185,21 +194,39 @@ class _UMASession:
                     raise ValueError("native public merge_mole did not return a merged model")
                 self._representation_proof = {"active_representation": "merged"}
                 self.model.eval().requires_grad_(False)
-                try:
-                    self.predictor = self.model.make_predictor(
-                        seed_batch, request, compile_derivatives=True
-                    )
-                except Exception as error:
-                    raise _CompileFailed(str(error)) from error
-                return
-            _set_native_training_mode(
-                self.model,
-                training=self.mode == "training",
-                trainability_mask=self._native_trainability_mask,
-            )
+            else:
+                _set_native_training_mode(
+                    self.model,
+                    training=self.mode == "training",
+                    trainability_mask=self._native_trainability_mask,
+                )
             try:
                 if self.mode == "training":
                     self.training_predictor = self.model.make_training_runner(seed_batch, request)
+                elif getattr(self, "variant", "nvalchemi_models") == "fastf32":
+                    from nvalchemi_models.execution import prepare_execution
+                    from nvalchemi_models.runners import make_predictor
+
+                    prepared = prepare_execution(self.model, mode="optimized", state="specialized")
+                    self.predictor = make_predictor(
+                        prepared, seed_batch, request, compile_derivatives=True
+                    )
+                    report = self.predictor.report
+                    selected = tuple((item.path, item.selected) for item in report.operations)
+                    if (
+                        report.mode != "optimized"
+                        or report.state != "specialized"
+                        or selected != (("uma", "uma.fastf32"),)
+                    ):
+                        raise RuntimeError("FastF32 capacity did not activate optimized execution")
+                    self._execution_proof = {
+                        "mode": report.mode,
+                        "state": report.state,
+                        "operations": selected,
+                        "numerical_policy": report.numerical_policy,
+                        "compile_derivatives": True,
+                        "cuda_graphs": False,
+                    }
                 else:
                     self.predictor = self.model.make_predictor(
                         seed_batch, request, compile_derivatives=True
@@ -346,6 +373,7 @@ class _UMASession:
             for name in (
                 "implementation",
                 "execution",
+                "variant",
                 "mode",
                 "checkpoint_path",
                 "device",
@@ -398,6 +426,7 @@ class _UMASession:
                 **timing,
                 "versions": _versions(self.implementation, self.device, self.representation),
                 "representation_proof": self._representation_proof,
+                "execution_proof": getattr(self, "_execution_proof", None),
                 "error": None,
                 "reason": None,
                 "first_shape_wall_ms": first_shape_wall_ms,
@@ -551,9 +580,15 @@ def _validate(request: dict[str, Any]) -> None:
     expected_execution = "eager" if request["implementation"] == "upstream" else "compiled"
     if request.get("execution") != expected_execution:
         raise ValueError(f"UMA {request['implementation']} execution must be {expected_execution}")
-    expected_variant = "upstream" if request["implementation"] == "upstream" else "nvalchemi_models"
-    if request.get("variant") != expected_variant:
-        raise ValueError("UMA adapter variant is invalid")
+    if request.get("variant") == "fastf32":
+        if request["implementation"] != "native" or request["mode"] != "EFS":
+            raise ValueError("FastF32 capacity supports native UMA EFS inference only")
+    else:
+        expected_variant = (
+            "upstream" if request["implementation"] == "upstream" else "nvalchemi_models"
+        )
+        if request.get("variant") != expected_variant:
+            raise ValueError("UMA adapter variant is invalid")
     if request.get("precision") != "float32":
         raise ValueError("UMA capacity requires float32 precision")
     if request.get("workload_definition") != {"kind": "alpha_quartz"}:
@@ -654,6 +689,9 @@ def _versions(
     versions = runtime_versions(str(device))
     versions["device"] = str(device)
     versions["uma_representation"] = representation
+    versions["matmul_precision"] = torch.get_float32_matmul_precision()
+    versions["cuda_matmul_tf32"] = str(torch.backends.cuda.matmul.allow_tf32)
+    versions["cudnn_tf32"] = str(torch.backends.cudnn.allow_tf32)
     if implementation == "upstream":
         try:
             versions["fairchem-core"] = importlib.metadata.version("fairchem-core")

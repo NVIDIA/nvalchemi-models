@@ -88,6 +88,11 @@ class GeometryContext:
     batch_ptr: torch.Tensor
     _reference_cell: torch.Tensor | None
     pbc: torch.Tensor | None
+    _cell_target: torch.Tensor | None = None
+    _derivative_scale: torch.Tensor | None = None
+    _derivative_seed: torch.Tensor | None = None
+    # Set only by private geometry preparation with an authenticated partition.
+    _single_system: bool = False
 
     @classmethod
     def _reporting(
@@ -289,6 +294,8 @@ def _shifts(
     cell: torch.Tensor | None,
     groups: torch.Tensor,
     reference: torch.Tensor,
+    *,
+    single_system: bool = False,
 ) -> torch.Tensor:
     """Convert lattice shifts or accept Cartesian shifts in Angstrom.
 
@@ -325,6 +332,8 @@ def _shifts(
             raise ValueError("integer lattice shifts require cell")
         return supplied.to(torch.float32)
     _integer(supplied, "lattice shifts with cell")
+    if single_system:
+        return supplied.to(torch.float32) @ cell[0]
     selected = cell.index_select(0, _index(groups).reshape(-1)).reshape(*shape[:-1], 3, 3)
     return torch.einsum("...i,...ij->...j", supplied.to(torch.float32), selected)
 
@@ -425,6 +434,33 @@ def coo_geometry(
     >>> inputs["edge_vectors"].shape
     torch.Size([2, 3])
     """
+    return _coo_geometry(
+        batch,
+        mode=mode,
+        forces=forces,
+        stress=stress,
+        validate_inputs=validate_inputs,
+        single_system=False,
+        edge_derivatives=False,
+        position_cell_stress=False,
+    )
+
+
+def _coo_geometry(
+    batch: Mapping[str, torch.Tensor],
+    *,
+    mode: Literal["positions", "independent_edges"],
+    forces: bool,
+    stress: bool,
+    validate_inputs: bool,
+    single_system: bool,
+    edge_derivatives: bool,
+    position_cell_stress: bool,
+) -> tuple[dict[str, torch.Tensor], GeometryContext]:
+    """Share COO checks while allowing a private, proven inference geometry route.
+
+    Prepared operations may reference this helper directly because it has no defaults.
+    """
     if forces or stress:
         require_derivative_grad_context()
     if mode not in {"positions", "independent_edges"}:
@@ -445,6 +481,8 @@ def coo_geometry(
         )
     _validate_common(batch, check_values=validate_inputs)
     edges, groups, ptr = batch["edge_index"], batch["batch_idx"], batch["batch_ptr"]
+    if single_system and ptr.shape[0] != 2:
+        raise ValueError("single_system geometry requires exactly one system (B=1)")
     _integer(edges, "edge_index")
     if edges.ndim != 2 or edges.shape[0] != 2:
         raise ValueError("edge_index must be [2,E]")
@@ -456,15 +494,36 @@ def coo_geometry(
         if not torch.equal(groups[_index(edges[0])], groups[_index(edges[1])]):
             raise ValueError("edge endpoints must belong to the same system")
     prepared = _prepared(batch)
-    positions = _position_target = strain = _edge_target = None
+    positions = _position_target = strain = _edge_target = _cell_target = None
     if mode == "positions":
+        cell_stress = stress and position_cell_stress
         positions, cell, _position_target, strain, reference = _position_geometry(
-            batch, forces=forces, stress=stress
+            batch,
+            forces=(forces or cell_stress) and not edge_derivatives,
+            stress=stress and not edge_derivatives and not cell_stress,
         )
+        if cell_stress:
+            if cell is None:
+                raise ValueError("derived stress requires cell, including nonperiodic systems")
+            cell = _cell_target = _target(cell, True)
         displacement = _shifts(
-            batch.get("edge_shifts"), (edges.shape[1], 3), cell, groups[_index(edges[0])], positions
+            batch.get("edge_shifts"),
+            (edges.shape[1], 3),
+            cell,
+            groups if single_system else groups[_index(edges[0])],
+            positions,
+            single_system=single_system,
         )
         vectors = positions[_index(edges[1])] - positions[_index(edges[0])] + displacement
+        # Energy-only calls may still feed an outer position/strain VJP.
+        if edge_derivatives and (forces or stress):
+            # Vectors are freshly constructed internal geometry, not caller
+            # storage. One owned leaf replaces the position/strain VJP only on
+            # the private first-order inference route.
+            vectors = vectors.detach().requires_grad_(forces or stress)
+            _edge_target = vectors if forces or stress else None
+            positions = None
+            mode = "independent_edges"
     else:
         original = batch["edge_vectors"]
         if original.shape != (edges.shape[1], 3) or not original.is_floating_point():
@@ -498,6 +557,8 @@ def coo_geometry(
         batch_ptr=ptr,
         _reference_cell=reference,
         pbc=batch.get("pbc"),
+        _cell_target=_cell_target,
+        _single_system=single_system,
     )
 
 

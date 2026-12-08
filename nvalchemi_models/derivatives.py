@@ -85,6 +85,7 @@ def _gradients(
     *,
     create_graph: bool,
     retain_graph: bool | None,
+    grad_output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Differentiate summed graph energy against targets and normalize unused gradients.
 
@@ -109,6 +110,7 @@ def _gradients(
         torch.autograd.grad(
             energy.sum(),
             targets,
+            grad_outputs=grad_output,
             create_graph=create_graph,
             retain_graph=retain_graph,
             allow_unused=True,
@@ -125,6 +127,32 @@ def _gradients(
             value = value + target * 0 + energy_zero
         result.append(value)
     return tuple(result)
+
+
+def _edge_virial(geometry: GeometryContext, gradient: torch.Tensor) -> torch.Tensor:
+    """Accumulate the same symmetric virial, specializing only a proven system."""
+    vectors = geometry.edge_vectors
+    if geometry._single_system:
+        virial = vectors.mT @ gradient
+        return ((virial + virial.mT) * 0.5).unsqueeze(0)
+    virial = vectors[:, :, None] * gradient[:, None, :]
+    symmetric = (virial + virial.mT) * 0.5
+    value = gradient.new_zeros((geometry.batch_ptr.shape[0] - 1, 3, 3))
+    return value.index_add(0, _index(geometry.batch_idx[_index(geometry.edge_index[0])]), symmetric)
+
+
+def _position_cell_virial(
+    geometry: GeometryContext, grad_pos: torch.Tensor, grad_cell: torch.Tensor
+) -> torch.Tensor:
+    """Form FP32 atom products, then accumulate and symmetrize in FP64."""
+    per_atom = grad_pos.unsqueeze(2) * geometry.positions.unsqueeze(1)
+    flat = torch.zeros(
+        (geometry.batch_ptr.shape[0] - 1, 9), dtype=torch.float64, device=grad_pos.device
+    )
+    flat.index_add_(0, _index(geometry.batch_idx), per_atom.reshape(-1, 9).double())
+    pos = flat.view(-1, 3, 3)
+    cell = geometry.cell.mT @ grad_cell
+    return (pos + pos.mT + cell + cell.mT) / 2
 
 
 def derive(
@@ -213,7 +241,11 @@ def derive(
         if target is None or edges is None or vectors is None:
             raise ValueError("independent-edge derivatives require an edge target and connectivity")
         (gradient,) = _gradients(
-            energy, (target,), create_graph=create_graph, retain_graph=retain_graph
+            energy,
+            (target,),
+            create_graph=create_graph,
+            retain_graph=retain_graph,
+            grad_output=geometry._derivative_seed,
         )
         gradient = gradient.to(torch.float32)
         if forces:
@@ -221,11 +253,22 @@ def derive(
             value = value.index_add(0, _index(edges[0]), gradient)
             result["forces"] = value.index_add(0, _index(edges[1]), -gradient)
         if stress:
-            virial = vectors[:, :, None] * gradient[:, None, :]
-            symmetric = (virial + virial.mT) * 0.5
-            value = gradient.new_zeros((geometry.batch_ptr.shape[0] - 1, 3, 3))
-            value = value.index_add(0, _index(geometry.batch_idx[_index(edges[0])]), symmetric)
+            value = _edge_virial(geometry, gradient)
             result["stress"] = (value / volume).to(torch.float32)
+    elif geometry.mode == "positions" and geometry._cell_target is not None:
+        if geometry._position_target is None or geometry.positions is None or geometry.cell is None:
+            raise ValueError("position/cell virial stress requires position and cell targets")
+        grad_pos, grad_cell = _gradients(
+            energy,
+            (geometry._position_target, geometry._cell_target),
+            create_graph=create_graph,
+            retain_graph=retain_graph,
+            grad_output=geometry._derivative_seed,
+        )
+        if forces:
+            result["forces"] = -grad_pos.to(torch.float32)
+        if stress:
+            result["stress"] = _position_cell_virial(geometry, grad_pos, grad_cell) / volume
     elif geometry.mode == "positions":
         targets = []
         if forces:
@@ -237,7 +280,11 @@ def derive(
                 raise ValueError("stress requires a prepared strain target")
             targets.append(geometry._strain_target)
         gradients = _gradients(
-            energy, tuple(targets), create_graph=create_graph, retain_graph=retain_graph
+            energy,
+            tuple(targets),
+            create_graph=create_graph,
+            retain_graph=retain_graph,
+            grad_output=geometry._derivative_seed,
         )
         if forces:
             result["forces"] = -gradients[0].to(torch.float32)
@@ -245,6 +292,10 @@ def derive(
             result["stress"] = (gradients[-1] / volume).to(torch.float32)
     else:
         raise ValueError("reporting context has no derivative targets")
+    if geometry._derivative_scale is not None:
+        result = {name: value * geometry._derivative_scale + 0.0 for name, value in result.items()}
+    if stress and geometry._cell_target is not None:
+        result["stress"] = result["stress"].to(torch.float32)
     return result
 
 
@@ -308,10 +359,14 @@ def _distance_diagnostics(
         if forces or stress:
             targets.append(geometry._edge_target)
     else:
-        if forces:
+        if forces or (stress and geometry._cell_target is not None):
             targets.append(geometry._position_target)
         if stress:
-            targets.append(geometry._strain_target)
+            targets.append(
+                geometry._cell_target
+                if geometry._cell_target is not None
+                else geometry._strain_target
+            )
     cotangent = (
         torch.arange(distances.numel(), device=distances.device, dtype=distances.dtype) + 1
     ).reshape_as(distances)

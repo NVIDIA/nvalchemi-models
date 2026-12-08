@@ -13,10 +13,62 @@ import torch
 
 from nvalchemi_models.specs import ModelSpec, TensorSpec
 
-__all__ = ("prepare_inputs",)
+__all__ = ("normalize_graph_index", "prepare_inputs", "validate_graph_index")
 
 _INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
 _REAL_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_GRAPH_INDEX_FIELDS = frozenset(
+    {"atomic_numbers", "batch_idx", "batch_ptr", "edge_index", "neighbor_matrix", "num_neighbors"}
+)
+_INT32_RANGE = torch.iinfo(torch.int32)
+
+
+def validate_graph_index(
+    value: torch.Tensor,
+    *,
+    name: str,
+    check_values: bool = False,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> None:
+    """Validate int32/int64 storage and optionally inspect original index values.
+
+    Optional inclusive bounds tighten the representable int32 range when
+    checking values. Value checks synchronize CUDA; trusted inputs must
+    already satisfy those bounds. The graph owner validates shape and device.
+    """
+    if not isinstance(value, torch.Tensor) or value.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"{name} must be an int32 or int64 tensor")
+    if value.layout != torch.strided:
+        raise ValueError(f"{name} must be a strided graph index tensor")
+    if not check_values or not value.numel():
+        return
+    if min_value is None and max_value is None:
+        _check_integer_conversion(value, torch.int32, name=name)
+        return
+    lower = _INT32_RANGE.min if min_value is None else max(min_value, _INT32_RANGE.min)
+    upper = _INT32_RANGE.max if max_value is None else min(max_value, _INT32_RANGE.max)
+    if lower > upper or bool(((value < lower) | (value > upper)).any()):
+        raise ValueError(f"{name} contains values outside [{lower}, {upper}]")
+
+
+def normalize_graph_index(
+    value: torch.Tensor,
+    *,
+    name: str,
+    check_values: bool = False,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> torch.Tensor:
+    """Return native int32 storage, narrowing trusted valid int64 on device.
+
+    Native storage is returned unchanged. Checked normalization rejects values
+    outside the requested range before casting; see :func:`validate_graph_index`.
+    """
+    validate_graph_index(
+        value, name=name, check_values=check_values, min_value=min_value, max_value=max_value
+    )
+    return value if value.dtype == torch.int32 else value.to(dtype=torch.int32)
 
 
 def _dimensions(shape: str) -> tuple[str, ...]:
@@ -104,23 +156,44 @@ def prepare_inputs(
     batch: Mapping[str, Any],
     *,
     auto_convert_inputs: bool = False,
+    check_index_values: bool = True,
 ) -> dict[str, Any]:
     """Return a shallow batch copy with declared native input representations.
 
     Native shapes and dtypes are required by default. Enabling conversion accepts
     only declared alternatives; the supported shape conversion is ``[B,1]`` to
     ``[B]``. Integer casts inspect original finite, integral, representable values
-    regardless of model diagnostics. Floating casts preserve autograd connections.
+    regardless of model diagnostics. With conversion enabled, callers guaranteeing
+    valid int32-representable graph indices may use ``check_index_values=False`` to
+    narrow declared int64 graph fields on device without a host value scan.
+    Floating casts preserve autograd connections.
 
     Raw geometry fields and other undeclared fields pass through for their owning
     helpers to validate. No devices, units, or scientific defaults are changed.
     Only conversion-enabled, omission-permitted conditioning may use ``None`` as
     absence. Final native validation and scientific semantics remain model-owned.
     """
+    return _prepare_inputs(
+        model, batch, auto_convert_inputs=auto_convert_inputs, check_index_values=check_index_values
+    )
+
+
+def _prepare_inputs(
+    model: Any,
+    batch: Mapping[str, Any],
+    *,
+    auto_convert_inputs: bool,
+    check_index_values: bool,
+    wide_indices: frozenset[str] = frozenset(),
+    fixed_values: Mapping[str, torch.Tensor] | None = None,
+) -> dict[str, Any]:
+    """Prepare declared representations, optionally using owned graph metadata."""
     if not isinstance(batch, Mapping):
         raise TypeError("model inputs must be a mapping")
     if not isinstance(auto_convert_inputs, bool):
         raise TypeError("auto_convert_inputs must be boolean")
+    if not isinstance(check_index_values, bool):
+        raise TypeError("check_index_values must be boolean")
     spec = model.spec
     if not isinstance(spec, ModelSpec):
         raise TypeError("model.spec must be a ModelSpec")
@@ -132,8 +205,13 @@ def prepare_inputs(
     # Graph pointers establish B before conditioning can establish its own size.
     names = sorted(spec.tensors, key=lambda name: name != "batch_ptr")
     for name in names:
+        fixed = fixed_values.get(name) if fixed_values is not None else None
         if name not in prepared:
-            continue
+            if fixed is None:
+                continue
+            if name != "batch_ptr":
+                raise ValueError(f"model inputs are missing required fixed graph field {name!r}")
+            prepared[name] = fixed
         value = prepared[name]
         if value is None:
             conditioning = spec.conditioning.get(name)
@@ -169,12 +247,29 @@ def prepare_inputs(
                 )
             value = value[:, 0]
         symbols = matched
-        if value.dtype != declaration.native_dtype:
-            if not auto_convert_inputs or not _allows_dtype(declaration, value.dtype):
-                raise ValueError(
-                    f"{name} must use native dtype {declaration.native_dtype}; got {value.dtype}"
-                )
-            _check_integer_conversion(value, declaration.native_dtype, name=name)
-            value = value.to(dtype=declaration.native_dtype)
+        native = declaration.native_dtype
+        if value.dtype != native:
+            wide_index = (
+                native == torch.int32 and value.dtype == torch.int64 and name in _GRAPH_INDEX_FIELDS
+            )
+            convert = auto_convert_inputs or (wide_index and name in wide_indices)
+            if not convert or not _allows_dtype(declaration, value.dtype):
+                raise ValueError(f"{name} must use native dtype {native}; got {value.dtype}")
+            if wide_index:
+                checked = auto_convert_inputs and check_index_values
+                if fixed is not None:
+                    validate_graph_index(value, name=name, check_values=checked)
+                else:
+                    value = normalize_graph_index(value, name=name, check_values=checked)
+            else:
+                _check_integer_conversion(value, native, name=name)
+                if fixed is None:
+                    value = value.to(dtype=native)
+        if fixed is not None:
+            if value.shape != fixed.shape or value.layout != fixed.layout:
+                raise ValueError(f"{name} must match the fixed graph buffer shape and layout")
+            if value.device != fixed.device:
+                raise ValueError(f"{name} must be on the fixed graph buffer device")
+            value = fixed
         prepared[name] = value
     return prepared

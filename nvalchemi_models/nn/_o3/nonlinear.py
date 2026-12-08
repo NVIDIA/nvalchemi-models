@@ -798,13 +798,15 @@ class SO3RMSNorm(nn.Module):
 
     @torch.autocast("cuda", enabled=False)
     @torch.autocast("cpu", enabled=False)
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
+    def forward(self, features: torch.Tensor, *, inverse_power: bool = False) -> torch.Tensor:
         """Normalize spherical features with degree-balanced RMS scale.
 
         Parameters
         ----------
         features : torch.Tensor
             Spherical features with shape ``(..., (lmax + 1)**2, num_channels)``.
+        inverse_power : bool, default False
+            Use a power of -0.5 for the inverse root, matching FastF32 UMA.
 
         Returns
         -------
@@ -832,7 +834,8 @@ class SO3RMSNorm(nn.Module):
         balance = self._balance_weights.to(dtype=features.dtype)
         mean_square = torch.einsum("...kc,kq->...qc", centered.square(), balance)
         mean_square = mean_square.mean(dim=-1, keepdim=True)
-        scale = torch.rsqrt(mean_square + self.eps)
+        moment = mean_square + self.eps
+        scale = moment.pow(-0.5) if inverse_power else torch.rsqrt(moment)
         if self.affine:
             degree_weight = self.affine_weight.index_select(0, self._degree_indices)
             scale = scale * degree_weight

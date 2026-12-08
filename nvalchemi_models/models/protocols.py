@@ -5,20 +5,96 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from typing import Any, Protocol, Self, TypeVar
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeVar
 
 import torch
 from pydantic import BaseModel
 from torch import nn
 
-from nvalchemi_models.execution import DerivativeSupport, TransformSupport
-from nvalchemi_models.potentials import PotentialOutputs
+from nvalchemi_models.execution import (
+    DerivativeSupport,
+    OperationBinding,
+    OptimizedGraphInputs,
+    TransformSupport,
+)
+from nvalchemi_models.potentials import PotentialOutputs, PotentialRequest
 from nvalchemi_models.specs import ModelSpec
 
-__all__ = ("NativeModel",)
+if TYPE_CHECKING:
+    from nvalchemi_models.geometry import GeometryContext
+
+__all__ = ("NativeModel", "OptimizedFamilyExecution", "OptimizedGraphInputs")
 
 ConfigT = TypeVar("ConfigT", bound=BaseModel, covariant=True)
+
+_RawBatch = Mapping[str, torch.Tensor | int | None]
+
+
+class OptimizedFamilyExecution(Protocol):
+    """Typed owner hooks behind the public preparation and predictor factories.
+
+    A native family's ``_prepare_optimized_execution(example_inputs=None)``
+    creates an independent frozen module; the static owner's optional binder
+    shares read-only packs with a distinct predictor-local registered module.
+    A bound owner can declare a graph policy and/or the other hooks below;
+    ``None`` denotes an unsupported optional hook (legacy omission is allowed).
+    This protocol describes family integration, not an external binding or
+    custom-calculation composition API.
+
+    Raw validation/query receives original caller metadata before normalization.
+    Tensor transforms do not mutate caller inputs or retain graph topology.
+    Numerical hooks are registered bound methods visible to the compiler.
+    Context checks run on the hot path; full frozen-state audits run explicitly
+    or during setup. Extra-state validation augments, not replaces, the common
+    registered-state guard.
+
+    Complete compilation traces a private deep copy of the owner. If ordinary
+    copying would retain pointer-bound packs, cached identities, or guards
+    tied to the original tensors, implement ``__deepcopy__`` using the supplied
+    memo and rebuild the plan and guards against the copied registered tensors.
+    """
+
+    _optimized_graph_inputs: OptimizedGraphInputs | None
+    _prepare_optimized_batch: Callable[[_RawBatch], _RawBatch] | None
+    _validate_optimized_batch: Callable[[_RawBatch], None] | None
+    _validate_optimized_raw_inputs: Callable[[_RawBatch], None] | None
+    _requires_optimized_rebind: Callable[[_RawBatch], bool] | None
+    _validate_optimized_context: Callable[[], None] | None
+    _validate_optimized_state: Callable[[], None] | None
+    _validate_optimized_extra_state: Callable[[], None] | None
+
+    def _bind_optimized_execution(
+        self, *, example_batch: _RawBatch, request: PotentialRequest
+    ) -> nn.Module:
+        """Stage a distinct frozen owner without modifying existing ownership."""
+        ...
+
+    def _prepare_optimized_geometry(
+        self, batch: _RawBatch, *, forces: bool, stress: bool, diagnostics: bool
+    ) -> tuple[Mapping[str, torch.Tensor], GeometryContext]:
+        """Return family core inputs and compatible derivative targets."""
+        ...
+
+    def _build_execution_operations(
+        self,
+        *,
+        mode: str,
+        state: Literal["live", "specialized"],
+        example_inputs: Mapping[str, torch.Tensor] | None,
+    ) -> Sequence[OperationBinding]:
+        """Declare canonical call sites and public candidate records without mutation."""
+        ...
+
+    def _forward_with_operations(
+        self,
+        inputs: Mapping[str, torch.Tensor],
+        *,
+        operation_table: Mapping[str, Callable[..., Any]],
+        halo: object | None,
+    ) -> Mapping[str, torch.Tensor]:
+        """Apply the immutable invocation-local operation selections."""
+        ...
 
 
 class NativeModel(Protocol[ConfigT]):

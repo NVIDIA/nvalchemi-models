@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from tools._checkpoints import (
 
 from ._child import child_main, run_child_batch
 from ._common import progress, runtime_versions
-from ._protocol import MODES, BenchmarkRequest, Execution, Timing, execution_for
+from ._protocol import FASTF32_MODELS, MODES, BenchmarkRequest, Execution, Timing, execution_for
 from ._validation import tolerances_for
 
 __all__ = (
@@ -91,6 +92,11 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
         "--force", action="store_true", help="replace an existing output after a complete run"
     )
     parser.add_argument("--models", help="comma-separated manifest model IDs")
+    parser.add_argument(
+        "--fastf32",
+        action="store_true",
+        help="add optimized native EFS for supported UMA and MACE models",
+    )
     parser.add_argument("--atoms", help="comma-separated alpha-quartz atom counts")
     parser.add_argument("--cache-dir", type=Path, help="checkpoint cache directory")
     parser.add_argument(
@@ -200,6 +206,9 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
     if timing.warmups < 0 or timing.samples < 1 or timing.min_elapsed_ms < 0:
         raise ValueError("timing values must be non-negative and --samples must be positive")
     selected = select_models(parse_models(arguments.models), manifest=load_manifest())
+    fastf32 = bool(getattr(arguments, "fastf32", False))
+    if fastf32 and not any(spec.model in FASTF32_MODELS for spec in selected):
+        raise ValueError("--fastf32 requires at least one supported UMA or MACE model")
     atoms = parse_atoms(arguments.atoms)
     cache_dir = resolve_cache_dir(arguments.cache_dir)
     upstream_python = parse_upstream_pythons(
@@ -210,6 +219,7 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
     )
     rows: list[dict[str, Any]] = []
     for model_index, spec in enumerate(selected, start=1):
+        measure_fastf32 = fastf32 and spec.model in FASTF32_MODELS
         prefix = f"model {model_index}/{len(selected)} {spec.model}"
         progress(f"{prefix}: preparing source and native checkpoints")
         try:
@@ -229,6 +239,17 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
             reason = _artifact_error_message(error)
             progress(f"{prefix}: unavailable: {reason}")
             rows.extend(_unavailable_rows(spec, atoms, reason, arguments.device))
+            if measure_fastf32:
+                rows.extend(
+                    _unavailable_rows(
+                        spec,
+                        atoms,
+                        reason,
+                        arguments.device,
+                        mode="EFS",
+                        variant="fastf32",
+                    )
+                )
             continue
         native_checkpoint_status = resolved.native_cache_status
         provenance = _provenance(resolved, native_checkpoint_status=native_checkpoint_status)
@@ -246,6 +267,11 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 spin_multiplicity=1 if spec.family == "uma" else None,
                 unpaired_spin=0 if spec.family == "uma" else None,
                 representation=_uma_representation(spec),
+            )
+            native = replace(
+                upstream,
+                checkpoint_path=str(resolved.native),
+                execution=execution_for(spec.family, "native", mode),
             )
             progress(f"{prefix}: upstream correctness reference {mode}")
             upstream_outcomes = run_child_batch(upstream_python[spec.family], [upstream.point(576)])
@@ -273,6 +299,8 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         provenance=provenance,
                     )
                 )
+                if measure_fastf32 and mode == "EFS":
+                    rows.extend(_fastf32_rows(spec, native, atoms, [], provenance))
                 continue
             if mode == "training" and not native_qualified:
                 progress(
@@ -289,19 +317,6 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                     )
                 )
                 continue
-            native = BenchmarkRequest(
-                spec.model,
-                spec.family,
-                str(resolved.native),
-                spec.task,
-                arguments.device,
-                timing,
-                execution_for(spec.family, "native", mode),
-                charge=0 if spec.family == "uma" else None,
-                spin_multiplicity=1 if spec.family == "uma" else None,
-                unpaired_spin=0 if spec.family == "uma" else None,
-                representation=_uma_representation(spec),
-            )
             progress(f"{prefix}: native candidate {mode} ({native.execution.execution})")
             native_outcomes = _measure(
                 Path(sys.executable),
@@ -316,8 +331,80 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 not native_outcomes or native_outcomes[0].get("status") != "PASS"
             ):
                 native_qualified = False
+            if measure_fastf32 and mode == "EFS":
+                rows.extend(_fastf32_rows(spec, native, atoms, native_outcomes, provenance))
     progress(f"finished: collected {len(rows)} result row(s)")
     return rows
+
+
+def _fastf32_tolerances(atom_count: int, *, family: str) -> dict[str, dict[str, float]]:
+    """Return the model family's parity limits against its canonical EFS."""
+    if family == "mace":
+        energy = 1e-5 * atom_count
+        return {
+            "energy": {"max_abs": energy, "rms": energy},
+            "forces": {"max_abs": 1e-5, "rms": 1e-5, "relative_rms": 5e-5},
+            "stress": {"max_abs": 1e-6, "rms": 1e-6, "relative_rms": 2e-4},
+        }
+    if family != "uma":
+        raise ValueError(f"unsupported FastF32 capacity family: {family}")
+    return {
+        name: {
+            "max_abs": 5e-5 * (atom_count if name == "energy" else 1),
+            "rms": 5e-5 * (atom_count if name == "energy" else 1),
+            "relative": 0.0,
+        }
+        for name in ("energy", "forces", "stress")
+    }
+
+
+def _fastf32_rows(
+    spec: CheckpointSpec,
+    canonical: BenchmarkRequest,
+    atoms: tuple[int, ...],
+    canonical_outcomes: list[dict[str, Any]],
+    provenance: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Qualify one optimized series against this checkpoint's canonical EFS."""
+    request = replace(
+        canonical, execution=execution_for(spec.family, "native", "EFS", variant="fastf32")
+    )
+    if (
+        not canonical_outcomes
+        or canonical_outcomes[0].get("status") != "PASS"
+        or not isinstance(canonical_outcomes[0].get("validation_outputs"), dict)
+    ):
+        return _unavailable_rows(
+            spec,
+            atoms,
+            "native canonical validation did not produce E/F/S outputs",
+            request.device,
+            mode="EFS",
+            provenance=provenance,
+            variant="fastf32",
+        )
+    progress(f"{spec.model}: FastF32 candidate EFS (compiled)")
+    outcomes = _measure(
+        Path(sys.executable),
+        request,
+        atoms,
+        expected=canonical_outcomes[0]["validation_outputs"],
+        tolerances=_fastf32_tolerances(576, family=spec.family),
+    )
+    if spec.family == "uma":
+        provenance = {
+            **provenance,
+            "validation_reference": {
+                "implementation": "native",
+                "variant": "nvalchemi_models",
+                "execution": "compiled",
+                "compile_derivatives": True,
+                "precision": "strict_fp32",
+                "atom_count": 576,
+            },
+        }
+    progress(f"{spec.model}: FastF32 candidate EFS: {_outcome_summary(outcomes)}")
+    return _rows(spec, request, atoms, outcomes, provenance)
 
 
 def parse_upstream_pythons(values: list[str] | None, families: set[str]) -> dict[str, Path]:
@@ -539,6 +626,8 @@ def _row(
     }
     if representation_proof is not None:
         row["representation_proof"] = dict(representation_proof)
+    if isinstance(outcome.get("execution_proof"), Mapping):
+        row["execution_proof"] = dict(outcome["execution_proof"])
     return row
 
 
@@ -550,6 +639,7 @@ def _unavailable_rows(
     *,
     mode: str | None = None,
     provenance: Mapping[str, Any] | None = None,
+    variant: str | None = None,
 ) -> list[dict[str, Any]]:
     """Create unavailable rows for each requested family/mode/size combination.
 
@@ -567,6 +657,8 @@ def _unavailable_rows(
         Restrict rows to one mode, or include all supported modes.
     provenance : collections.abc.Mapping[str, Any] or None, optional
         Additional source provenance; minimal manifest provenance is used if absent.
+    variant : str or None, optional
+        Identify an unavailable optional FastF32 series separately from canonical execution.
 
     Returns
     -------
@@ -585,7 +677,7 @@ def _unavailable_rows(
     rows = []
     points = (576, *(atom for atom in atoms if atom != 576))
     for selected_mode in modes:
-        execution = execution_for(spec.family, "native", selected_mode)
+        execution = execution_for(spec.family, "native", selected_mode, variant=variant)
         rows.extend(
             {
                 "schema_version": 1,

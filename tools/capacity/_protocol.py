@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 MODES = ("EFS", "training")
+FASTF32_MODELS = frozenset({"mace-mpa-0", "uma-s-1p2p1-omat", "uma-m-1p1-omat"})
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,9 @@ class Execution:
     variant: str
 
 
-def execution_for(family: str, implementation: str, mode: str) -> Execution:
+def execution_for(
+    family: str, implementation: str, mode: str, *, variant: str | None = None
+) -> Execution:
     """Resolve the supported execution path for a family and benchmark curve.
 
     Parameters
@@ -37,6 +40,8 @@ def execution_for(family: str, implementation: str, mode: str) -> Execution:
         ``"upstream"`` reference or ``"native"`` implementation.
     mode : str
         ``"EFS"`` inference or ``"training"`` workload.
+    variant : str or None, optional
+        Opt into ``"fastf32"`` for native UMA or MACE EFS.
 
     Returns
     -------
@@ -55,6 +60,12 @@ def execution_for(family: str, implementation: str, mode: str) -> Execution:
         raise ValueError(f"unsupported implementation: {implementation}")
     if mode not in MODES:
         raise ValueError(f"unsupported capacity mode: {mode}")
+    if variant is not None:
+        if variant != "fastf32":
+            raise ValueError(f"unsupported capacity variant: {variant}")
+        if family not in {"uma", "mace"} or (implementation, mode) != ("native", "EFS"):
+            raise ValueError("FastF32 capacity supports native UMA and MACE EFS inference only")
+        return Execution(implementation, mode, "compiled", variant)
     if family == "uma":
         if implementation == "upstream":
             return Execution(implementation, mode, "eager", "upstream")

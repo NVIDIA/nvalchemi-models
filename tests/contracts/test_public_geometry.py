@@ -483,7 +483,7 @@ def test_matrix_neighbor_prefix_order_is_arbitrary_and_aligned() -> None:
     assert inputs["matrix_vectors"][:, 2].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("layout", ["coo", "matrix", "independent"])
+@pytest.mark.parametrize("layout", ["coo", "matrix", "independent", "optimized_coo"])
 @pytest.mark.parametrize(("forces", "stress"), [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize("validate_inputs", [False, True])
 @pytest.mark.parametrize(
@@ -514,6 +514,13 @@ def test_geometry_derivative_requests_require_grad_context(
         data.pop("edge_shifts")
         data["edge_vectors"] = inputs["edge_vectors"]
         kwargs["mode"] = "independent_edges"
+    elif layout == "optimized_coo":
+        from nvalchemi_models.geometry import _coo_geometry
+
+        factory = _coo_geometry
+        kwargs.update(
+            mode="positions", single_system=True, edge_derivatives=True, position_cell_stress=False
+        )
     with context(), torch.set_grad_enabled(enabled):
         if forces or stress:
             message = (
@@ -526,7 +533,9 @@ def test_geometry_derivative_requests_require_grad_context(
                     data, forces=forces, stress=stress, validate_inputs=validate_inputs, **kwargs
                 )
         else:
-            inputs, _ = factory(data, validate_inputs=validate_inputs, **kwargs)
+            inputs, _ = factory(
+                data, forces=False, stress=False, validate_inputs=validate_inputs, **kwargs
+            )
             assert torch.isfinite(
                 inputs["matrix_vectors" if layout == "matrix" else "edge_vectors"]
             ).all()

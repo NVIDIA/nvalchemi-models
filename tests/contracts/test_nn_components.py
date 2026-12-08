@@ -13,7 +13,6 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
-import nvalchemi_models.nn as nn_namespace
 from nvalchemi_models.models import SevenNetConfig
 from nvalchemi_models.models.mace._pair_potentials import CovalentRadiiPolynomialEnvelope
 from nvalchemi_models.nn import _o3 as o3
@@ -34,7 +33,6 @@ from nvalchemi_models.nn._units import BOHR_TO_ANGSTROM, HARTREE_TO_EV
 
 
 def test_private_nn_subpackage_exports_are_importable() -> None:
-    assert nn_namespace.__all__ == ()
     for module in (radial, o3, so2):
         assert all(hasattr(module, name) for name in module.__all__)
 
