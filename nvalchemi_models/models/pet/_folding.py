@@ -147,10 +147,9 @@ class FoldedEdgeTokens(nn.Module):
 # --------------------------------
 # Reverse-edge combination folding
 # --------------------------------
-# Each edge and its reverse produce two rows with swapped feature halves,
-# [x | y] and [y | x]. Folding computes their shared LayerNorm statistics
-# once and uses two narrower projections to halve the first Linear's work.
-# The MLP runs with each pair's rows adjacent before returning to edge order.
+# Each edge and its reverse produce rows [x | y] and [y | x]. Folding shares
+# their LayerNorm statistics and reduces the first Linear's work.
+# See ``FoldedCombination`` for the derivation.
 
 
 def _pair_plan(reverse_index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -193,8 +192,8 @@ def _pair_plan(reverse_index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
 
 
 # These custom ops replace LayerNorm and SiLU on both rows of each reverse
-# pair. Their custom backwards save only the outputs needed for those gradients.
-# Inductor decomposes them so they still fuse with neighboring work.
+# pair. Their setup contexts save the tensors the custom backwards need to
+# compute gradients. Inductor decomposes them so they still fuse with neighboring work.
 
 
 def _pair_norm(pairs: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -230,18 +229,19 @@ def _pair_norm_setup_context(ctx, inputs, output) -> None:
 
 
 def _pair_norm_backward(ctx, grad_sum, grad_difference, grad_rstd):
-    # With a = (s + t) / 2 and b = (s - t) / 2 the normalized halves and
-    # g_a = g_s + g_t, g_b = g_s - g_t their gradients, the LayerNorm backward
-    # rstd * (g - mean(g) - xhat * mean(g * xhat)) over the 2d row has
-    # mean(g) = sum(g_s) / d and g_a a + g_b b = g_s s + g_t t.
-    # rstd also contributes when differentiating this backward.
+    # ``total`` and ``difference`` are t = a + b and q = a - b, where a and b
+    # are the normalized input halves. Their gradients give gradients
+    # grad_sum + grad_difference and grad_sum - grad_difference for a and b.
+    # In LayerNorm's backward over 2d features, mean(g) is sum(grad_sum) / d
+    # and mean(g * xhat) is sum(grad_sum * t + grad_difference * q) / (2d).
+    # The returned rstd also contributes through grad_rstd.
     total, difference, rstd = ctx.saved_tensors
     d_model = total.shape[1]
     mean_grad = grad_sum.sum(-1, keepdim=True) / d_model
     mean_projection = (grad_sum * total + grad_difference * difference).sum(-1, keepdim=True) / (
         2 * d_model
     )
-    # d(rstd)/dx is -rstd² * xhat / (2d), with xhat = (s ± t) / 2.
+    # d(rstd)/dx is -rstd² * xhat / (2d), with xhat = (t ± q) / 2.
     projection = 0.5 * rstd * (mean_projection + grad_rstd * rstd / (2 * d_model))
     grad_x = rstd * (grad_sum + grad_difference - mean_grad) - (total + difference) * projection
     grad_y = rstd * (grad_sum - grad_difference - mean_grad) - (total - difference) * projection
@@ -293,7 +293,13 @@ _inductor_decomposition.register_decomposition(torch.ops.nvalchemi_pet.pair_silu
 
 
 class FoldedCombination(nn.Module):
-    """``PETModel._combine`` computing each reverse pair once.
+    """Replace reverse concatenation, LayerNorm, first Linear, and SiLU.
+
+    In ``PETModel._combine``, each directed edge's feature vector is
+    concatenated with the feature vector of its reverse edge. The result is
+    passed through LayerNorm, the first Linear, and SiLU. This computes the
+    same activated rows for a reverse pair with less work. The second Linear
+    still runs afterward to produce the final edge features.
 
     Parameters
     ----------
@@ -305,19 +311,51 @@ class FoldedCombination(nn.Module):
 
     Notes
     -----
-    The original concatenation builds one row per directed edge, with its
-    features first and its reverse's features second. For a reverse pair
-    with feature vectors ``x`` and ``y``, that one operation produces rows
-    ``[x | y]`` and ``[y | x]``. Both have the same LayerNorm mean and variance.
-    With ``W = [A | B]``, ``A' = A diag(g_a)``,
-    ``B' = B diag(g_b)``, and normalized halves ``a``, ``b``, the first Linear
-    gives ``A'a + B'b + c`` and ``A'b + B'a + c``. Compute
-    ``P = (A'+B')/2 (a+b) + c`` and ``Q = (A'-B')/2 (a-b)``, then recover
-    the two outputs as ``P + Q`` and ``P - Q``. Two ``d -> 2d`` GEMMs per pair
-    halve the work of the first Linear.
+    Let ``x`` and ``y`` be the features of a directed edge and its reverse,
+    each of width ``d``. PET forms the rows ``[x | y]`` and ``[y | x]``.
+    These rows are permutations of each other, so they share the same
+    LayerNorm mean ``mu`` and variance ``var``. With the shared inverse
+    standard deviation ``r = 1 / sqrt(var + eps)``, the normalized halves
+    are ``a = r * (x - mu)`` and ``b = r * (y - mu)``.
 
-    The MLP runs with each pair's rows adjacent. Edge rows move between
-    orders through :func:`permute_rows`.
+    Split the first Linear's weight as ``W = [A | B]`` and call its bias
+    ``c0``. Split LayerNorm's scale and bias by the same input positions
+    into ``(gamma1, beta1)`` and ``(gamma2, beta2)``. Folding LayerNorm's
+    scale and bias into the first Linear gives::
+
+        A' = A diag(gamma1)
+        B' = B diag(gamma2)
+        c  = c0 + A beta1 + B beta2
+
+    The first Linear's outputs, before SiLU, are::
+
+        z_x = A' a + B' b + c
+        z_y = A' b + B' a + c
+
+    Reversing the edge swaps ``a`` and ``b``. Their sum ``t = a + b``
+    stays the same, and their difference ``q = a - b`` changes sign.
+    Taking the half-sum and half-difference of the preactivations gives::
+
+        P = (z_x + z_y) / 2 = (A' + B') t / 2 + c
+        Q = (z_x - z_y) / 2 = (A' - B') q / 2
+
+    ``FoldedCombination`` computes ``P`` and ``Q`` with two width-``d``
+    projections without forming the concatenated rows. It reconstructs
+    the first Linear's outputs as ``P + Q`` and ``P - Q``, then applies SiLU.
+    With ``output_linear`` denoting the original second Linear, the final
+    edge outputs are::
+
+        out_x = output_linear(silu(P + Q))
+        out_y = output_linear(silu(P - Q))
+
+    ``_pair_plan`` builds maps between edge order and pair order from
+    ``reverse_index``. ``permute_rows`` uses them to place each paired edge
+    next to its reverse. Unused ``-1`` slots become zero rows. ``_pair_norm``
+    computes ``t`` and ``q`` and returns ``r`` for its backward pass.
+    ``__init__`` defines ``plus_linear`` and ``minus_linear``; ``forward``
+    applies them to ``t`` and ``q`` to compute ``P`` and ``Q``. Then
+    ``_pair_silu`` reconstructs and activates the first Linear's outputs.
+    The pair rows are restored to edge order afterward.
     """
 
     def __init__(self, norm: nn.LayerNorm, mlp: nn.Sequential) -> None:
@@ -333,9 +371,9 @@ class FoldedCombination(nn.Module):
         gamma, beta = _f64(norm.weight), _f64(norm.bias)
         bias = _f64(first.bias) + weight @ beta
         weight = weight * gamma
-        a, b = weight[:, :d_model], weight[:, d_model:]
-        self.plus_linear = _frozen_linear(0.5 * (a + b), bias)
-        self.minus_linear = _frozen_linear(0.5 * (a - b), None)
+        weight_a, weight_b = weight[:, :d_model], weight[:, d_model:]
+        self.plus_linear = _frozen_linear(0.5 * (weight_a + weight_b), bias)
+        self.minus_linear = _frozen_linear(0.5 * (weight_a - weight_b), None)
         self.output_linear = second
         self.eps = float(norm.eps)
         self.d_model = d_model
