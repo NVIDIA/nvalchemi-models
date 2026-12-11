@@ -984,7 +984,9 @@ class TestExactAdaptiveSizing:
         assert flagged(raw)["neighbor_overflow"].tolist() == [False]
         # Training traces the double backward through data-dependent K' and E
         # (on CUDA the fused RMSNorm's double backward needs concrete sizes).
-        trainable = exact.train()
+        # make_predictor froze exact's parameters, so train a fresh copy.
+        trainable = PETModel(_adaptive_config(), device="cuda").train()
+        trainable.load_state_dict(ample.state_dict())
         runner = trainable.make_training_runner(raw, request)
         assert not isinstance(runner, _OverflowCheckedRunner)
         outputs = runner(raw)
