@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from typing import Any
 
@@ -189,6 +190,28 @@ def test_runtime_info_and_idempotent_conversion(fake_backend: dict[str, Any]) ->
     assert converted.backend == "fake-fastf32"
     assert converted.runtime_info() is fake_backend["plan"].info
     assert linear_api.FastF32Linear.from_linear(converted) is converted
+
+
+def test_deepcopy_of_prepared_linear_is_rejected_with_recovery_guidance(
+    fake_backend: dict[str, Any],
+) -> None:
+    source = _eligible_linear()
+    copied_source = copy.deepcopy(source)
+    assert copied_source is not source
+
+    converted = linear_api.FastF32Linear.from_linear(source)
+    with pytest.raises(RuntimeError, match="deep-copy the source nn.Linear or model before"):
+        copy.deepcopy(converted)
+
+
+def test_deepcopy_of_parent_containing_prepared_linear_is_rejected(
+    fake_backend: dict[str, Any],
+) -> None:
+    converted = linear_api.FastF32Linear.from_linear(_eligible_linear())
+    parent = nn.Sequential(converted)
+
+    with pytest.raises(RuntimeError, match="deep-copy the source nn.Linear or model before"):
+        copy.deepcopy(parent)
 
 
 def test_real_device_validation_rejects_cpu_weights() -> None:

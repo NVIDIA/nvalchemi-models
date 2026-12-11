@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Never
 
 import torch
 from torch import nn
@@ -129,6 +129,8 @@ class FastF32Linear(nn.Linear):
     training, moving the prepared module, and second derivatives are not
     supported. Source activations and input-adjoint gradients require
     16-byte-aligned CUDA storage; normal PyTorch CUDA allocations satisfy this.
+    Prepared instances cannot be deep-copied directly or through a parent
+    module. Deep-copy the source layer or model before converting its layers.
     """
 
     _fastf32_plan: PreparedGroupedLinear
@@ -218,6 +220,14 @@ class FastF32Linear(nn.Linear):
         if mode:
             raise RuntimeError("FastF32Linear is inference-only and cannot enter train mode")
         return super().train(False)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Never:
+        """Reject copies that would separate this adapter from its prepared plan."""
+        del memo
+        raise RuntimeError(
+            "a prepared FastF32Linear cannot be deep-copied; deep-copy the source "
+            "nn.Linear or model before converting it with FastF32Linear.from_linear()"
+        )
 
     def _apply(
         self,

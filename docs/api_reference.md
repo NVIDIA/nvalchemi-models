@@ -97,7 +97,11 @@ checkout and gives a complete custom recipe.
 `nvalchemi_models.nn` exports `FastF32Linear`. Use
 `FastF32Linear.from_linear(layer)` to prepare a frozen, FP32 CUDA
 `torch.nn.Linear` in evaluation mode. Its preparation and kernel helpers live
-in private modules.
+in private modules. A prepared layer cannot be deep-copied directly or as part
+of a parent module. Deep-copy the source layer or model before converting its
+layers with `FastF32Linear.from_linear()`. `compile_calculation` deep-copies its
+calculation for tracing, so use original `torch.nn.Linear` layers with that API;
+a calculation containing a prepared `FastF32Linear` raises this copy error.
 
 Distributed numerical execution is not yet supported. Built-in models and shared
 runners reject unsupported halo use. A `halo` argument alone does not establish
