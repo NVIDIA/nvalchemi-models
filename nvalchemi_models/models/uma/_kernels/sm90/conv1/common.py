@@ -165,10 +165,10 @@ def _validate_common(
         ("weight_big_gnk", weight_big_gnk),
         ("weight_small_gnk", weight_small_gnk),
     ):
-        _validate_tensor(tensor, name=name, dtype=torch.bfloat16, ndim=3)
+        _validate_tensor(tensor, name=name, dtype=torch.float16, ndim=3)
         _validate_alignment(tensor, name=name)
         if tensor.requires_grad:
-            raise ValueError("BF16x6 packed weights must be frozen")
+            raise ValueError("FP16x3 packed weights must be frozen")
         if tensor.device != device:
             raise ValueError("weights and conv1 tensors must share a CUDA device")
     if isinstance(route_count, bool) or not isinstance(route_count, int):
@@ -178,14 +178,14 @@ def _validate_common(
     total_blocks = route_count * CONV1_PACKED_WEIGHT_BLOCKS
     expected_big_shape = (total_blocks, _PATH_WIDTH, _PATH_WIDTH)
     expected_small_shape = (
-        2 * total_blocks,
+        total_blocks,
         _PATH_WIDTH,
         _PATH_WIDTH,
     )
     if tuple(weight_big_gnk.shape) != expected_big_shape:
         raise ValueError(f"weight_big_gnk must have shape [{total_blocks}, 128, 128]")
     if tuple(weight_small_gnk.shape) != expected_small_shape:
-        raise ValueError(f"weight_small_gnk must have shape [{2 * total_blocks}, 128, 128]")
+        raise ValueError(f"weight_small_gnk must have shape [{total_blocks}, 128, 128]")
     if block_k not in (32, 64):
         raise ValueError("block_k must be 32 or 64")
     if scheduler_policy not in ("nvidia", "balanced"):
@@ -193,3 +193,15 @@ def _validate_common(
     reason = _unavailable_reason(device)
     if reason is not None:
         raise RuntimeError(reason)
+
+
+def _validate_native_weight(tensor, *, name: str, device: torch.device, shape: tuple[int, ...]):
+    """Validate a plan-owned native pack without consulting numerical contents."""
+    _validate_tensor(tensor, name=name, dtype=torch.float16, ndim=len(shape))
+    _validate_alignment(tensor, name=name)
+    if tensor.device != device:
+        raise ValueError(f"{name} and Conv1 tensors must share a CUDA device")
+    if tensor.requires_grad:
+        raise ValueError(f"{name} must be frozen")
+    if tuple(tensor.shape) != shape:
+        raise ValueError(f"{name} must have shape {list(shape)}")

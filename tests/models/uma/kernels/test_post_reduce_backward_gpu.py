@@ -206,3 +206,27 @@ def test_sm90_node_schedule_with_empty_and_split_target_rows():
     expected = _reference(inputs, UMA_S)
     for output, reference in zip(run_fused_target_gate_backward(*inputs), expected, strict=True):
         torch.testing.assert_close(output.cpu(), reference, atol=5e-5, rtol=0)
+
+
+@pytest.mark.exact_capability(9, 0)
+@pytest.mark.parametrize("node_owned", [False, True], ids=["persistent", "node"])
+def test_sm90_published_row_scale_preserves_adjoint_outputs(node_owned):
+    if node_owned:
+        counts = [0, 1, *([33] * 1022)]
+        stagger = min(torch.cuda.get_device_properties(0).multi_processor_count, len(counts))
+        counts[-1 - (stagger - 1) // 2] = 129
+    else:
+        cap = 2 * torch.cuda.get_device_properties(0).multi_processor_count
+        counts = [0, 3, 0, 8 * cap + 1, 0]
+    inputs = _inputs(UMA_S, counts, offset_csr=True)
+    plain = run_fused_target_gate_backward(*inputs)
+    scale = torch.full((sum(counts),), float("nan"), device="cuda", dtype=torch.float32)
+    scaled = run_fused_target_gate_backward(*inputs, row_scale=scale)
+    for actual, expected in zip(scaled, plain, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    amax = torch.stack([raw.abs().amax(dim=1) for raw in scaled[:3]]).amax(dim=0)
+    _, exponent = torch.frexp(amax)
+    expected = torch.exp2((14 - exponent).clamp(-100, 100).float())
+    expected = torch.where(amax == 0, 256.0, expected)
+    torch.testing.assert_close(scale, expected, rtol=0, atol=0)
+    assert torch.isfinite(scale).all()

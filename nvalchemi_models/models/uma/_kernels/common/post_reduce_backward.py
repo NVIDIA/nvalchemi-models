@@ -239,6 +239,7 @@ def _get_compiled(
             return cached
         if key.spec_cache_key != spec.cache_key:
             raise RuntimeError("backward compile key and UMA spec disagree")
+
         edges = cute.sym_int32()
         nodes = cute.sym_int32()
         row_boundaries = cute.sym_int32()
@@ -301,13 +302,18 @@ def _get_compiled(
                 key.layouts[10],
             ),
         )
+        emit_row_scale = len(key.layouts) == 12
+        if emit_row_scale and sm90_module is None:
+            raise ValueError("producer row scales currently require SM90 UMA-S")
         metadata = ()
         if sm90_module is not None:
             sms = _DEVICE_SMS.get(key.device_index)
             if sms is None:
                 sms = torch.cuda.get_device_properties(key.device_index).multi_processor_count
                 _DEVICE_SMS[key.device_index] = sms
-            operation, values = sm90_module.prepare_operation(node_owned=node_owned, sms=sms)
+            operation, values = sm90_module.prepare_operation(
+                node_owned=node_owned, sms=sms, emit_row_scale=emit_row_scale
+            )
             table_key = (key.device_index, node_owned)
             table = _TABLES.get(table_key)
             if table is None:
@@ -327,6 +333,15 @@ def _get_compiled(
             *fake_tensors,
             stream=make_fake_stream(use_tvm_ffi_env_stream=False),
             options="--enable-tvm-ffi",
+            **(
+                {
+                    "mRowScale": _fake_tensor(cutlass.Float32, (edges,), (1,))
+                    if emit_row_scale
+                    else None
+                }
+                if sm90_module is not None
+                else {}
+            ),
         )
         _CACHE[cache_key] = (compiled, metadata)
         return compiled, metadata
@@ -396,6 +411,7 @@ def run_fused_target_gate_backward(
     auxiliary: torch.Tensor,
     *,
     spec: UMASpec = UMA_S,
+    row_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return raw0/raw1/raw2 and dWigner without a grad-source arena."""
     target_row_ptr = compact_indices(target_row_ptr, name="target_row_ptr")
@@ -450,12 +466,28 @@ def run_fused_target_gate_backward(
     if reason is not None:
         raise RuntimeError(reason)
     with torch.cuda.device(device):
-        key = _compile_key(runtime_tensors, spec=spec)
+        if row_scale is not None:
+            _validate_tensor(row_scale, name="row_scale", dtype=torch.float32, ndim=1)
+            if (
+                row_scale.device != device
+                or row_scale.shape != (edges,)
+                or not row_scale.is_contiguous()
+                or row_scale.data_ptr() % _ALIGNMENT
+            ):
+                raise ValueError(
+                    "row_scale must be aligned contiguous FP32[edges] on the input device"
+                )
+        key = _compile_key(
+            runtime_tensors + ((row_scale,) if row_scale is not None else ()), spec=spec
+        )
         compiled, metadata = _get_compiled(
             key, spec=spec, layout=layout, nodes_count=nodes, edges_count=edges
         )
         stream = torch.cuda.current_stream(device)
-        compiled(*runtime_tensors, *metadata, CUstream(stream.cuda_stream))
+        if row_scale is None:
+            compiled(*runtime_tensors, *metadata, CUstream(stream.cuda_stream))
+        else:
+            compiled(*runtime_tensors, *metadata, CUstream(stream.cuda_stream), row_scale)
     return raw0, raw1, raw2, grad_wigner
 
 

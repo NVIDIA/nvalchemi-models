@@ -111,7 +111,9 @@ def fake_backend(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        _registry, "get_backend", lambda device: SimpleNamespace(conv1_route_tile_rows=64)
+        _registry,
+        "get_backend",
+        lambda device: SimpleNamespace(name="sm80", conv1_route_tile_rows=64),
     )
 
     def host_schedule(ptr, route_ids, **kwargs):
@@ -172,7 +174,8 @@ def fake_backend(monkeypatch):
         def __init__(self, plan):
             self.plan = plan
 
-        def __call__(self, source, values, edges, wigner):
+        def __call__(self, source, values, edges, wigner, *, source_row_scale=None):
+            assert source_row_scale is None  # This CPU fixture models the SM80 policy.
             calls.append("radial-wigner")
             from nvalchemi_models.models.uma._kernels.spec import UMA_S
 
@@ -218,7 +221,10 @@ def fake_backend(monkeypatch):
         def __init__(self, banks, bias, spec):
             self.banks, self.bias, self.spec = banks, bias, spec
 
-        def run_boundary(self, first, a, b, c, inverse, target_ptr, *, edge_tiles, node_tiles):
+        def run_boundary(
+            self, first, a, b, c, inverse, target_ptr, *, edge_tiles, node_tiles, row_scale=None
+        ):
+            assert row_scale is None  # SM80 publishes no FP16 scaling metadata.
             calls.append("boundary")
             values = first.run((a, b, c), edge_tiles)
             chunks = values.split(self.spec.m_row_counts, 1)

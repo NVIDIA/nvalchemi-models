@@ -39,6 +39,7 @@ from cutlass.memory import SmemAllocator
 
 from nvalchemi_models.models.uma._kernels.common.post_reduce_backward import _copy_async
 
+from ..common.row_scaling import row_scale_from_amax
 from .post_reduce_backward_layout import (
     _CLASS_BASE,
     _CLASS_OF_SLOT,
@@ -361,11 +362,28 @@ def _locate(
     return t, rb, re
 
 
+def _store_raw_max(dst, value, row_max_bits, emit_row_scale):
+    _store_raw(dst, value)
+    if cutlass.const_expr(emit_row_scale):
+        row_max_bits = cutlass.max(
+            row_max_bits, value.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+        )
+    return row_max_bits
+
+
 class _PostReduceGate:
-    def __init__(self, *, grid_cap: int, stages: int = STAGES, wide_offsets: bool = False):
+    def __init__(
+        self,
+        *,
+        grid_cap: int,
+        stages: int = STAGES,
+        wide_offsets: bool = False,
+        emit_row_scale: bool = False,
+    ):
         self.grid_cap = grid_cap
         self.stages = stages
         self.wide_offsets = wide_offsets
+        self.emit_row_scale = emit_row_scale
 
     @cute.jit
     def __call__(
@@ -383,11 +401,12 @@ class _PostReduceGate:
         mGW: cute.Tensor,
         mTab: cute.Tensor,
         stream: CUstream,
+        mRowScale=None,
     ):
         grid_x = cutlass.max(1, cutlass.min(mAct.shape[0], self.grid_cap))
-        self.kernel(mGA, mGN, mAct, mBias, mW, mRP, mAux, mRaw0, mRaw1, mRaw2, mGW, mTab).launch(
-            grid=[grid_x, 1, 1], block=[THREADS, 1, 1], stream=stream
-        )
+        self.kernel(
+            mGA, mGN, mAct, mBias, mW, mRP, mAux, mRaw0, mRaw1, mRaw2, mGW, mTab, mRowScale
+        ).launch(grid=[grid_x, 1, 1], block=[THREADS, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel(
@@ -404,7 +423,9 @@ class _PostReduceGate:
         mRaw2: cute.Tensor,
         mGW: cute.Tensor,
         mTab: cute.Tensor,
+        mRowScale,
     ):
+        emit_row_scale = self.emit_row_scale
         S = self.stages
         W = self.wide_offsets
         tid, _, _ = cute.arch.thread_idx()
@@ -413,6 +434,8 @@ class _PostReduceGate:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         smem = SmemAllocator()
+        if cutlass.const_expr(self.emit_row_scale):
+            sRowMax = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((WARPS,)), 16)
         sStage = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout((S, STAGE_FLOATS1), stride=(STAGE_FLOATS1, 1)), 16
         )
@@ -635,6 +658,7 @@ class _PostReduceGate:
 
             # Gate prefixes become available with each complete source class.
             # Each arithmetic update retains the original row association.
+            row_max_bits = cutlass.Uint32(0)
             gate0 = cutlass.Float32(0.0)
             gate1 = cutlass.Float32(0.0)
             g0 = cur[ROWS + 0]
@@ -667,9 +691,15 @@ class _PostReduceGate:
                     gate0 = _mul_rn(dx[1], cur[1])
                     gate1 = _mul_rn(dx[2], cur[2])
                     p0c = mRaw0.iterator + (_offset_index(e, W) * (5 * CH) + tid)
-                    _store_raw(p0c + 2 * CH, _mul_rn(dx[0], cur[ROWS + 2]))
-                    _store_raw(p0c + 3 * CH, _mul_rn(dx[1], g0))
-                    _store_raw(p0c + 4 * CH, _mul_rn(dx[2], g1))
+                    row_max_bits = _store_raw_max(
+                        p0c + 2 * CH, _mul_rn(dx[0], cur[ROWS + 2]), row_max_bits, emit_row_scale
+                    )
+                    row_max_bits = _store_raw_max(
+                        p0c + 3 * CH, _mul_rn(dx[1], g0), row_max_bits, emit_row_scale
+                    )
+                    row_max_bits = _store_raw_max(
+                        p0c + 4 * CH, _mul_rn(dx[2], g1), row_max_bits, emit_row_scale
+                    )
                 elif cutlass.const_expr(c == 1):
                     gate0 = _acc_rn(gate0, dx[3], cur[3])
                     gate0 = _acc_rn(gate0, dx[5], cur[5])
@@ -677,19 +707,58 @@ class _PostReduceGate:
                     gate1 = _acc_rn(gate1, dx[6], cur[6])
                     p0c = mRaw0.iterator + (_offset_index(e, W) * (5 * CH) + tid)
                     p1c = mRaw1.iterator + (_offset_index(e, W) * (4 * CH) + tid)
-                    _store_raw(p0c, _mul_rn(gate0, _add_rn(cutlass.Float32(1.0), -g0)))
-                    _store_raw(p1c, _mul_rn(dx[3], g0))
-                    _store_raw(p1c + CH, _mul_rn(dx[4], g1))
-                    _store_raw(p1c + 2 * CH, _mul_rn(dx[5], g0))
-                    _store_raw(p1c + 3 * CH, _mul_rn(dx[6], g1))
+                    row_max_bits = _store_raw_max(
+                        p0c,
+                        _mul_rn(gate0, _add_rn(cutlass.Float32(1.0), -g0)),
+                        row_max_bits,
+                        emit_row_scale,
+                    )
+                    row_max_bits = _store_raw_max(
+                        p1c, _mul_rn(dx[3], g0), row_max_bits, emit_row_scale
+                    )
+                    row_max_bits = _store_raw_max(
+                        p1c + CH, _mul_rn(dx[4], g1), row_max_bits, emit_row_scale
+                    )
+                    row_max_bits = _store_raw_max(
+                        p1c + 2 * CH, _mul_rn(dx[5], g0), row_max_bits, emit_row_scale
+                    )
+                    row_max_bits = _store_raw_max(
+                        p1c + 3 * CH, _mul_rn(dx[6], g1), row_max_bits, emit_row_scale
+                    )
                 else:
                     gate1 = _acc_rn(gate1, dx[7], cur[7])
                     gate1 = _acc_rn(gate1, dx[8], cur[8])
                     p0c = mRaw0.iterator + (_offset_index(e, W) * (5 * CH) + tid)
                     p2c = mRaw2.iterator + (_offset_index(e, W) * (2 * CH) + tid)
-                    _store_raw(p0c + CH, _mul_rn(gate1, _add_rn(cutlass.Float32(1.0), -g1)))
-                    _store_raw(p2c, _mul_rn(dx[7], g1))
-                    _store_raw(p2c + CH, _mul_rn(dx[8], g1))
+                    row_max_bits = _store_raw_max(
+                        p0c + CH,
+                        _mul_rn(gate1, _add_rn(cutlass.Float32(1.0), -g1)),
+                        row_max_bits,
+                        emit_row_scale,
+                    )
+                    row_max_bits = _store_raw_max(
+                        p2c, _mul_rn(dx[7], g1), row_max_bits, emit_row_scale
+                    )
+                    row_max_bits = _store_raw_max(
+                        p2c + CH, _mul_rn(dx[8], g1), row_max_bits, emit_row_scale
+                    )
+
+            if cutlass.const_expr(self.emit_row_scale):
+                for offset in (16, 8, 4, 2, 1):
+                    row_max_bits = cutlass.max(
+                        row_max_bits, cute.arch.shuffle_sync_bfly(row_max_bits, offset=offset)
+                    )
+                if lane == 0:
+                    sRowMax[warp] = row_max_bits
+                cute.arch.sync_threads()
+                if tid == 0:
+                    edge_max = cutlass.Uint32(0)
+                    for w in cutlass.range_constexpr(WARPS):
+                        edge_max = cutlass.max(edge_max, sRowMax[w])
+                    mRowScale[_offset_index(e, W)] = row_scale_from_amax(
+                        edge_max.bitcast(cutlass.Float32)
+                    )
+                cute.arch.sync_threads()
 
             # Transposed butterfly: 35 partials -> 2 per lane.
             vals = _butterfly(part, lane)

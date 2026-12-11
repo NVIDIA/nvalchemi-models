@@ -108,7 +108,7 @@ def test_conv1_multiroute_compiles_without_backend_discovery(monkeypatch, capabi
     from nvalchemi_models.models.uma._kernels import _registry
 
     # Only hardware discovery is simulated; use the real registry and plan.
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index: capability)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: capability)
     device = torch.device("cuda:0")
     backend = _registry.get_backend(device)
     torch._dynamo.reset()

@@ -20,6 +20,7 @@ from cutlass.memory import SmemAllocator
 
 from nvalchemi_models.models.uma._kernels.common.post_reduce_backward import _copy_async
 
+from ..common.row_scaling import row_scale_from_amax
 from .post_reduce_backward_layout import (
     _CLASS_BASE,
     _CLASS_OF_SLOT,
@@ -227,6 +228,16 @@ def _store4_hint(dst, values, policy):
     prims.store_ext(vec, dst.iterator, l2_cache_hint=policy)
 
 
+def _store4_max(dst, values, policy, row_max_bits, emit_row_scale):
+    _store4_hint(dst, values, policy)
+    if cutlass.const_expr(emit_row_scale):
+        for v in range(4):
+            row_max_bits = cutlass.max(
+                row_max_bits, values[v].bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+            )
+    return row_max_bits
+
+
 def _load4(src):
     f = cute.make_rmem_tensor((4,), cutlass.Float32)
     cute.autovec_copy(src, f)
@@ -325,6 +336,16 @@ def _payload_index(edge: cutlass.Uint64):
     return cutlass.Int64(edge)
 
 
+@cute.jit
+def _publish_row_scale(row_max_bits, mRowScale, payload, lane):
+    for offset in cutlass.range_constexpr(5):
+        row_max_bits = cutlass.max(
+            row_max_bits, cute.arch.shuffle_sync_bfly(row_max_bits, offset=1 << offset)
+        )
+    if lane == 0:
+        mRowScale[payload] = row_scale_from_amax(row_max_bits.bitcast(cutlass.Float32))
+
+
 def _compute_edge(
     sPanel4,
     stage,
@@ -343,7 +364,10 @@ def _compute_edge(
     xv,
     gather_meta,
     policy,
+    mRowScale,
+    emit_row_scale,
 ):
+    row_max_bits = cutlass.Uint32(0)
     cur = cute.make_rmem_tensor((ROWS + 3, 4), cutlass.Float32)
     _load_panel_rows(cur, sPanel4, warp, stage, lane, (0, 1, 2))
     dx0 = cute.make_rmem_tensor((3, 4), cutlass.Float32)
@@ -361,14 +385,26 @@ def _compute_edge(
     p0 = cute.make_tensor(
         mRaw0.iterator, cute.make_layout((mRaw0.shape[0], 5, 32, 4), stride=(5 * CH, CH, 4, 1))
     )
-    _store4_hint(
-        p0[payload, 2, lane, None], [_mul_rn(dx0[0, v], cur[11, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p0[payload, 2, lane, None],
+        [_mul_rn(dx0[0, v], cur[11, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
-        p0[payload, 3, lane, None], [_mul_rn(dx0[1, v], cur[9, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p0[payload, 3, lane, None],
+        [_mul_rn(dx0[1, v], cur[9, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
-        p0[payload, 4, lane, None], [_mul_rn(dx0[2, v], cur[10, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p0[payload, 4, lane, None],
+        [_mul_rn(dx0[2, v], cur[10, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
 
     _load_panel_rows(cur, sPanel4, warp, stage, lane, (3, 4, 5, 6))
@@ -383,22 +419,40 @@ def _compute_edge(
     p1 = cute.make_tensor(
         mRaw1.iterator, cute.make_layout((mRaw1.shape[0], 4, 32, 4), stride=(4 * CH, CH, 4, 1))
     )
-    _store4_hint(
-        p1[payload, 0, lane, None], [_mul_rn(dx1[0, v], cur[9, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p1[payload, 0, lane, None],
+        [_mul_rn(dx1[0, v], cur[9, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
-        p1[payload, 1, lane, None], [_mul_rn(dx1[1, v], cur[10, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p1[payload, 1, lane, None],
+        [_mul_rn(dx1[1, v], cur[10, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
-        p1[payload, 2, lane, None], [_mul_rn(dx1[2, v], cur[9, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p1[payload, 2, lane, None],
+        [_mul_rn(dx1[2, v], cur[9, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
-        p1[payload, 3, lane, None], [_mul_rn(dx1[3, v], cur[10, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p1[payload, 3, lane, None],
+        [_mul_rn(dx1[3, v], cur[10, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
+    row_max_bits = _store4_max(
         p0[payload, 0, lane, None],
         [_mul_rn(gate0[v], _add_rn(cutlass.Float32(1.0), -cur[9, v])) for v in range(4)],
         policy,
+        row_max_bits,
+        emit_row_scale,
     )
 
     _load_panel_rows(cur, sPanel4, warp, stage, lane, (7, 8))
@@ -413,17 +467,30 @@ def _compute_edge(
     p2 = cute.make_tensor(
         mRaw2.iterator, cute.make_layout((mRaw2.shape[0], 2, 32, 4), stride=(2 * CH, CH, 4, 1))
     )
-    _store4_hint(
-        p2[payload, 0, lane, None], [_mul_rn(dx2[0, v], cur[10, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p2[payload, 0, lane, None],
+        [_mul_rn(dx2[0, v], cur[10, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
-        p2[payload, 1, lane, None], [_mul_rn(dx2[1, v], cur[10, v]) for v in range(4)], policy
+    row_max_bits = _store4_max(
+        p2[payload, 1, lane, None],
+        [_mul_rn(dx2[1, v], cur[10, v]) for v in range(4)],
+        policy,
+        row_max_bits,
+        emit_row_scale,
     )
-    _store4_hint(
+    row_max_bits = _store4_max(
         p0[payload, 1, lane, None],
         [_mul_rn(gate1[v], _add_rn(cutlass.Float32(1.0), -cur[10, v])) for v in range(4)],
         policy,
+        row_max_bits,
+        emit_row_scale,
     )
+
+    if cutlass.const_expr(emit_row_scale):
+        _publish_row_scale(row_max_bits, mRowScale, payload, lane)
 
     vals = _finish_prefix(red0, red1, red2, lane)
     _write_wigner(vals[0], vals[1], bias0, bias1, mGW, e, lane, gather_meta)
@@ -591,11 +658,12 @@ def _bias_entries(
 
 
 class _NodeVectorClassCache:
-    def __init__(self, *, stagger_cap, cache_count=CACHE_COUNT):
+    def __init__(self, *, stagger_cap, cache_count=CACHE_COUNT, emit_row_scale=False):
         if not 0 <= cache_count <= NBLK:
             raise ValueError("cache_count must be between zero and 111")
         self.cache_count = cache_count
         self.stagger_cap = stagger_cap
+        self.emit_row_scale = emit_row_scale
 
     @cute.jit
     def __call__(
@@ -613,10 +681,13 @@ class _NodeVectorClassCache:
         mGW: cute.Tensor,
         mTab: cute.Tensor,
         stream: CUstream,
+        mRowScale=None,
     ):
         num_nodes = mRP.shape[0] - 1
         stagger = cutlass.min(num_nodes, self.stagger_cap)
-        self.kernel(mGA, mGN, mAct, mBias, mW, mRP, mAux, mRaw0, mRaw1, mRaw2, mGW, mTab).launch(
+        self.kernel(
+            mGA, mGN, mAct, mBias, mW, mRP, mAux, mRaw0, mRaw1, mRaw2, mGW, mTab, mRowScale
+        ).launch(
             grid=[num_nodes + stagger, 1, 1],
             block=[THREADS, 1, 1],
             min_blocks_per_mp=1,
@@ -639,6 +710,7 @@ class _NodeVectorClassCache:
         mRaw2: cute.Tensor,
         mGW: cute.Tensor,
         mTab: cute.Tensor,
+        mRowScale,
     ):
         C = self.cache_count
         tid, _, _ = cute.arch.thread_idx()
@@ -792,6 +864,8 @@ class _NodeVectorClassCache:
                         xv,
                         gather_meta,
                         policy,
+                        mRowScale,
+                        self.emit_row_scale,
                     )
                     edge = current + cutlass.Uint64(WARPS)
                     stage = stage + 1

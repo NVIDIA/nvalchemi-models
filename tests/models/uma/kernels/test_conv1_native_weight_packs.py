@@ -114,15 +114,37 @@ def test_conv1_native_packs_are_registered_and_rebased_on_owner_copy():
     copied._check_prepared()
 
 
-@pytest.mark.exact_capability(8, 0)
+@pytest.mark.cuda
 @pytest.mark.parametrize("routes", [1, 2])
-def test_sm80_native_packs_match_live_weights_and_support_two_streams(monkeypatch, routes):
+@pytest.mark.parametrize("rows", [1, 65, 129, 257])
+def test_native_packs_match_live_weights_and_support_two_streams(monkeypatch, routes, rows):
     from nvalchemi_models._kernels.fastf32.linear.route_schedule import (
         build_route_row_schedule_device,
     )
     from nvalchemi_models.models.uma._kernels import dispatch
     from nvalchemi_models.models.uma._kernels.conv1 import prepare_uma_conv1
-    from nvalchemi_models.models.uma._kernels.sm80.conv1 import backward_grouped, scheduled_forward
+
+    capability = torch.cuda.get_device_capability()
+    if capability == (8, 0):
+        from nvalchemi_models.models.uma._kernels.sm80.conv1 import (
+            backward_grouped as native_backward,
+        )
+        from nvalchemi_models.models.uma._kernels.sm80.conv1 import (
+            scheduled_forward as native_forward,
+        )
+
+        forward_packer = "_weight_packer"
+    elif capability == (9, 0):
+        from nvalchemi_models.models.uma._kernels.sm90.conv1 import (
+            backward as native_backward,
+        )
+        from nvalchemi_models.models.uma._kernels.sm90.conv1 import (
+            forward as native_forward,
+        )
+
+        forward_packer = "prepare_forward_weights"
+    else:
+        pytest.skip("native Conv1 packs require SM80 or SM90")
 
     device = torch.device("cuda:0")
     generator = torch.Generator(device=device).manual_seed(7124 + routes)
@@ -144,18 +166,17 @@ def test_sm80_native_packs_match_live_weights_and_support_two_streams(monkeypatc
     assert plan._native_forward is not None
     assert plan._native_backward_big is not None
     assert plan._native_backward_small is not None
-    rows = 65
     sources = [random((rows, width)) for width in UMA_S.conv1_input_widths]
     grad_output = random((rows, UMA_S.conv1_activated_width))
     schedule = None
     if routes > 1:
         schedule = build_route_row_schedule_device(
-            torch.tensor([0, 33, rows], device=device),
+            torch.tensor([0, rows // 2, rows], device=device),
             torch.tensor([0, 1], device=device),
             rows=rows,
             row_capacity=rows,
             route_count=routes,
-            tile_rows=64,
+            tile_rows=plan.route_tile_rows,
         )
     row_tiles = None if schedule is None else schedule.operands().table
 
@@ -198,8 +219,8 @@ def test_sm80_native_packs_match_live_weights_and_support_two_streams(monkeypatc
     producer = torch.cuda.current_stream(device)
     results = []
     with monkeypatch.context() as patch:
-        patch.setattr(scheduled_forward, "_weight_packer", unexpected_repack)
-        patch.setattr(backward_grouped, "prepare_backward_weights", unexpected_repack)
+        patch.setattr(native_forward, forward_packer, unexpected_repack)
+        patch.setattr(native_backward, "prepare_backward_weights", unexpected_repack)
         for stream, values in zip(streams, inputs, strict=True):
             stream.wait_stream(producer)
             with torch.cuda.stream(stream):
@@ -221,7 +242,7 @@ def test_sm80_native_packs_match_live_weights_and_support_two_streams(monkeypatc
     big.zero_()
     small.zero_()
     second, _ = live_forward(big, small)
-    fresh_native = scheduled_forward.prepare_forward_weights(big, small)
+    fresh_native = native_forward.prepare_forward_weights(big, small)
     reference, _ = live_forward(big, small, fresh_native)
     assert not torch.equal(first, second)
     torch.testing.assert_close(second, reference, atol=0, rtol=0)

@@ -33,8 +33,9 @@ def test_sm90_packed_conversion_and_ftz_math(sm90_primitives):
     def kernel(pairs, args, packed, results):
         tidx, _, _ = cute.arch.thread_idx()
         if tidx < 7:
-            word = forward.cvt_pack_bf16x2(pairs[tidx, 0], pairs[tidx, 1])
-            packed[tidx] = forward.bits_to_f32(word).bitcast(cutlass.Int32)
+            high = pairs[tidx, 0].to(cutlass.Float16)
+            low = pairs[tidx, 1].to(cutlass.Float16)
+            packed[tidx] = forward.pack_f16x2(high, low)
             results[tidx, 0] = forward.ex2_approx(args[tidx, 0])
             results[tidx, 1] = forward.rcp_approx(args[tidx, 1])
 
@@ -46,11 +47,11 @@ def test_sm90_packed_conversion_and_ftz_math(sm90_primitives):
     pairs = torch.tensor(
         [
             [1.0, 2.0],
-            [1.00390625, 1.01171875],
+            [1.0 + 2.0**-11, 1.0 + 3.0 * 2.0**-11],
             [-0.0, 0.0],
             [largest, -largest],
             [float("inf"), -float("inf")],
-            [2.0**-133, 2.0**-134],
+            [2.0**-24, 2.0**-25],
             [0.0, 0.0],
         ],
         dtype=torch.float32,
@@ -74,7 +75,7 @@ def test_sm90_packed_conversion_and_ftz_math(sm90_primitives):
     tensors = tuple(from_dlpack(t, assumed_align=16) for t in (pairs, args, packed, results))
     cute.compile(launch, *tensors)(*tensors)
     expected_packed = torch.tensor(
-        [0x3F804000, 0x3F803F82, -0x80000000, 0x7F80FF80, 0x7F80FF80, 0x00010000, 0],
+        [0x3C004000, 0x3C003C02, -0x80000000, 0x7C00FC00, 0x7C00FC00, 0x00010000, 0],
         dtype=torch.int32,
     )
     expected_results = torch.tensor(

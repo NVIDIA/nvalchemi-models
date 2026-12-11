@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Prepared BF16x6 plan for gated UMA SO(2) Conv1.
+Prepared FastF32 plan for gated UMA SO(2) Conv1.
 
 The real m=0 matrix and Gaussian three-product m>0 matrices are packed once as
 uniform 128-by-128 paths shared by both native implementations. SM80 uses
 HMMA/cp.async with spec-specific forward and dX schedules. SM90 retains its
-tuned UMA-S WGMMA/TMA path.
+tuned UMA-S scaled-FP16x3 WGMMA/TMA path.
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ DEFAULT_CONV1_SCHEDULER_POLICY: SchedulerPolicy = "balanced"
 DEFAULT_CONV1_FORWARD_CTA_CAP_PER_SM: CTACapPerSM = 2
 DEFAULT_CONV1_BACKWARD_CTA_CAP_PER_SM: CTACapPerSM = 2
 CONV1_SM80_BACKEND = "bf16x6_uma_conv1_sm80_hmma_cpasync_gate_bundled_3m_bm64"
-CONV1_SM90_BACKEND = "bf16x6_uma_conv1_sm90_persistent_rs_wgmma_3m"
+CONV1_SM90_BACKEND = "fp16x3_uma_conv1_sm90_persistent_rs_wgmma_3m"
 # Retain the original architecture-independent alias for compatibility.
 CONV1_BACKEND = CONV1_SM90_BACKEND
 
@@ -309,10 +309,8 @@ class PreparedUMASConv1:
             scheduler_policy=self.scheduler_policy,
             backward_cta_cap_per_sm=self.backward_cta_cap_per_sm,
         )
-        if self._native_backward_big is not None:
+        if backend == CONV1_SM80_BACKEND and self._native_backward_big is not None:
             backward_launches -= 1  # Frozen SM80 plans do not relaunch the weight packer.
-        if backend == CONV1_SM90_BACKEND and self._native_forward is not None:
-            forward_launches += 3  # Flag initialization, scan, and the second gated leaf.
         return UMASConv1RuntimeInfo(
             backend=backend,
             prepare_calls=1,
@@ -581,7 +579,7 @@ def prepare_uma_conv1(
     backward_cta_cap_per_sm: CTACapPerSM = DEFAULT_CONV1_BACKWARD_CTA_CAP_PER_SM,
     retain_source_guards: bool = True,
 ) -> PreparedUMASConv1:
-    """Prepare Conv1 with an optional native fast pack for Hopper."""
+    """Prepare matched architecture-native Conv1 for frozen weights."""
     spec = canonicalize_uma_spec(spec)
     if not isinstance(retain_source_guards, bool):
         raise TypeError("retain_source_guards must be a bool")
@@ -629,13 +627,26 @@ def prepare_uma_conv1(
     )
     if len(blocks) != spec.conv1_packed_weight_blocks:
         raise RuntimeError("unexpected Gaussian conv1 weight-pack size")
-    packed_weights, _ = prepare_weight_pack(
-        blocks,
-        paths,
-        path_width=128,
-        guard_sources=matrices,
-        retain_source_guards=retain_source_guards,
-    )
+    if matrices[0].device.type == "cuda" and get_backend_name(matrices[0].device) == "sm90":
+        from nvalchemi_models.models.uma._kernels._fp16x3 import (  # noqa: PLC0415
+            prepare_fp16x3_weights,
+        )
+
+        packed_weights = prepare_fp16x3_weights(
+            blocks,
+            paths,
+            path_width=128,
+            guard_sources=matrices,
+            retain_source_guards=retain_source_guards,
+        )
+    else:
+        packed_weights, _ = prepare_weight_pack(
+            blocks,
+            paths,
+            path_width=128,
+            guard_sources=matrices,
+            retain_source_guards=retain_source_guards,
+        )
 
     if not isinstance(bias, torch.Tensor):
         raise TypeError("bias must be a torch.Tensor")
@@ -663,14 +674,21 @@ def prepare_uma_conv1(
     native_forward = native_backward_big = native_backward_small = None
     native_guards = ()
     backend = get_backend(packed_weights.device)
-    if backend.name == "sm80" and spec == UMA_S:
-        # The tuned SM80 visitor needs an extra layout, not different math.
-        from nvalchemi_models.models.uma._kernels.sm80.conv1.backward_grouped import (  # noqa: PLC0415 - optional CuTe dependency
-            prepare_backward_weights,
-        )
-        from nvalchemi_models.models.uma._kernels.sm80.conv1.scheduled_forward import (  # noqa: PLC0415 - optional CuTe dependency
-            prepare_forward_weights,
-        )
+    if spec == UMA_S:
+        if backend.name == "sm80":
+            from nvalchemi_models.models.uma._kernels.sm80.conv1.backward_grouped import (  # noqa: PLC0415
+                prepare_backward_weights,
+            )
+            from nvalchemi_models.models.uma._kernels.sm80.conv1.scheduled_forward import (  # noqa: PLC0415
+                prepare_forward_weights,
+            )
+        else:
+            from nvalchemi_models.models.uma._kernels.sm90.conv1.backward import (  # noqa: PLC0415
+                prepare_backward_weights,
+            )
+            from nvalchemi_models.models.uma._kernels.sm90.conv1.forward import (  # noqa: PLC0415
+                prepare_forward_weights,
+            )
 
         native_forward = prepare_forward_weights(
             packed_weights.forward_big, packed_weights.forward_small
@@ -686,17 +704,6 @@ def prepare_uma_conv1(
                 ("native Conv1 backward small weights", native_backward_small),
             )
         )
-        packed_weights.check()
-    elif backend.name == "sm90" and spec == UMA_S:
-        from nvalchemi_models.models.uma._kernels.sm90.conv1._forward_guard import (  # noqa: PLC0415
-            prepare_scaled_forward_weights,
-        )
-
-        native_forward = prepare_scaled_forward_weights(blocks, paths)
-        if native_forward is not None:
-            native_guards = (
-                TensorGuard.capture("native Conv1 FP16 forward weights", native_forward),
-            )
         packed_weights.check()
 
     return PreparedUMASConv1(

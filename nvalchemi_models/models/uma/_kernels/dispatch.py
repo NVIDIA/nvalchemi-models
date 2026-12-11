@@ -121,10 +121,13 @@ def run_conv1_forward(
     row_tiles: torch.Tensor | None = None,
     route_count: int = 1,
     native_forward: torch.Tensor | None = None,
+    row_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the complete native Conv1 forward implementation."""
     module, spec = _native_module(m0, spec)
     native_options = {} if native_forward is None else {"native_forward": native_forward}
+    if row_scale is not None:
+        native_options["row_scale"] = row_scale
     return module.run_conv1_forward(
         m0,
         m1,
@@ -183,6 +186,7 @@ def run_conv1_dx_out(
     route_count: int = 1,
     native_backward_big: torch.Tensor | None = None,
     native_backward_small: torch.Tensor | None = None,
+    row_scale: torch.Tensor | None = None,
 ) -> None:
     """Fill source gradients with the complete native Conv1 dX path."""
     module, spec = _native_module(raw0, spec)
@@ -194,6 +198,8 @@ def run_conv1_dx_out(
             "native_backward_small": native_backward_small,
         }
     )
+    if row_scale is not None:
+        native_options["row_scale"] = row_scale
     module.run_conv1_dx_out(
         raw0,
         raw1,

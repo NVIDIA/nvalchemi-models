@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from nvalchemi_models._kernels.fastf32.linear import prepare_dense_linear
+from nvalchemi_models.models.uma._backends.fastf32.runtime import _row_scale
 from nvalchemi_models.models.uma._kernels import radial_wigner
 
 pytestmark = [pytest.mark.cuda, pytest.mark.exact_capability(9, 0)]
@@ -69,7 +70,7 @@ def radial_pack():
         (257, 6000),
     ],
 )
-def test_radial_bf16x6_matches_reference_and_preserves_accumulator(radial_pack, rows, nodes):
+def test_grouped_radial_pack_matches_reference_and_preserves_accumulator(radial_pack, rows, nodes):
     weight, bias, plan = radial_pack
     generator = torch.Generator(device="cuda").manual_seed(9200 + rows)
 
@@ -88,7 +89,8 @@ def test_radial_bf16x6_matches_reference_and_preserves_accumulator(radial_pack, 
     expected = _reference(
         *expected_inputs, edges.cpu().long(), weight.cpu().double(), bias.cpu().double()
     )
-    actual = plan(source, x, edges, wigner)
+    *actual, metadata = plan(source, x, edges, wigner, source_row_scale=_row_scale(source))
+    assert not metadata.requires_grad
     incoming = tuple(normal(value.shape) for value in actual)
     gradients = torch.autograd.grad(actual, inputs, incoming)
     expected_gradients = torch.autograd.grad(
@@ -144,24 +146,18 @@ def test_grouped_radial_source_and_pack_mutations_are_rejected(mutated):
         )
 
 
-def test_raw_bf16_packs_preserve_hopper_forward_and_adjoint_domain():
-    from nvalchemi_models._kernels.fastf32.bf16x6.packed_weights import pack_bf16x6_weights
-
-    # The raw constructor accepts the same BF16 planes on SM90 as on SM80.
+def test_producer_scaled_radial_forward_and_adjoint_cover_large_values():
     weight = torch.eye(128, device="cuda").repeat(12, 1) * 0.125
     bias = torch.full((1536,), 0.25, device="cuda")
-    backward = pack_bf16x6_weights(weight.reshape(12, 128, 128).transpose(-1, -2))
-    forward = backward.transpose_last_two()
-    plan = radial_wigner.PreparedRadialWigner(
-        forward.leading, forward.residuals, bias, backward.leading, backward.residuals, [], []
-    )
+    plan = radial_wigner.PreparedRadialWigner.from_fp32_weight(weight, bias)
     source = torch.full((1, 128), 256.0, device="cuda").requires_grad_()
     x = torch.full((1, 9, 128), 16.0, device="cuda").requires_grad_()
     wigner = torch.ones(1, 35, device="cuda").requires_grad_()
     edges = torch.zeros(2, 1, dtype=torch.int32, device="cuda")
     inputs = (source, x, wigner)
     expected_inputs = tuple(value.detach().cpu().double().requires_grad_() for value in inputs)
-    actual = plan(source, x, edges, wigner)
+    *actual, metadata = plan(source, x, edges, wigner, source_row_scale=_row_scale(source))
+    assert not metadata.requires_grad
     expected = _reference(
         *expected_inputs, edges.cpu().long(), weight.cpu().double(), bias.cpu().double()
     )

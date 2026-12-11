@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -204,10 +205,14 @@ def test_post_reduce_compiled_boundary_carries_node_and_route_guards(monkeypatch
     tensors["node_table"] = nodes.operands().table
     monkeypatch.setattr(post_reduce, "is_compiler_visible_tracing", lambda: True)
 
+    boundary_signature = inspect.signature(post_reduce._post_reduce_boundary_op._init_fn)
+
     def boundary(*args):
         # This is the opaque-op entry contract used when Python eager checks
         # are absent: every borrowed tensor keeps its independent sentinel.
-        guard_tensors, sentinels = args[-5:-3]
+        values = boundary_signature.bind(*args).arguments
+        guard_tensors = values["guard_tensors"]
+        sentinels = values["guard_sentinels"]
         check_guard_versions(guard_tensors, sentinels)
         assert any(value is nodes.operands().table for value in guard_tensors)
         assert all(any(value is tensor for value in guard_tensors) for tensor in tensors.values())

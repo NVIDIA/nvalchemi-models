@@ -33,6 +33,7 @@ def _call_boundary(
     symbolic: bool = False,
     reject_native: bool = False,
     native_weights: bool = False,
+    row_scaled: bool = False,
 ) -> None:
     """Run a boundary body with metadata-only tensors and native launch stubs."""
     aggregate_width = spec.post_reduce_logical_paths * spec.hidden_channels
@@ -55,10 +56,13 @@ def _call_boundary(
         activated = fake((edges, spec.conv1_activated_width))
         auxiliary = fake((edges, spec.conv1_auxiliary_width))
         wigner = fake((edges, spec.compact_wigner_width))
+        row_scale = fake((edges,)) if row_scaled else None
+        backward_scales = []
 
         def conv1(*args, **kwargs):
             reached("conv1")
             assert (kwargs["native_forward"] is not None) == native_weights
+            assert kwargs["row_scale"] is row_scale
             return activated, auxiliary
 
         def aggregate(*args, **kwargs):
@@ -83,6 +87,14 @@ def _call_boundary(
 
         def target_backward(*args, **kwargs):
             reached("target_backward")
+            scale = kwargs["row_scale"]
+            assert (scale is not None) == row_scaled
+            if scale is not None:
+                assert scale.shape == (edges,)
+                assert scale.dtype == torch.float32 and scale.device == activated.device
+                assert not scale.requires_grad
+                assert scale is not row_scale  # The adjoint owns its scale buffer.
+            backward_scales.append(scale)
             return (
                 *(fake((edges, width)) for width in spec.conv1_raw_output_widths),
                 wigner,
@@ -90,6 +102,8 @@ def _call_boundary(
 
         def conv1_dx(*args, **kwargs):
             reached("conv1_dx")
+            assert len(backward_scales) == 1
+            assert kwargs["row_scale"] is backward_scales[0]
             assert (kwargs["native_backward_big"] is not None) == native_weights
             assert (kwargs["native_backward_small"] is not None) == native_weights
 
@@ -156,6 +170,8 @@ def _call_boundary(
             else None,
             "native_backward_big": conv_big if native_weights else None,
             "native_backward_small": conv_small if native_weights else None,
+            "row_scale": row_scale,
+            "row_scaled": row_scaled,
         }
         bodies = {
             ("forward", "real"): _post_reduce_boundary_op._init_fn,
@@ -191,8 +207,9 @@ def _call_boundary(
 @pytest.mark.parametrize("direction", ["forward", "backward"])
 @pytest.mark.parametrize("implementation", ["real", "fake"])
 @pytest.mark.parametrize("route_count", [1, 2])
+@pytest.mark.parametrize("row_scaled", [False, True])
 def test_post_reduce_passes_immutable_conv1_packs(
-    monkeypatch, direction, implementation, route_count
+    monkeypatch, direction, implementation, route_count, row_scaled
 ):
     _call_boundary(
         monkeypatch,
@@ -202,6 +219,7 @@ def test_post_reduce_passes_immutable_conv1_packs(
         route_count,
         implementation=implementation,
         native_weights=True,
+        row_scaled=row_scaled,
     )
 
 

@@ -37,6 +37,9 @@ if CUTE_AVAILABLE:
         _IMPORT_ERROR: Exception | None = exc
     else:
         _IMPORT_ERROR = None
+        from cutlass.memory import SmemAllocator
+
+        from .row_scaling import row_scale_from_amax
 else:
     _IMPORT_ERROR = None
 
@@ -65,7 +68,8 @@ if CUTE_AVAILABLE and _IMPORT_ERROR is None:
     class _UMASConv1GateAdjoint:
         """Materialize GateActivation's complete raw adjoint in one launch."""
 
-        def __init__(self, spec: UMASpec) -> None:
+        def __init__(self, spec: UMASpec, emit_row_scale: bool = False) -> None:
+            self.emit_row_scale = emit_row_scale
             self.lmax = spec.lmax
             self.activated_blocks = spec.reduced_rows
             self.gate_index = spec.conv1_gate_index
@@ -82,6 +86,7 @@ if CUTE_AVAILABLE and _IMPORT_ERROR is None:
             mRaw1: cute.Tensor,
             mRaw2: cute.Tensor,
             stream: CUstream,
+            mRowScale=None,
         ) -> None:
             self.kernel(
                 mGrad,
@@ -90,6 +95,7 @@ if CUTE_AVAILABLE and _IMPORT_ERROR is None:
                 mRaw0,
                 mRaw1,
                 mRaw2,
+                mRowScale,
             ).launch(
                 grid=[cute.ceil_div(mGrad.shape[0], 2), 1, 1],
                 block=[256, 1, 1],
@@ -105,12 +111,16 @@ if CUTE_AVAILABLE and _IMPORT_ERROR is None:
             mRaw0: cute.Tensor,
             mRaw1: cute.Tensor,
             mRaw2: cute.Tensor,
+            mRowScale,
         ) -> None:
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             local_row = tidx // _PATH_WIDTH
             row = bidx * 2 + local_row
             channel = tidx - local_row * _PATH_WIDTH
+            row_max_bits = cutlass.Uint32(0)
+            if cutlass.const_expr(self.emit_row_scale):
+                sMax = SmemAllocator().allocate_tensor(cutlass.Uint32, cute.make_layout((8,)), 16)
             if row < mGrad.shape[0]:
                 gradients = cute.make_rmem_tensor(
                     cute.make_layout((self.activated_blocks,)),
@@ -129,18 +139,30 @@ if CUTE_AVAILABLE and _IMPORT_ERROR is None:
                                 gradients[block] * mOutput[(row, block * _PATH_WIDTH + channel, 0)]
                             )
                     gate = mAux[(row, gate_block * _PATH_WIDTH + channel, 0)]
-                    mRaw0[(row, gate_block * _PATH_WIDTH + channel, 0)] = gate_gradient * (
-                        cutlass.Float32(1.0) - gate
-                    )
+                    raw_gate = gate_gradient * (cutlass.Float32(1.0) - gate)
+                    mRaw0[(row, gate_block * _PATH_WIDTH + channel, 0)] = raw_gate
+                    if cutlass.const_expr(self.emit_row_scale):
+                        row_max_bits = cutlass.max(
+                            row_max_bits,
+                            raw_gate.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF),
+                        )
 
                 # The scalar value uses SiLU; every other value uses its saved
                 # sigmoid gate. Raw M-major rows follow the same order as output.
-                mRaw0[(row, self.lmax * _PATH_WIDTH + channel, 0)] = (
-                    gradients[0] * mAux[(row, self.lmax * _PATH_WIDTH + channel, 0)]
-                )
+                raw_scalar = gradients[0] * mAux[(row, self.lmax * _PATH_WIDTH + channel, 0)]
+                mRaw0[(row, self.lmax * _PATH_WIDTH + channel, 0)] = raw_scalar
+                if cutlass.const_expr(self.emit_row_scale):
+                    row_max_bits = cutlass.max(
+                        row_max_bits,
+                        raw_scalar.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF),
+                    )
                 for block in cutlass.range_constexpr(1, self.activated_blocks):
                     gate_block = self.gate_index[block - 1]
                     value = gradients[block] * mAux[(row, gate_block * _PATH_WIDTH + channel, 0)]
+                    if cutlass.const_expr(self.emit_row_scale):
+                        row_max_bits = cutlass.max(
+                            row_max_bits, value.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)
+                        )
                     if cutlass.const_expr(block < self.m_row_counts[0]):
                         raw_block = self.lmax + block
                         mRaw0[(row, raw_block * _PATH_WIDTH + channel, 0)] = value
@@ -150,6 +172,20 @@ if CUTE_AVAILABLE and _IMPORT_ERROR is None:
                     else:
                         raw_block = block - self.m_row_offsets[2]
                         mRaw2[(row, raw_block * _PATH_WIDTH + channel, 0)] = value
+
+            if cutlass.const_expr(self.emit_row_scale):
+                for offset in (16, 8, 4, 2, 1):
+                    row_max_bits = cutlass.max(
+                        row_max_bits, cute.arch.shuffle_sync_bfly(row_max_bits, offset=offset)
+                    )
+                if tidx % 32 == 0:
+                    sMax[tidx // 32] = row_max_bits
+                cute.arch.sync_threads()
+                if channel == 0 and row < mGrad.shape[0]:
+                    edge_max = cutlass.Uint32(0)
+                    for w in cutlass.range_constexpr(4):
+                        edge_max = cutlass.max(edge_max, sMax[local_row * 4 + w])
+                    mRowScale[row] = row_scale_from_amax(edge_max.bitcast(cutlass.Float32))
 
 
 def _unavailable_reason(device: torch.device) -> str | None:
@@ -247,7 +283,8 @@ def _get_compiled(key: _CompileKey) -> Any:
             spec.conv1_auxiliary_width,
             *spec.conv1_raw_output_widths,
         )
-        operation = _UMASConv1GateAdjoint(spec)
+        emit_row_scale = len(key.layouts) == 7
+        operation = _UMASConv1GateAdjoint(spec, emit_row_scale=emit_row_scale)
         fake_tensors = tuple(
             _fake_tensor(
                 (rows, width, 1),
@@ -260,6 +297,7 @@ def _get_compiled(key: _CompileKey) -> Any:
             operation,
             *fake_tensors,
             stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+            mRowScale=_fake_tensor((rows,), (1,)) if emit_row_scale else None,
             options="--enable-tvm-ffi",
         )
         _CACHE[key] = compiled
@@ -275,6 +313,7 @@ def run_conv1_gate_adjoint_out(
     raw2: torch.Tensor,
     *,
     spec: UMASpec = UMA_S,
+    row_scale: torch.Tensor | None = None,
 ) -> None:
     """Materialize GateActivation's raw adjoint into caller-owned buffers."""
     spec = _validate_spec(spec)
@@ -295,11 +334,23 @@ def run_conv1_gate_adjoint_out(
     runtime_tensors = tuple(
         _tensor3(tensor) for tensor in (grad_output, output, auxiliary, raw0, raw1, raw2)
     )
-    key = _compile_key(runtime_tensors, spec)
+    if row_scale is not None:
+        _validate_tensor(row_scale, name="row_scale", dtype=torch.float32, ndim=1)
+        _validate_alignment(row_scale, name="row_scale")
+        if (
+            row_scale.device != device
+            or row_scale.shape != (grad_output.shape[0],)
+            or not row_scale.is_contiguous()
+        ):
+            raise ValueError("row_scale must be contiguous FP32[rows] on the input device")
+    key = _compile_key(runtime_tensors + ((row_scale,) if row_scale is not None else ()), spec)
     with torch.cuda.device(device):
         compiled = _get_compiled(key)
         stream = torch.cuda.current_stream(device)
-        compiled(*runtime_tensors, CUstream(stream.cuda_stream))
+        if row_scale is None:
+            compiled(*runtime_tensors, CUstream(stream.cuda_stream))
+        else:
+            compiled(*runtime_tensors, CUstream(stream.cuda_stream), row_scale)
 
 
 def run_conv1_gate_adjoint(

@@ -502,7 +502,10 @@ class OptimizedUMABound(OptimizedOwner):
             and plan.family_operands.native_forward.dtype == torch.float16
             for plan, _ in self.runtime.pairs
         ):
-            numerical_policy += "; Conv1 forward can use range-guarded scaled FP16x3/3M"
+            numerical_policy = (
+                "producer-scaled FP16x3/3M Conv1 and radial-Wigner; "
+                "remaining BF16x6 operations; FP32 heads/readout and FP64 energy reduction"
+            )
         return (
             OperationBinding(
                 path="uma",

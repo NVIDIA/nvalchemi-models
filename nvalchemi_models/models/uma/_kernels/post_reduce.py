@@ -226,6 +226,7 @@ def _post_reduce_boundary_op(
     native_forward: Tensor | None = None,
     native_backward_big: Tensor | None = None,
     native_backward_small: Tensor | None = None,
+    row_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Run Conv1, target aggregation, node Conv2, and reduced bias."""
     target_row_ptr = compact_indices(target_row_ptr, name="target_row_ptr")
@@ -275,6 +276,7 @@ def _post_reduce_boundary_op(
         row_tiles=edge_tiles,
         route_count=route_count,
         native_forward=native_forward,
+        row_scale=row_scale,
     )
     aggregates, bias_scales = run_target_aggregation(
         activated,
@@ -344,6 +346,7 @@ def _fake_post_reduce_boundary(
     native_forward: Tensor | None = None,
     native_backward_big: Tensor | None = None,
     native_backward_small: Tensor | None = None,
+    row_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     del m1, m2, wigner, edge_tiles, node_tiles
     del conv1_forward_big, conv1_forward_small
@@ -402,6 +405,7 @@ def _post_reduce_boundary_backward_op(
     guard_sentinels: list[Tensor],
     native_backward_big: Tensor | None = None,
     native_backward_small: Tensor | None = None,
+    row_scaled: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Run the matched node dX, target/gate adjoint, and direct Conv1 dX."""
     target_row_ptr = compact_indices(target_row_ptr, name="target_row_ptr")
@@ -455,6 +459,7 @@ def _post_reduce_boundary_backward_op(
         route_count=route_count,
         groups_per_route=node_groups_per_route,
     )
+    row_scale = torch.empty((edges,), dtype=torch.float32, device=device) if row_scaled else None
     raw0, raw1, raw2, grad_wigner = run_fused_target_gate_backward(
         grad_aggregates,
         grad_node,
@@ -464,6 +469,7 @@ def _post_reduce_boundary_backward_op(
         target_row_ptr,
         auxiliary,
         spec=spec,
+        row_scale=row_scale,
     )
 
     # GateActivation's adjoint is already fused above; invoke only Conv1 dX.
@@ -487,6 +493,7 @@ def _post_reduce_boundary_backward_op(
         route_count=route_count,
         native_backward_big=native_backward_big,
         native_backward_small=native_backward_small,
+        row_scale=row_scale,
     )
     return dm0, dm1, dm2, grad_wigner
 
@@ -520,6 +527,7 @@ def _fake_post_reduce_boundary_backward(
     guard_sentinels: list[Tensor],
     native_backward_big: Tensor | None = None,
     native_backward_small: Tensor | None = None,
+    row_scaled: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     del grad_node, auxiliary, edge_tiles, node_tiles
     del conv1_backward_big, conv1_backward_small
@@ -584,6 +592,7 @@ def _setup_post_reduce_context(
         _native_forward,
         native_backward_big,
         native_backward_small,
+        row_scale,
     ) = inputs
     _node, activated, auxiliary = output
     saved = [
@@ -598,6 +607,7 @@ def _setup_post_reduce_context(
         node_backward_work,
         conv2_bias,
     ]
+    ctx.row_scaled = row_scale is not None
     ctx.has_edge_tiles = edge_tiles is not None
     ctx.has_node_tiles = node_tiles is not None
     if edge_tiles is not None:
@@ -636,7 +646,7 @@ def _post_reduce_autograd_backward(
                 [None] * ctx.guard_count,
                 [None] * ctx.guard_count,
             )
-            + (None,) * 3
+            + (None,) * 4
         )
     if torch.is_grad_enabled():
         raise RuntimeError("the UMA post-reduction boundary is first-derivative-only")
@@ -698,13 +708,14 @@ def _post_reduce_autograd_backward(
         guard_sentinels,
         native_backward_big,
         native_backward_small,
+        ctx.row_scaled,
     )
     # Only the four runtime floating-point inputs are differentiable.
     return (
         (dm0, dm1, dm2, grad_wigner, None)
         + (None,) * 28
         + ([None] * ctx.guard_count, [None] * ctx.guard_count)
-        + (None,) * 3
+        + (None,) * 4
     )
 
 
@@ -847,6 +858,7 @@ class PreparedUMASPostReduceConv2:
         *,
         edge_tiles: PreparedRouteSchedule | None = None,
         node_tiles: PreparedRouteSchedule | None = None,
+        row_scale: Tensor | None = None,
     ) -> Tensor:
         """Run the compiler-visible matched forward/backward boundary."""
         target_row_ptr = compact_indices(target_row_ptr, name="target_row_ptr")
@@ -941,6 +953,7 @@ class PreparedUMASPostReduceConv2:
             conv1.native_forward,
             conv1.native_backward_big,
             conv1.native_backward_small,
+            row_scale,
         )
         return node
 

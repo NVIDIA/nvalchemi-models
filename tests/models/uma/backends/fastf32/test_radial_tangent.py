@@ -19,7 +19,7 @@ from nvalchemi_models.models.uma._backends.fastf32.radial_tangent import (
     gaussian_tangent,
     tail_pair,
 )
-from nvalchemi_models.models.uma._backends.fastf32.runtime import NativeFastF32
+from nvalchemi_models.models.uma._backends.fastf32.runtime import NativeCall, NativeFastF32
 from nvalchemi_models.models.uma._kernels.radial_tangent import radial_tangent_dot
 from nvalchemi_models.nn._radial.basis import ShiftedGaussianBasis
 
@@ -127,6 +127,101 @@ def test_stock_radial_activations_keep_tangent(radial_call, monkeypatch):
     monkeypatch.setattr(radial_tangent, "radial_tangent_dot", dot)
     _check_radial_values_and_vjp(radial_call, tolerance=1e-12)
     assert calls == [2]
+
+
+@pytest.mark.parametrize("row_scaling", (False, True))
+def test_prepare_call_preserves_tangent_with_row_scale_metadata(
+    radial_call, monkeypatch, row_scaling
+):
+    runtime, backbone, basis, radial = radial_call
+    message = backbone.blocks[0].edge_wise.so2_conv_1.rad_func
+    basis.float()
+    radial.float()
+    message.float()
+    runtime.radial_input_weight = torch.cat((radial[0].weight, message[0].weight))
+    runtime.row_scaling = row_scaling
+    runtime.pairs = ((SimpleNamespace(route_count=1), None),)
+    runtime.edge_final = lambda values: values
+    calls = []
+
+    def dot(gradients, tangents):
+        calls.append(len(tangents))
+        return sum(
+            (grad * tangent).sum(-1) for grad, tangent in zip(gradients, tangents, strict=True)
+        )
+
+    monkeypatch.setattr(radial_tangent, "radial_tangent_dot", dot)
+    distance = torch.linspace(0.2, 6.1, 9, requires_grad=True)
+    indices = torch.zeros(9, dtype=torch.int64)
+    call = runtime.prepare_call(
+        backbone,
+        distance,
+        indices,
+        indices,
+        torch.empty(9, 35),
+        torch.empty(9, 35),
+        torch.stack((indices, indices)),
+        torch.tensor([0, 1]),
+        1,
+    )
+    expected = message[:-1](basis(distance))
+    torch.testing.assert_close(call.radial[0], expected)
+    (expected_vjp,) = torch.autograd.grad(expected.square().sum(), distance)
+    (actual_vjp,) = torch.autograd.grad(call.radial[0].square().sum(), distance)
+    torch.testing.assert_close(actual_vjp, expected_vjp)
+    assert calls == [2]
+    assert len(call.radial_scales) == int(row_scaling)
+    for scale in call.radial_scales:
+        assert scale.shape == distance.shape
+        assert scale.dtype == torch.float32
+        assert not scale.requires_grad
+        assert scale.grad_fn is None
+        assert torch.all(torch.isfinite(scale) & (scale > 0))
+        assert torch.all(torch.frexp(scale)[0] == 0.5)
+
+
+def test_native_call_passes_scale_between_fused_radial_and_conv1():
+    source_scale = torch.full((3,), 4096.0)
+    output_scale = torch.full((3,), 8192.0)
+    source = torch.randn(3, 128)
+    modes = (torch.empty(3, 768), torch.empty(3, 1024), torch.empty(3, 512))
+    seen = []
+    first = object()
+
+    def radial_wigner(value, features, edges, rotation, *, source_row_scale):
+        assert value is source
+        assert source_row_scale is source_scale
+        seen.append("radial")
+        return (*modes, output_scale)
+
+    def boundary(plan, *args, row_scale, edge_tiles, node_tiles):
+        assert plan is first
+        assert all(actual is expected for actual, expected in zip(args[:3], modes, strict=True))
+        assert row_scale is output_scale
+        assert edge_tiles is node_tiles is None
+        seen.append("conv1")
+        return features
+
+    backend = SimpleNamespace(
+        radial_wigner=(radial_wigner,),
+        pairs=((first, SimpleNamespace(run_boundary=boundary)),),
+    )
+    features = torch.randn(2, 9, 128)
+    call = NativeCall(
+        backend,
+        None,
+        torch.zeros(2, 3, dtype=torch.int64),
+        torch.tensor([0, 3, 3]),
+        torch.empty(3, 35),
+        torch.empty(3, 35),
+        None,
+        (source,),
+        None,
+        None,
+        (source_scale,),
+    )
+    assert call.edgewise(0, features) is features
+    assert seen == ["radial", "conv1"]
 
 
 @pytest.mark.parametrize(

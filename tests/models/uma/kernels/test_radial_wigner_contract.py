@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -14,27 +15,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 import nvalchemi_models.models.uma._kernels.radial_wigner as radial_wigner
 from nvalchemi_models._kernels.fastf32.linear.plan import GroupedLinearPath, _TensorGuard
 from nvalchemi_models.models.uma._kernels.radial_wigner import PreparedRadialWigner
-
-
-def test_singleton_edges_get_canonical_unit_stride_without_copying():
-    edges = torch.tensor([4, 19], dtype=torch.int32).as_strided((2, 1), (1, 47))
-    assert edges.is_contiguous()
-    normalized = radial_wigner._canonical_edge_layout(edges)
-    assert normalized.stride() == (1, 1)
-    assert normalized.data_ptr() == edges.data_ptr()
-    torch.testing.assert_close(normalized, edges)
-
-
-def test_empty_sm90_runtime_skips_native_launches(monkeypatch):
-    from nvalchemi_models.models.uma._kernels.sm90.radial_wigner import runtime
-
-    monkeypatch.setattr(runtime, "_RUNTIME", object())
-    source = torch.empty(0, 128)
-    edges = torch.empty(2, 0, dtype=torch.int32)
-    runtime.run_forward_out(source, None, None, None, None, edges, None, None, None, None)
-    runtime.run_backward_out(
-        None, None, None, source, None, None, None, None, None, None, edges, None, None, None, None
-    )
 
 
 def _plan(device: str = "cpu") -> PreparedRadialWigner:
@@ -49,7 +29,8 @@ def _plan(device: str = "cpu") -> PreparedRadialWigner:
     )
 
 
-def test_fake_forward_and_adjoint_keep_only_narrow_radial_source() -> None:
+@pytest.mark.parametrize("scaled", [False, True])
+def test_fake_forward_and_adjoint_keep_only_narrow_radial_source(scaled: bool) -> None:
     with FakeTensorMode():
         # Fake dispatch checks the custom-op/autograd contract without a CUDA
         # device guard, so this test also runs on GPU-less login nodes.
@@ -58,17 +39,26 @@ def test_fake_forward_and_adjoint_keep_only_narrow_radial_source() -> None:
         x = torch.randn(5, 9, 128, requires_grad=True)
         wigner = torch.randn(17, 35, requires_grad=True)
         edges = torch.zeros(2, 17, dtype=torch.int64)
-        output = plan(source, x, edges, wigner)
-        assert [tuple(item.shape) for item in output] == [
+        source_scale = torch.ones(17) if scaled else None
+        output = plan(source, x, edges, wigner, source_row_scale=source_scale)
+        assert len(output) == (4 if scaled else 3)
+        if scaled:
+            assert output[-1].shape == (17,)
+            assert output[-1].dtype == torch.float32
+            assert not output[-1].requires_grad
+            assert output[-1].grad_fn is None
+        modes = output[:3]
+        assert [tuple(item.shape) for item in modes] == [
             (17, 768),
             (17, 1024),
             (17, 512),
         ]
         saved = output[0].grad_fn.saved_tensors
         assert any(item is source for item in saved)
+        assert any(item is source_scale for item in saved) == scaled
         assert not any(tuple(item.shape) == (17, 1536) for item in saved)
         gradients = torch.autograd.grad(
-            output, (source, x, wigner), tuple(torch.ones_like(item) for item in output)
+            modes, (source, x, wigner), tuple(torch.ones_like(item) for item in modes)
         )
         assert [tuple(item.shape) for item in gradients] == [
             (17, 128),
@@ -77,11 +67,17 @@ def test_fake_forward_and_adjoint_keep_only_narrow_radial_source() -> None:
         ]
 
 
+@pytest.mark.parametrize("scaled", [False, True])
 def test_invocation_owned_outputs_and_matched_adjoint(
     monkeypatch: pytest.MonkeyPatch,
+    scaled: bool,
 ) -> None:
     def forward(source, _fb, _fs, _bias, x, _edges, wigner, *outputs):
-        m0, m1, m2, _guards, _sentinels = outputs
+        m0, m1, m2, _guards, _sentinels, row_scale, source_row_scale = outputs
+        assert source_row_scale is source_scale
+        assert (row_scale is not None) == scaled
+        if row_scale is not None:
+            row_scale.fill_(4)  # A metadata marker, independent of the synthetic arithmetic.
         value = source.sum(dim=1, keepdim=True) * x.sum() * wigner.sum()
         for output in (m0, m1, m2):
             output.copy_(value.expand_as(output))
@@ -102,8 +98,11 @@ def test_invocation_owned_outputs_and_matched_adjoint(
         grad_source,
         grad_wigner,
         grad_x,
-        *_guards,
+        _guards,
+        _sentinels,
+        source_row_scale,
     ):
+        assert source_row_scale is source_scale
         assert torch.count_nonzero(grad_x) == 0
         grad_row = sum(grad.sum(dim=1, keepdim=True) for grad in (gm0, gm1, gm2))
         total = (grad_row * source.sum(dim=1, keepdim=True)).sum()
@@ -120,8 +119,13 @@ def test_invocation_owned_outputs_and_matched_adjoint(
         x = torch.randn(4, 9, 128, requires_grad=True)
         wigner = torch.randn(rows, 35, requires_grad=True)
         edges = torch.zeros(2, rows, dtype=torch.int64)
-        first = plan(source, x, edges, wigner)
-        second = plan(source, x, edges, wigner)
+        source_scale = torch.ones(rows) if scaled else None
+        first = plan(source, x, edges, wigner, source_row_scale=source_scale)
+        second = plan(source, x, edges, wigner, source_row_scale=source_scale)
+        assert len(first) == len(second) == (4 if scaled else 3)
+        if scaled:
+            assert not first[-1].requires_grad
+            torch.testing.assert_close(first[-1], torch.full((rows,), 4.0))
         if rows:
             assert all(a.data_ptr() != b.data_ptr() for a, b in zip(first, second, strict=True))
         gradients = torch.autograd.grad(first[0].sum(), (source, x, wigner))
@@ -241,17 +245,36 @@ def test_unused_work_tables_do_not_enter_fused_forward_or_adjoint_arguments(
     unused = (guarded["forward_work"], guarded["backward_work"])
     calls = []
 
-    def capture(*args):
-        calls.append(True)
-        for argument in args:
-            values = argument if isinstance(argument, list) else (argument,)
-            assert all(value is not table for value in values for table in unused)
-        radial_wigner.check_guard_versions(args[-2], args[-1])
-        for output in args[-5:-2]:
-            output.zero_()
+    def capture(operator, outputs):
+        signature = inspect.signature(operator._init_fn)
 
-    monkeypatch.setattr(radial_wigner, "_radial_wigner_forward_out", capture)
-    monkeypatch.setattr(radial_wigner, "_radial_wigner_backward_out", capture)
+        def call(*args):
+            calls.append(True)
+            bound = signature.bind(*args)
+            bound.apply_defaults()
+            for argument in bound.arguments.values():
+                values = argument if isinstance(argument, list) else (argument,)
+                assert all(value is not table for value in values for table in unused)
+            radial_wigner.check_guard_versions(
+                bound.arguments["guards"], bound.arguments["sentinels"]
+            )
+            for name in outputs:
+                bound.arguments[name].zero_()
+
+        return call
+
+    monkeypatch.setattr(
+        radial_wigner,
+        "_radial_wigner_forward_out",
+        capture(radial_wigner._radial_wigner_forward_out, ("m0", "m1", "m2")),
+    )
+    monkeypatch.setattr(
+        radial_wigner,
+        "_radial_wigner_backward_out",
+        capture(
+            radial_wigner._radial_wigner_backward_out, ("grad_source", "grad_wigner", "grad_x")
+        ),
+    )
     source = torch.zeros(1, 128, requires_grad=True)
     nodes = torch.zeros(2, 9, 128, requires_grad=True)
     wigner = torch.zeros(1, 35, requires_grad=True)
@@ -262,7 +285,7 @@ def test_unused_work_tables_do_not_enter_fused_forward_or_adjoint_arguments(
 
 def test_registered_out_operators_declare_all_written_buffers() -> None:
     for operator, names in (
-        (radial_wigner._radial_wigner_forward_out, {"m0", "m1", "m2"}),
+        (radial_wigner._radial_wigner_forward_out, {"m0", "m1", "m2", "row_scale"}),
         (
             radial_wigner._radial_wigner_backward_out,
             {"grad_source", "grad_wigner", "grad_x"},
@@ -407,3 +430,24 @@ def test_empty_sm80_forward_does_not_enter_the_tail_scheduler(
     # The wrapper compacts indices before calling the mocked validators.
     edge_index = torch.empty((2, 0), dtype=torch.int32)
     native.run_forward_out(None, None, None, None, None, edge_index, None, None, None, None)
+
+
+def test_singleton_edges_get_canonical_unit_stride_without_copying():
+    edges = torch.tensor([4, 19], dtype=torch.int32).as_strided((2, 1), (1, 47))
+    assert edges.is_contiguous()
+    normalized = radial_wigner._canonical_edge_layout(edges)
+    assert normalized.stride() == (1, 1)
+    assert normalized.data_ptr() == edges.data_ptr()
+    torch.testing.assert_close(normalized, edges)
+
+
+def test_empty_sm90_runtime_skips_native_launches(monkeypatch):
+    from nvalchemi_models.models.uma._kernels.sm90.radial_wigner import runtime
+
+    monkeypatch.setattr(runtime, "_RUNTIME", object())
+    source = torch.empty(0, 128)
+    edges = torch.empty(2, 0, dtype=torch.int32)
+    runtime.run_forward_out(source, None, None, None, None, edges, None, None, None, None)
+    runtime.run_backward_out(
+        None, None, None, source, None, None, None, None, None, None, edges, None, None, None, None
+    )

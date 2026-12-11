@@ -32,6 +32,16 @@ def _tail(radial, hidden):
     return hidden
 
 
+def _row_scale(values):
+    """Compiler-visible metadata from the radial activation producer."""
+    amax = values.detach().abs().amax(dim=-1)
+    exponent = (amax.view(torch.int32) >> 23) & 255
+    shift = (140 - exponent).clamp(-100, 100)
+    scale = ((shift + 127) << 23).view(torch.float32)
+    scale = torch.where(amax == 0, 256.0, scale)
+    return torch.where(exponent == 255, 1.0, scale)
+
+
 @dataclass(frozen=True)
 class _FP32Linear:
     """A frozen checkpoint linear or task-row view used by the energy head."""
@@ -103,6 +113,7 @@ class NativeFastF32:
         self.spec = spec
         self.validate_inputs = model.validate_inputs
         backend = get_backend(model.device)
+        self.row_scaling = spec.key == "uma-s" and backend.name == "sm90"
         self.edge_tile_rows = backend.conv1_route_tile_rows
         self.signature = None
         self.pairs = None
@@ -145,15 +156,22 @@ class NativeFastF32:
         self.edge_final = prepare_dense_linear(
             edge_radial[-1].weight.mT, bias=edge_radial[-1].bias, block_k=32, backward_block_k=32
         )
-        self.radial_final = tuple(
-            prepare_dense_linear(radial[-1].weight.mT, bias=radial[-1].bias, **options)
-            for radial in radials
-        )
-        self.radial_wigner = (
-            tuple(PreparedRadialWigner.from_grouped_plan(plan) for plan in self.radial_final)
-            if spec.key == "uma-s"
-            else None
-        )
+        if self.row_scaling:
+            self.radial_final = ()
+            self.radial_wigner = tuple(
+                PreparedRadialWigner.from_fp32_weight(radial[-1].weight, radial[-1].bias)
+                for radial in radials
+            )
+        else:
+            self.radial_final = tuple(
+                prepare_dense_linear(radial[-1].weight.mT, bias=radial[-1].bias, **options)
+                for radial in radials
+            )
+            self.radial_wigner = (
+                tuple(PreparedRadialWigner.from_grouped_plan(plan) for plan in self.radial_final)
+                if spec.key == "uma-s"
+                else None
+            )
         # A merged checkpoint already owns its exact dense route and head.
         if model.is_merged:
             self.pairs = _prepare_routes(model.backbone, None, spec)
@@ -323,6 +341,7 @@ class NativeFastF32:
                 self, backbone, edges, target_ptr, wigner, inverse, None, (), edge_rows, node_rows
             )
         edge_hidden, *radial = self._radial_activations(backbone, distance, source_ids, target_ids)
+        radial_scales = tuple(_row_scale(value) for value in radial) if self.row_scaling else ()
         return NativeCall(
             self,
             backbone,
@@ -334,6 +353,7 @@ class NativeFastF32:
             tuple(radial),
             edge_rows,
             node_rows,
+            radial_scales,
         )
 
     def _radial_activations(self, backbone, distance, source_ids, target_ids):
@@ -424,6 +444,7 @@ class NativeCall:
     radial: tuple
     edge_rows: object
     node_rows: object
+    radial_scales: tuple = ()
 
     def edge_degree(self, values):
         """Run the segmented matched edge-degree forward/adjoint pair."""
@@ -447,10 +468,17 @@ class NativeCall:
         if self.edges.shape[1] == 0:
             return values * 0.0
         backend = self.backend
+        row_scale = None
         if backend.radial_wigner is not None:
             packed = backend.radial_wigner[index](
-                self.radial[index], values, self.edges, self.wigner
+                self.radial[index],
+                values,
+                self.edges,
+                self.wigner,
+                source_row_scale=self.radial_scales[index] if self.radial_scales else None,
             )
+            if self.radial_scales:
+                *packed, row_scale = packed
         else:
             radial = backend.radial_final[index](self.radial[index])
             packed = uma_wigner_conv1(values, self.edges, self.wigner, radial, spec=backend.spec)
@@ -462,4 +490,5 @@ class NativeCall:
             self.target_ptr,
             edge_tiles=self.edge_rows,
             node_tiles=self.node_rows,
+            row_scale=row_scale,
         )

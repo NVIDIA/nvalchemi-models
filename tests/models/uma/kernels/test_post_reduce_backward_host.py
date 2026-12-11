@@ -94,7 +94,8 @@ def test_sm90_schedule_uses_node_count_and_density(nodes, edges, wanted):
     assert uses_node_schedule(nodes, edges) is wanted
 
 
-def test_sm90_operation_retains_wide_addresses_and_variable_sm_count(monkeypatch):
+@pytest.mark.parametrize("row_scaled", [False, True])
+def test_sm90_operation_retains_wide_addresses_and_variable_sm_count(monkeypatch, row_scaled):
     from nvalchemi_models.models.uma._kernels.sm90.post_reduce_backward import prepare_operation
 
     prefix = "nvalchemi_models.models.uma._kernels.sm90."
@@ -108,9 +109,12 @@ def test_sm90_operation_retains_wide_addresses_and_variable_sm_count(monkeypatch
         prefix + "post_reduce_backward_persistent",
         SimpleNamespace(_PostReduceGate=lambda *a, **k: (a, k), _TABLE=(3, 4)),
     )
-    assert prepare_operation(node_owned=True, sms=114) == (((), {"stagger_cap": 114}), (1, 2))
-    assert prepare_operation(node_owned=False, sms=114) == (
-        ((), {"grid_cap": 228, "wide_offsets": True}),
+    assert prepare_operation(node_owned=True, sms=114, emit_row_scale=row_scaled) == (
+        ((), {"stagger_cap": 114, "emit_row_scale": row_scaled}),
+        (1, 2),
+    )
+    assert prepare_operation(node_owned=False, sms=114, emit_row_scale=row_scaled) == (
+        ((), {"grid_cap": 228, "wide_offsets": True, "emit_row_scale": row_scaled}),
         (3, 4),
     )
 
@@ -121,8 +125,8 @@ def test_sm90_reuses_compiled_schedules_and_coefficient_tables(monkeypatch):
     prepared = []
     allocations = []
 
-    def prepare(*, node_owned, sms):
-        prepared.append((node_owned, sms))
+    def prepare(*, node_owned, sms, emit_row_scale):
+        prepared.append((node_owned, sms, emit_row_scale))
         return object(), (int(node_owned),)
 
     def make_table(values, *, dtype, device):
@@ -168,8 +172,26 @@ def test_sm90_reuses_compiled_schedules_and_coefficient_tables(monkeypatch):
         assert compiled is not original[0]
         assert table is original[1][0]
 
+    # Scaling adds a runtime output and therefore needs another executable, but
+    # it neither specializes the edge count nor duplicates immutable tables.
+    scaled_key = replace(key, layouts=(*key.layouts, (1,)))
+    scaled_persistent = get(scaled_key, 1, 1)
+    scaled_dense = get(scaled_key, 1024, 32768)
+    assert get(scaled_key, 16, 228) == scaled_persistent
+    assert get(scaled_key, 6000, 468012) == scaled_dense
+    for unscaled, scaled in ((persistent, scaled_persistent), (dense, scaled_dense)):
+        assert scaled[0] is not unscaled[0]
+        assert scaled[1][0] is unscaled[1][0]
+
     assert dense[1][0] is not persistent[1][0]
-    assert prepared == [(False, 114), (True, 114), (False, 114), (True, 114)]
+    assert prepared == [
+        (False, 114, False),
+        (True, 114, False),
+        (False, 114, False),
+        (True, 114, False),
+        (False, 114, True),
+        (True, 114, True),
+    ]
     assert allocations == [
         ((0,), torch.int32, torch.device("cuda:0")),
         ((1,), torch.int32, torch.device("cuda:0")),

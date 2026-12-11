@@ -479,7 +479,7 @@ def test_custom_op_backward_matches_the_forward_schema_arity() -> None:
     by_name = dict(zip(parameters, gradients, strict=True))
     assert by_name["guard_tensors"] == [None, None]
     assert by_name["guard_sentinels"] == [None, None]
-    for name in ("native_forward", "native_backward_big", "native_backward_small"):
+    for name in ("native_forward", "native_backward_big", "native_backward_small", "row_scale"):
         assert by_name[name] is None
 
 

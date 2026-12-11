@@ -17,10 +17,10 @@ BACKEND = BackendSpec(
     capability=(9, 0),
     supported_uma_spec_keys=("uma-s",),
     conv1_module="nvalchemi_models.models.uma._kernels.sm90.conv1",
-    conv1_runtime_name="bf16x6_uma_conv1_sm90_persistent_rs_wgmma_3m",
+    conv1_runtime_name="fp16x3_uma_conv1_sm90_persistent_rs_wgmma_3m",
     conv1_route_tile_rows=128,
     conv1_forward_launches=1,
-    # Shared gate adjoint followed by the three persistent mode-specific dX leaves.
+    # Upper bound: gate adjoint plus three dX leaves; dense paths may launch fewer.
     conv1_backward_launches=4,
     dual_radial_w1_module="nvalchemi_models.models.uma._kernels.sm90.dual_radial_w1",
     dual_radial_w1_runtime_name="bf16x6_uma_dual_radial_w1_rs_bn128_k288",
@@ -64,7 +64,7 @@ def conv1_runtime_launches(
     scheduler_policy: str,
     backward_cta_cap_per_sm: int,
 ) -> tuple[int, int]:
-    """Report the maintained matched Conv1 schedule's physical launches."""
+    """Report maximum launch counts across the maintained native Conv1 schedules."""
     return BACKEND.conv1_launches(spec.key)
 
 

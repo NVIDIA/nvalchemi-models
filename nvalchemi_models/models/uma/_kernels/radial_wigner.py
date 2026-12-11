@@ -18,9 +18,11 @@ from torch import Tensor
 from nvalchemi_models._kernels.fastf32.linear.plan import (
     GroupedLinearPath,
     PreparedGroupedLinear,
+    _prepare_bias,
 )
 from nvalchemi_models._kernels.fastf32.validation import (
     check_guard_versions,
+    custom_op_guard_state,
 )
 from nvalchemi_models.models.uma._kernels._indices import compact_indices
 from nvalchemi_models.models.uma._kernels._registry import get_backend, import_backend_component
@@ -38,8 +40,10 @@ def _check_tensor(tensor, shape, dtype, device, name) -> None:
 
 
 def _check_weight_pack(big, small, device, direction) -> None:
-    _check_tensor(big, (12, 128, 128), torch.bfloat16, device, f"{direction}_big")
-    _check_tensor(small, (24, 128, 128), torch.bfloat16, device, f"{direction}_small")
+    scaled = get_backend(device).name == "sm90"
+    dtype = torch.float16 if scaled else torch.bfloat16
+    _check_tensor(big, (12, 128, 128), dtype, device, f"{direction}_big")
+    _check_tensor(small, (12 if scaled else 24, 128, 128), dtype, device, f"{direction}_small")
     if big.requires_grad or small.requires_grad:
         raise ValueError("radial-Wigner weights must be frozen")
 
@@ -88,7 +92,7 @@ def _native_module(device: torch.device):
 
 @torch.library.custom_op(
     "nvalchemi_models::_fastf32_uma_radial_wigner_forward_out",
-    mutates_args=("m0", "m1", "m2"),
+    mutates_args=("m0", "m1", "m2", "row_scale"),
     device_types="cuda",
 )
 def _radial_wigner_forward_out(
@@ -104,14 +108,25 @@ def _radial_wigner_forward_out(
     m2: Tensor,
     guards: list[Tensor],
     sentinels: list[Tensor],
+    row_scale: Tensor | None = None,
+    source_row_scale: Tensor | None = None,
 ) -> None:
     edges = compact_indices(edges, name="edges")
     _validate_inputs(source, forward_big, forward_small, bias, x, edges, wigner)
     edges = _canonical_edge_layout(edges)
     _check_modes((m0, m1, m2), source.shape[0], source.device)
     check_guard_versions(guards, sentinels)
+    metadata = {}
+    if row_scale is not None:
+        _check_tensor(row_scale, (source.shape[0],), torch.float32, source.device, "row_scale")
+        metadata["row_scale"] = row_scale
+    if source_row_scale is not None:
+        _check_tensor(
+            source_row_scale, (source.shape[0],), torch.float32, source.device, "source_row_scale"
+        )
+        metadata["source_row_scale"] = source_row_scale
     _native_module(source.device).run_forward_out(
-        source, forward_big, forward_small, bias, x, edges, wigner, m0, m1, m2
+        source, forward_big, forward_small, bias, x, edges, wigner, m0, m1, m2, **metadata
     )
 
 
@@ -138,6 +153,7 @@ def _radial_wigner_backward_out(
     grad_x: Tensor,
     guards: list[Tensor],
     sentinels: list[Tensor],
+    source_row_scale: Tensor | None = None,
 ) -> None:
     edges = compact_indices(edges, name="edges")
     _validate_inputs(source, forward_big, forward_small, bias, x, edges, wigner)
@@ -151,6 +167,12 @@ def _radial_wigner_backward_out(
     ):
         _check_tensor(tensor, reference.shape, torch.float32, source.device, name)
     check_guard_versions(guards, sentinels)
+    metadata = {}
+    if source_row_scale is not None:
+        _check_tensor(
+            source_row_scale, (source.shape[0],), torch.float32, source.device, "source_row_scale"
+        )
+        metadata["source_row_scale"] = source_row_scale
     _native_module(source.device).run_backward_out(
         gm0,
         gm1,
@@ -167,6 +189,7 @@ def _radial_wigner_backward_out(
         grad_source,
         grad_wigner,
         grad_x,
+        **metadata,
     )
 
 
@@ -186,8 +209,10 @@ class _RadialWigner(torch.autograd.Function):
         wigner,
         guards,
         sentinels,
+        source_row_scale,
     ):
         output = tuple(source.new_empty((source.shape[0], width)) for width in _MODE_WIDTHS)
+        row_scale = source.new_empty((source.shape[0],)) if source_row_scale is not None else None
         _radial_wigner_forward_out(
             source,
             forward_big,
@@ -199,20 +224,25 @@ class _RadialWigner(torch.autograd.Function):
             *output,
             guards,
             sentinels,
+            row_scale,
+            source_row_scale,
         )
-        return output
+        return output if row_scale is None else (*output, row_scale)
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        del output
-        *tensors, guards, sentinels = inputs
+        *tensors, guards, sentinels, source_row_scale = inputs
+        ctx.row_scaled = source_row_scale is not None
+        if ctx.row_scaled:
+            tensors.append(source_row_scale)
+            ctx.mark_non_differentiable(output[-1])
         # Recompute radial tiles from E-by-128 source, not saved E-by-1536 values.
         ctx.save_for_backward(*tensors, *guards, *sentinels)
         ctx.guard_count = len(guards)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, gm0, gm1, gm2):
+    def backward(ctx, gm0, gm1, gm2, *unused_scale_grad):
         (
             source,
             forward_big,
@@ -225,6 +255,7 @@ class _RadialWigner(torch.autograd.Function):
             wigner,
             *saved,
         ) = ctx.saved_tensors
+        source_row_scale = saved.pop(0) if ctx.row_scaled else None
         count = ctx.guard_count
         grad_source = torch.empty_like(source)
         grad_wigner = torch.empty_like(wigner)
@@ -247,6 +278,7 @@ class _RadialWigner(torch.autograd.Function):
             grad_x,
             list(saved[:count]),
             list(saved[count:]),
+            source_row_scale,
         )
         return (
             grad_source,
@@ -258,6 +290,7 @@ class _RadialWigner(torch.autograd.Function):
             grad_x,
             None,
             grad_wigner,
+            None,
             None,
             None,
         )
@@ -276,8 +309,46 @@ class PreparedRadialWigner:
     sentinels: list[Tensor]
 
     @classmethod
+    def from_fp32_weight(cls, weight: Tensor, bias: Tensor) -> PreparedRadialWigner:
+        """Prepare bounded-range FP16x3 radial FC3 weights once for SM90.
+
+        The native UMA-S SM90 predictor supplies producer row scales for live
+        source values and radial adjoints. Direct calls without that metadata
+        retain the fixed-256 FP16 split domain. Weight packing stays fixed-scale.
+        """
+        from nvalchemi_models.models.uma._kernels._fp16x3 import prepare_fp16x3_weights
+
+        if not isinstance(weight, Tensor) or tuple(weight.shape) != (1536, 128):
+            raise ValueError("UMA-S radial FC3 weights must have shape (1536, 128)")
+        if bias is None:
+            raise ValueError("UMA-S radial FC3 requires a bias tensor")
+        if get_backend(weight.device).name != "sm90":
+            raise ValueError("FP16x3 radial FC3 requires SM90")
+        paths = tuple(GroupedLinearPath(0, group * 128) for group in range(12))
+        blocks = tuple(weight.reshape(12, 128, 128).transpose(-1, -2).unbind(0))
+        weights = prepare_fp16x3_weights(blocks, paths, guard_sources=(weight,))
+        packed_bias, bias_guards = _prepare_bias(bias, output_width=1536, device=weight.device)
+        guards, sentinels = custom_op_guard_state(
+            weights.source_guards, weights.derived_guards, bias_guards
+        )
+        return cls(
+            weights.forward_big,
+            weights.forward_small,
+            packed_bias,
+            weights.backward_big,
+            weights.backward_small,
+            guards,
+            sentinels,
+        )
+
+    @classmethod
     def from_grouped_plan(cls, plan: PreparedGroupedLinear) -> PreparedRadialWigner:
-        """Validate and reuse the prepared shared UMA-S radial FC3 pack."""
+        """Reuse SM80 packs or convert the supplied SM90 plan once to FP16x3.
+
+        Conversion uses the plan's represented BF16 weight values, including
+        when canonical source guards were deliberately discarded. Original
+        consumed guards remain live alongside the new FP16 pack guards.
+        """
         plan.check()
         expected_paths = tuple(GroupedLinearPath(0, group * 128) for group in range(12))
         if (
@@ -301,6 +372,29 @@ class PreparedRadialWigner:
             guards.append(tensor)
             sentinels.append(sentinel)
         assert operands.bias is not None  # noqa: S101 - Validated biased plan owns its bias tensor.
+        if backend.name == "sm90":
+            from nvalchemi_models.models.uma._kernels._fp16x3 import prepare_fp16x3_weights
+
+            with torch.inference_mode(False):
+                represented = (
+                    operands.backward_big.float()
+                    + operands.backward_small[:12].float()
+                    + operands.backward_small[12:].float()
+                )
+            weights = prepare_fp16x3_weights(
+                tuple(represented.unbind(0)), expected_paths, retain_source_guards=False
+            )
+            plan.check()
+            packed_guards, packed_sentinels = custom_op_guard_state(weights.derived_guards)
+            return cls(
+                weights.forward_big,
+                weights.forward_small,
+                operands.bias,
+                weights.backward_big,
+                weights.backward_small,
+                guards + packed_guards,
+                sentinels + packed_sentinels,
+            )
         return cls(
             operands.forward_big,
             operands.forward_small,
@@ -312,9 +406,15 @@ class PreparedRadialWigner:
         )
 
     def __call__(
-        self, source: Tensor, x: Tensor, edges: Tensor, wigner: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Apply the prepared forward with its matched input adjoint."""
+        self,
+        source: Tensor,
+        x: Tensor,
+        edges: Tensor,
+        wigner: Tensor,
+        *,
+        source_row_scale: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Apply the matched forward/adjoint, optionally returning row-scale metadata."""
         edges = compact_indices(edges, name="edges")
         return _RadialWigner.apply(
             source,
@@ -328,6 +428,7 @@ class PreparedRadialWigner:
             wigner,
             self.guards,
             self.sentinels,
+            source_row_scale,
         )
 
 

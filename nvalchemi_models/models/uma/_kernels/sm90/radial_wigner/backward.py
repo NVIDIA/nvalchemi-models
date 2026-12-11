@@ -6,8 +6,8 @@
 
 # Fused UMA-S radial-FC3 forward recompute + Wigner backward + radial-FC3 dX
 # CuTe DSL, Hopper sm_90a. Warp-specialized, one CTA per 64-edge tile, 512 threads:
-#   warpgroup 0    : TMA producer (weight K32 blocks, 3 RNE BF16 pieces / 24KB stage, optional cluster multicast)
-#   warpgroup 1    : MMA warpgroup. forward radial WGMMA (SS mode, three RNE BF16 source pieces staged
+#   warpgroup 0    : TMA producer (weight K32 blocks, two scaled FP16 pieces / 24KB stage, optional cluster multicast)
+#   warpgroup 1    : MMA warpgroup. forward radial WGMMA (SS mode, two scaled FP16 source pieces staged
 #                    in SMEM) -> radial (+bias) staged in SMEM; radial-dX WGMMA (RS mode,
 #                    grad_radial split in registers) accumulating groups 0..11 in order.
 #   warpgroup 2, 3 : Wigner adjoint warpgroups, warp-per-row mapping: warp w owns tile rows 8w..8w+7, lane l
@@ -22,22 +22,31 @@
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import cutlass.memory
 import cutlass.pipeline as pipeline
 import cutlass.utils.hopper_helpers as sm90_utils
 from cutlass.cute.nvgpu import OperandMajorMode, warpgroup
-from cutlass.cute.nvgpu.cache_policy import CachePolicy
 from cutlass.experimental import primitives as prims
+from cutlass.memory import SmemAllocator
 from cutlass.tensor_utils import LayoutEnum
 
-from nvalchemi_models._kernels.fastf32.bf16x6.decomposition import split_fp32_vector
 from nvalchemi_models.models.uma._kernels.common.radial_wigner_math import (
     PAIRS,
     local_adjoint,
     ordered_dot,
 )
+from nvalchemi_models.models.uma._kernels.common.row_scaling import (
+    row_scale_from_amax,
+    row_unscale_factor,
+)
 
-from .partial_sums import add_partial
+from ._cache_policy import make_l2_policy
+from .partial_sums import (
+    PRODUCT_UNSCALE,
+    add_partial,
+    add_scaled_partial,
+    rescale_rows,
+    split_scaled_fp16,
+)
 
 CH = 128
 GROUPS = 12
@@ -45,22 +54,22 @@ FULL_ROWS = 9
 WW = 35
 TILE_M = 64  # edges per CTA
 NUM_THREADS = 512  # producer WG + MMA WG + 2 Wigner WGs
-KB = 32  # K extent of one weight stage (TMA box (128, 32): 64B rows halve the TMA request count)
+KB = 64  # K64 TMA stage; arithmetic remains fresh K32 partials
 KPS = KB // 16  # K16 blocks per stage
-STAGES = 3  # weight ring depth (K32 blocks, 24KB each)
-NR = 2  # radial staging buffers
-LAG = NR - 1  # dX(g) is issued LAG groups after fwd(g)
+STAGES = 2  # two K64 stages, two FP16 planes each
+NR = 3  # radial staging buffers
+LAG = NR - 1  # dX(g) is issued LAG groups after fwd(g): MMA order fwd(g), dX(g - LAG)
 R_PITCH = CH + 8  # padded fp32 row pitch (136)
-CLUSTER_M = 1  # CTAs per cluster sharing the multicast weight ring
+CLUSTER_M = 2  # CTAs share the complete weight stream through split-box TMA multicast
 PRODUCER_REGS = 24
-MMA_REGS = 232
-WIG_REGS = 128
+MMA_REGS = 216
+WIG_REGS = 136
 NWIG = 256  # Wigner threads
 RED_EVICT_LAST = True  # grad_x red.v4 atomics carry an L2::evict_last policy (keep the dirty grad_x lines resident)
 XMAX = 5  # largest tiny-Wigner dimension
-GM_L2_PF_WARP = True  # producer warp 1: prefetch.global.L2 of the next group's gm rows, paced by the radial-ready mbarrier
+GM_L2_PF_WARP = False  # producer warp 1: prefetch.global.L2 of the next tile's group-0 gm rows, once per tile transition
 # Retain the source-plane allocation size; the SS descriptor uses K_INTER below.
-A_PITCH = CH + 8
+A_PITCH = CH  # K_INTER source planes need exactly TILE_M x CH halves
 GM_CG = (
     True  # gm stream via ld.global.cg (L1 bypass) + L2::evict_first policy instead of ld.global.cs
 )
@@ -136,49 +145,98 @@ def _red_owner(nv):
 
 
 # ------------------------------------------------------------------ device helpers (no closure captures)
-def _split_kblock(src_t, rowl0, rowl1, q, kb, par, fA0, fA1, fA2, f32, bf16):
-    """8 fp32 values of k-block kb (cols 16kb + 8jj + 2q + {0,1}, rows rowl0/rowl1) -> 3 RNE BF16 pieces."""
+def _split_kblock(src_t, rowl0, rowl1, q, kb, par, fA0, fA1, f32, row_scales):
+    """Normalize physical dR with this group's row scales, then split into halves."""
     for i in range(2):
         rowl = rowl0 if i == 0 else rowl1
         for jj in range(2):
             f2 = cute.make_rmem_tensor((2,), f32)
             cute.autovec_copy(src_t[(rowl, (None, q, 2 * kb + jj))], f2)
+            if cutlass.const_expr(row_scales is not None):
+                # Apply the group scale with round-to-nearest and no flush-to-zero.
+                # Use the existing two-value temporary; S is derived once per group.
+                for value in range(2):
+                    f2[value] = cute.math.mul(
+                        f2[value],
+                        row_scales[i],
+                        rounding=cute.math.RoundingMode.NEAREST_EVEN,
+                        ftz=False,
+                    )
             v32 = f2.load()
-            q0, q1, q2 = split_fp32_vector(v32)
+            if cutlass.const_expr(row_scales is not None):
+                q0 = v32.to(cutlass.Float16)
+                q1 = (v32 - q0.to(f32)).to(cutlass.Float16)
+            else:
+                q0, q1 = split_scaled_fp16(v32)
             fA0[((None, i, jj), 0, par)].store(q0)
             fA1[((None, i, jj), 0, par)].store(q1)
-            fA2[((None, i, jj), 0, par)].store(q2)
 
 
-def _six_products(
-    tiled_mma, tiled_mma_z, acc, par, st, kk, fA0, fA1, fA2, tRrB0, tRrB1, tRrB2, zero_init
-):
-    """Production K16 issue order: a2b0, a1b1, a0b2, a1b0, a0b1, a0b0 (K16 sub-block kk of stage st).
-    zero_init: the first product overwrites the accumulator (scale-d = 0) instead of accumulating."""
-    if zero_init:
-        cute.gemm(tiled_mma_z, acc, fA2[(None, None, par)], tRrB0[(None, None, kk, st)], acc)
+@cute.jit
+def _wigner_radial_row(sR_row, sR_flat, buf, rl, lane, pair: cutlass.Constexpr):
+    """Same four values; avoid a long-lived per-group vector base for p2/p5.
+
+    TILE_M is 64 and each warp's rl is in [0, 63], including padded rows.
+    The disjoint ring-slot bits make this OR exactly buf * TILE_M + rl.
+    """
+    if cutlass.const_expr(pair == 2 or pair == 5):
+        return sR_flat[((buf << 6) | rl, (None, lane))]
     else:
-        cute.gemm(tiled_mma, acc, fA2[(None, None, par)], tRrB0[(None, None, kk, st)], acc)
-    cute.gemm(tiled_mma, acc, fA1[(None, None, par)], tRrB1[(None, None, kk, st)], acc)
-    cute.gemm(tiled_mma, acc, fA0[(None, None, par)], tRrB2[(None, None, kk, st)], acc)
-    cute.gemm(tiled_mma, acc, fA1[(None, None, par)], tRrB0[(None, None, kk, st)], acc)
+        return sR_row[(buf, rl, (None, lane))]
+
+
+@cute.jit
+def _load_grad_row_scale_pair(maxima, buf, warp_in_wg, lane, kk):
+    """One selector per lane, then full-warp broadcasts of the unchanged rows.
+
+    Every consumer lane participates after the existing gradient-ready wait.
+    Both half-warps select the same sixteen rows; kk and kk+8 are in [0,15].
+    """
+    owned_row = 16 * warp_in_wg + (lane & 15)
+    owned_scale = row_scale_from_amax(maxima[(buf, owned_row)])
+    scale0 = cute.arch.shuffle_sync(owned_scale, kk)
+    scale1 = cute.arch.shuffle_sync(owned_scale, kk + 8)
+    return scale0, scale1
+
+
+@cute.jit
+def _publish_grad_amax_pair(grf, pair, maxima_pairs, buf, row_pair, lane, hh: cutlass.Constexpr):
+    """Retain hh=0's exact maximum and publish both adjacent rows at hh=1.
+
+    All lanes still perform the original full-warp maximum for every row,
+    including padded rows. Only lane zero copies the two FP32 bit patterns.
+    The pair view aliases the original ring; its contiguous pair is 8-byte
+    aligned. Both words precede the unchanged final-row ready arrival.
+    """
+    largest = cutlass.Int32(0)
+    for index in cutlass.range_constexpr(4):
+        bits = grf[index].bitcast(cutlass.Int32) & 0x7FFFFFFF
+        largest = cutlass.max(largest, bits)
+    largest = cute.arch.warp_redux_sync(largest, kind="max")
+    pair[hh] = largest.bitcast(cutlass.Float32)
+    if cutlass.const_expr(hh == 1):
+        if lane == 0:
+            cute.autovec_copy(pair, maxima_pairs[(buf, (None, row_pair))])
+
+
+def _three_products(tiled_mma, tiled_mma_z, acc, par, st, kk, fA0, fA1, tRrB0, tRrB1, zero_init):
+    """Issue the two cross terms, then the leading product."""
+    if zero_init:
+        cute.gemm(tiled_mma_z, acc, fA1[(None, None, par)], tRrB0[(None, None, kk, st)], acc)
+    else:
+        cute.gemm(tiled_mma, acc, fA1[(None, None, par)], tRrB0[(None, None, kk, st)], acc)
     cute.gemm(tiled_mma, acc, fA0[(None, None, par)], tRrB1[(None, None, kk, st)], acc)
     cute.gemm(tiled_mma, acc, fA0[(None, None, par)], tRrB0[(None, None, kk, st)], acc)
 
 
-def _six_products_ss(mma, mma_z, acc, kb, st, kk, tA0, tA1, tA2, tB0, tB1, tB2, zero_init):
-    """SS-mode twin of _six_products: A pieces are WGMMA descriptor views of the tile's swizzled SMEM source
-    pieces (k-block kb), B pieces from weight stage st (K16 sub-block kk). Same production issue order."""
+def _three_products_ss(mma, mma_z, acc, kb, st, kk, tA0, tA1, tB0, tB1, zero_init):
+    """Issue the same products from the shared-memory source descriptors."""
     a0 = tA0[(None, None, kb)]
     a1 = tA1[(None, None, kb)]
-    a2 = tA2[(None, None, kb)]
     if zero_init:
-        cute.gemm(mma_z, acc, a2, tB0[(None, None, kk, st)], acc)
+        cute.gemm(mma_z, acc, a1, tB0[(None, None, kk, st)], acc)
     else:
-        cute.gemm(mma, acc, a2, tB0[(None, None, kk, st)], acc)
-    cute.gemm(mma, acc, a1, tB1[(None, None, kk, st)], acc)
-    cute.gemm(mma, acc, a0, tB2[(None, None, kk, st)], acc)
-    cute.gemm(mma, acc, a1, tB0[(None, None, kk, st)], acc)
+        cute.gemm(mma, acc, a1, tB0[(None, None, kk, st)], acc)
     cute.gemm(mma, acc, a0, tB1[(None, None, kk, st)], acc)
     cute.gemm(mma, acc, a0, tB0[(None, None, kk, st)], acc)
 
@@ -247,27 +305,41 @@ def _x_copy(xsrc, xdst, d):
             xdst[jx][b] = xsrc[jx][b]
 
 
-def _wig_row(rf, gfr, xfr, wsel, gwp, grf, dxacc, terms, order, d, accumulate):
+@cute.jit
+def _wig_row_dynamic(
+    rf: cute.Tensor,
+    gfr,
+    xfr,
+    wsel: cute.Tensor,
+    gwp: cute.Tensor,
+    grf: cute.Tensor,
+    dxacc,
+    terms: cutlass.Constexpr,
+    order: cutlass.Constexpr,
+    d: cutlass.Constexpr,
+    accumulate: cutlass.Boolean,
+):
     """Left-to-right tiny Wigner arithmetic for this lane's 4 channels of one edge row (radial includes bias).
-    grad_x contributions are written into dxacc (new run) or added to it (accumulate: same-node run)."""
+    The full row math is shared by new and continued runs. Only the final
+    dxacc update branches dynamically, so uninitialized dxacc is never read."""
     nterms = len(terms)
-    for b in range(4):
+    for b in cutlass.range_constexpr(4):
         r = rf[b]
         ys = []
-        for tt in range(nterms):
+        for tt in cutlass.range_constexpr(nterms):
             coefficients = tuple(wsel[(tt, (jx % 4, jx // 4))] for jx in range(d))
             values = tuple(xfr[jx][b] for jx in range(d))
             ys.append(ordered_dot(coefficients, values, d))
         radial_terms, gys = [], []
-        for tt in range(nterms):
+        for tt in cutlass.range_constexpr(nterms):
             grad_radial, grad_rotated = local_adjoint(gfr[tt][b], r, ys[tt])
             radial_terms.append(grad_radial)
             gys.append(grad_rotated)
         gr = radial_terms[0]
-        for tt in range(1, nterms):
+        for tt in cutlass.range_constexpr(1, nterms):
             gr = gr + radial_terms[tt]
         grf[b] = gr
-        for jx in range(d):
+        for jx in cutlass.range_constexpr(d):
             coefficients = tuple(wsel[(order[oi], (jx % 4, jx // 4))] for oi in range(nterms))
             values = tuple(gys[order[oi]] for oi in range(nterms))
             v = ordered_dot(coefficients, values, nterms)
@@ -275,9 +347,9 @@ def _wig_row(rf, gfr, xfr, wsel, gwp, grf, dxacc, terms, order, d, accumulate):
                 dxacc[jx][b] = dxacc[jx][b] + v
             else:
                 dxacc[jx][b] = v
-        for tt in range(nterms):
-            for jx in range(d):
-                if b == 0:
+        for tt in cutlass.range_constexpr(nterms):
+            for jx in cutlass.range_constexpr(d):
+                if cutlass.const_expr(b == 0):
                     gwp[(tt, jx)] = gys[tt] * xfr[jx][b]
                 else:
                     gwp[(tt, jx)] = gwp[(tt, jx)] + gys[tt] * xfr[jx][b]
@@ -323,7 +395,7 @@ class EdgePartition:
         bidx, _, _ = cute.arch.block_idx()
         warp = cute.arch.make_warp_uniform(tidx // 32)
         lane = tidx % 32
-        smem = cutlass.memory.SmemAllocator()
+        smem = SmemAllocator()
         s_wc = smem.allocate_tensor(
             cutlass.Int32, cute.make_layout((16, P), stride=(P, 1)), byte_alignment=16
         )
@@ -366,7 +438,7 @@ class EdgePartition:
         bidx, _, _ = cute.arch.block_idx()
         warp = cute.arch.make_warp_uniform(tidx // 32)
         lane = tidx % 32
-        smem = cutlass.memory.SmemAllocator()
+        smem = SmemAllocator()
         s_wc = smem.allocate_tensor(
             cutlass.Int32, cute.make_layout((16, P), stride=(P, 1)), byte_alignment=16
         )
@@ -480,10 +552,12 @@ class FusedRadialWigner:
     """Persistent variant: one CTA per SM loops over tiles (static round robin); the group stream
     (forward radial, Wigner adjoint, radial dX) is continuous across tile boundaries."""
 
-    def __init__(self, use_perm: bool):
-        self.bf16 = cutlass.BFloat16
+    def __init__(self, use_perm: bool, scale_source: bool = False, scale_grad_radial: bool = False):
+        self.fp16 = cutlass.Float16
         self.f32 = cutlass.Float32
         self.use_perm = use_perm
+        self.scale_source = scale_source
+        self.scale_grad_radial = scale_grad_radial
 
     # ------------------------------------------------------------------ host
     @cute.jit
@@ -512,10 +586,11 @@ class FusedRadialWigner:
         num_tiles: cutlass.Int32,
         grid_n: cutlass.Int32,
         stream: cuda.CUstream,
+        mSourceScale=None,
     ):
         tiled_mma = sm90_utils.make_trivial_tiled_mma(
-            self.bf16,
-            self.bf16,
+            self.fp16,
+            self.fp16,
             OperandMajorMode.K,
             OperandMajorMode.K,
             self.f32,
@@ -525,8 +600,8 @@ class FusedRadialWigner:
         )
         tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
         tiled_mma_z = sm90_utils.make_trivial_tiled_mma(
-            self.bf16,
-            self.bf16,
+            self.fp16,
+            self.fp16,
             OperandMajorMode.K,
             OperandMajorMode.K,
             self.f32,
@@ -539,47 +614,53 @@ class FusedRadialWigner:
         a_cosize = TILE_M * A_PITCH
 
         b_layout_staged = sm90_utils.make_smem_layout_b(
-            LayoutEnum.ROW_MAJOR, (TILE_M, CH, KB), self.bf16, STAGES
+            LayoutEnum.ROW_MAJOR, (TILE_M, CH, KB), self.fp16, STAGES
         )
         b_layout_1 = cute.slice_(b_layout_staged, (None, None, 0))
 
-        op = cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp()
+        op = (
+            cute.nvgpu.cpasync.CopyBulkTensorTileG2SMulticastOp()
+            if CLUSTER_M > 1
+            else cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp()
+        )
         tma_fb, tfb = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            op, fw_big, b_layout_1, (CH, KB), num_multicast=1
+            op, fw_big, b_layout_1, (CH, KB), num_multicast=CLUSTER_M
         )
         tma_fs, tfs = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            op, fw_small, b_layout_1, (CH, KB), num_multicast=1
+            op, fw_small, b_layout_1, (CH, KB), num_multicast=CLUSTER_M
         )
         tma_bb, tbb = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            op, bw_big, b_layout_1, (CH, KB), num_multicast=1
+            op, bw_big, b_layout_1, (CH, KB), num_multicast=CLUSTER_M
         )
         tma_bs, tbs = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            op, bw_small, b_layout_1, (CH, KB), num_multicast=1
+            op, bw_small, b_layout_1, (CH, KB), num_multicast=CLUSTER_M
         )
 
         b_cosize = cute.cosize(b_layout_staged)
 
         @cute.struct
         class SharedStorage:
-            mbar: cute.struct.MemRange[cutlass.Int64, STAGES * 2]
+            # 1024-aligned weight ring first; barriers last (no alignment padding ahead of the ring)
+            sB0: cute.struct.Align[cute.struct.MemRange[cutlass.Float16, b_cosize], 1024]
+            sB1: cute.struct.Align[cute.struct.MemRange[cutlass.Float16, b_cosize], 1024]
+            sA0: cute.struct.Align[cute.struct.MemRange[cutlass.Float16, a_cosize], 128]
+            sA1: cute.struct.Align[cute.struct.MemRange[cutlass.Float16, a_cosize], 128]
+            sR: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, NR * TILE_M * R_PITCH], 16]
+            sWig: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, TILE_M * 24], 16]
+            sWig45: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, TILE_M * 32], 16]
+            sBias: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, GROUPS * CH], 16]
+            sGW: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, TILE_M * 13], 16]
+            sEI: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 2 * 2 * TILE_M], 16]
+            sE: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 2 * TILE_M], 16]
+            sTile: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 2 * MAXK], 16]
+            mbar: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, STAGES * 2], 8]
             hbar: cute.struct.MemRange[cutlass.Int64, 2 * NR]
             sbar: cute.struct.MemRange[cutlass.Int64, 1]
             mbar_meta: cute.struct.MemRange[cutlass.Int64, 1]
             mbar_go: cute.struct.MemRange[cutlass.Int64, 1]
-            sB0: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, b_cosize], 1024]
-            sB1: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, b_cosize], 1024]
-            sB2: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, b_cosize], 1024]
-            sA0: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, a_cosize], 128]
-            sA1: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, a_cosize], 128]
-            sA2: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, a_cosize], 128]
-            sR: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, NR * TILE_M * R_PITCH], 16]
-            sWig: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, TILE_M * 24], 16]
-            sWig45: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * TILE_M * 32], 16]
-            sBias: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, GROUPS * CH], 16]
-            sGW: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, TILE_M * 10], 16]
-            sEI: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 2 * 2 * TILE_M], 16]
-            sE: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 2 * TILE_M], 16]
-            sTile: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 2 * MAXK], 16]
+            mbar_pf_done: cute.struct.MemRange[cutlass.Int64, 1]
+            mbar_m45: cute.struct.MemRange[cutlass.Int64, 1]
+            mbar_retire: cute.struct.MemRange[cutlass.Int64, 1]
 
         self.shared_storage = SharedStorage
 
@@ -596,6 +677,7 @@ class FusedRadialWigner:
             gm1,
             gm2,
             source,
+            mSourceScale,
             bias,
             wigner,
             x_full,
@@ -613,7 +695,9 @@ class FusedRadialWigner:
             tiled_mma,
             tiled_mma_z,
             b_layout_staged,
-        ).launch(grid=(grid_n, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
+        ).launch(
+            grid=(grid_n, 1, 1), block=(NUM_THREADS, 1, 1), cluster=(CLUSTER_M, 1, 1), stream=stream
+        )
 
     # ---------------------------------------------------------------- device
     @cute.kernel
@@ -631,6 +715,7 @@ class FusedRadialWigner:
         gm1: cute.Tensor,
         gm2: cute.Tensor,
         source: cute.Tensor,
+        mSourceScale,
         bias: cute.Tensor,
         wigner: cute.Tensor,
         x_full: cute.Tensor,
@@ -661,15 +746,25 @@ class FusedRadialWigner:
         wg = cute.arch.make_warp_uniform(tidx // 128)
         use_perm = self.use_perm
 
-        # number of tile slots of this CTA (static round robin: tile t = bidx + k * grid_n)
-        ntl = (num_tiles - bidx + grid_n - 1) // grid_n
+        # Every cluster member consumes the same weight stream length. Extra
+        # round-robin slots have sel_cnt=0 and therefore produce no outputs.
+        ntl = (num_tiles + grid_n - 1) // grid_n
 
-        smem = cutlass.memory.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
+        if cutlass.const_expr(self.scale_grad_radial):
+            sGradAmax = smem.allocate_tensor(
+                self.f32, cute.make_layout((NR, TILE_M), stride=(TILE_M, 1)), byte_alignment=16
+            )
+        else:
+            sGradAmax = None
 
-        cta_layout_mnk = cute.make_layout((1, 1, 1))
+        cta_layout_mnk = cute.make_layout((CLUSTER_M, 1, 1))
+        cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        cluster_coord_mnk = cta_layout_mnk.get_flat_coord(cta_rank)
+        b_mcast_mask = cute.make_layout_image_mask(cta_layout_mnk, cluster_coord_mnk, mode=0)
         b_layout_1 = cute.slice_(b_layout_staged, (None, None, 0))
-        tx_bytes = 3 * cute.size_in_bytes(self.bf16, b_layout_1)
+        tx_bytes = 2 * cute.size_in_bytes(self.fp16, b_layout_1)
         mainloop = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar.data_ptr(),
             num_stages=STAGES,
@@ -684,6 +779,9 @@ class FusedRadialWigner:
         sbar = storage.sbar.data_ptr()
         meta_bar = storage.mbar_meta.data_ptr()
         go_bar = storage.mbar_go.data_ptr()
+        pf_done_bar = storage.mbar_pf_done.data_ptr()
+        m45_bar = storage.mbar_m45.data_ptr()
+        retire_bar = storage.mbar_retire.data_ptr()
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for i in cutlass.range_constexpr(NR):
@@ -692,14 +790,16 @@ class FusedRadialWigner:
                 cute.arch.mbarrier_init(sbar, 128)
                 cute.arch.mbarrier_init(meta_bar, 64)
                 cute.arch.mbarrier_init(go_bar, 128)
-        pipeline.pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)
+                cute.arch.mbarrier_init(pf_done_bar, 32)
+                cute.arch.mbarrier_init(m45_bar, 64)
+                cute.arch.mbarrier_init(retire_bar, NWIG)
+        pipeline.pipeline_init_arrive(cluster_shape_mn=(CLUSTER_M, 1), is_relaxed=True)
 
         sB0 = storage.sB0.get_tensor(b_layout_staged.outer, swizzle=b_layout_staged.inner)
         sB1 = storage.sB1.get_tensor(b_layout_staged.outer, swizzle=b_layout_staged.inner)
-        sB2 = storage.sB2.get_tensor(b_layout_staged.outer, swizzle=b_layout_staged.inner)
 
         b_cta_layout = cute.make_layout(cute.slice_(cta_layout_mnk, (None, 0, 0)).shape)
-        b_cta_crd = 0
+        b_cta_crd = cluster_coord_mnk[0]
         gfb = cute.local_tile(tfb, (CH, KB), (None, None))
         gfs = cute.local_tile(tfs, (CH, KB), (None, None))
         gbb = cute.local_tile(tbb, (CH, KB), (None, None))
@@ -718,13 +818,6 @@ class FusedRadialWigner:
             cute.group_modes(sB1, 0, 2),
             cute.group_modes(gfs, 0, 2),
         )
-        tBsB2, _unused = cute.nvgpu.cpasync.tma_partition(
-            tma_fs,
-            b_cta_crd,
-            b_cta_layout,
-            cute.group_modes(sB2, 0, 2),
-            cute.group_modes(gfs, 0, 2),
-        )
         _u0, tBgBB = cute.nvgpu.cpasync.tma_partition(
             tma_bb,
             b_cta_crd,
@@ -739,7 +832,7 @@ class FusedRadialWigner:
             cute.group_modes(sB1, 0, 2),
             cute.group_modes(gbs, 0, 2),
         )
-        pipeline.pipeline_init_wait(cluster_shape_mn=(1, 1))
+        pipeline.pipeline_init_wait(cluster_shape_mn=(CLUSTER_M, 1))
 
         # ---- double-buffered per-tile metadata: edge ids (sE2), endpoint ids (sEI2), wigner coefficient slots (single buffer, 3-phase restaging)
         sE2 = cute.make_tensor(
@@ -753,7 +846,7 @@ class FusedRadialWigner:
         )
         sWig45 = cute.make_tensor(
             storage.sWig45.data_ptr(),
-            cute.make_layout((2, TILE_M, 32), stride=(TILE_M * 32, 32, 1)),
+            cute.make_layout((1, TILE_M, 32), stride=(TILE_M * 32, 32, 1)),
         )
         wig_v = cute.make_tensor(wigner.iterator, cute.make_layout((E, WW), stride=(WW, 1)))
         ei_v = cute.make_tensor(
@@ -764,7 +857,7 @@ class FusedRadialWigner:
         )
         # Canonical K_INTER: addr(m,k)=8*m+(k%8)+512*(k//8).
         a_ss_layout = cute.tile_to_shape(
-            warpgroup.make_smem_layout_atom(warpgroup.SmemLayoutAtomKind.K_INTER, self.bf16),
+            warpgroup.make_smem_layout_atom(warpgroup.SmemLayoutAtomKind.K_INTER, self.fp16),
             (TILE_M, CH),
             order=(0, 1),
         )
@@ -773,14 +866,11 @@ class FusedRadialWigner:
         )
         sA0w = cute.make_tensor(storage.sA0.data_ptr(), a16_layout)
         sA1w = cute.make_tensor(storage.sA1.data_ptr(), a16_layout)
-        sA2w = cute.make_tensor(storage.sA2.data_ptr(), a16_layout)
-        p0f = cute.make_rmem_tensor((16,), self.bf16)
-        p1f = cute.make_rmem_tensor((16,), self.bf16)
-        p2f = cute.make_rmem_tensor((16,), self.bf16)
+        p0f = cute.make_rmem_tensor((16,), self.fp16)
+        p1f = cute.make_rmem_tensor((16,), self.fp16)
         # Shape-only aliases: each original 16-value copy becomes two contiguous eight-value blocks.
         p0w = cute.make_tensor(p0f.iterator, cute.make_layout((8, 2)))
         p1w = cute.make_tensor(p1f.iterator, cute.make_layout((8, 2)))
-        p2w = cute.make_tensor(p2f.iterator, cute.make_layout((8, 2)))
 
         # ---- tile table of this CTA: slot k -> (sel_base, sel_cnt) of tile bidx + k * grid_n (cnt 0: none / phantom)
         sTile = cute.make_tensor(
@@ -819,21 +909,22 @@ class FusedRadialWigner:
             _stage_edge_ids(sE2, 1, sTile[(1, 0)], sTile[(1, 1)], perm, tidx - TILE_M, use_perm)
         cute.arch.barrier()
 
-        # ---- prologue: stage tile slot 0: fp32 source rows -> 3 RNE BF16 pieces (swizzled), coefficients, endpoint ids; bias
+        # ---- prologue: stage tile slot 0: fp32 source rows -> two scaled FP16 pieces (swizzled), coefficients, endpoint ids; bias
         prow = tidx // 8
         pseg = tidx % 8
         e_p = sE2[(0, prow)]
         frag16 = cute.make_rmem_tensor((16,), self.f32)
         cute.autovec_copy(src16[(cutlass.Int64(e_p), (None, pseg))], frag16)
+        source_scale = self.f32(256.0)
+        if cutlass.const_expr(self.scale_source):
+            source_scale = mSourceScale[cutlass.Int64(e_p)]
         for i in cutlass.range_constexpr(16):
             v = frag16[i]
-            q0, q1, q2 = split_fp32_vector(v)
+            q0, q1 = split_scaled_fp16(v, source_scale)
             p0f[i] = q0
             p1f[i] = q1
-            p2f[i] = q2
         cute.autovec_copy(p0w, sA0w[(prow, (None, pseg))])
         cute.autovec_copy(p1w, sA1w[(prow, (None, pseg))])
-        cute.autovec_copy(p2w, sA2w[(prow, (None, pseg))])
         cute.arch.fence_proxy("async.shared", space="cta")
 
         # coefficient slots of tile slot 0 (pairs 0..3 -> sWig03, pairs 4..5 -> sWig45[0]); pad zeros are written for
@@ -860,7 +951,6 @@ class FusedRadialWigner:
                                 ]
                             else:
                                 sWig45[(0, prow, WIG_SLOTS[pp][tt] - 24 + jx)] = self.f32(0.0)
-                                sWig45[(1, prow, WIG_SLOTS[pp][tt] - 24 + jx)] = self.f32(0.0)
         if tidx < 2 * TILE_M:
             side_p = tidx // TILE_M
             r_p = tidx % TILE_M
@@ -883,12 +973,12 @@ class FusedRadialWigner:
                 # one flat loop over (tile slot, group): weights of fwd(g) then bwd of the previous group in the stream
                 # one flat loop over (tile slot, group) plus one trailing iteration for the last tile's bwd(11):
                 # every pipeline-state mutation stays inside this single dynamic loop
-                for Gi in cutlass.range(ntl * GROUPS + 1):
+                for Gi in cutlass.range(ntl * GROUPS + LAG):
                     k = Gi // GROUPS
                     g = Gi % GROUPS
                     cnt = cutlass.Int32(0)
                     if Gi < ntl * GROUPS:
-                        cnt = sTile[(k, 1)]
+                        cnt = cutlass.Int32(1)
                     if cnt > 0:
                         for s in cutlass.range_constexpr(CH // KB):
                             mainloop.producer_acquire(pstate)
@@ -898,31 +988,20 @@ class FusedRadialWigner:
                                 tBgFB[(None, g, s)],
                                 tBsB0[(None, pstate.index)],
                                 tma_bar_ptr=bar,
+                                mcast_mask=b_mcast_mask,
                             )
                             cute.copy(
                                 tma_fs,
                                 tBgFS[(None, g, s)],
                                 tBsB1[(None, pstate.index)],
                                 tma_bar_ptr=bar,
-                            )
-                            cute.copy(
-                                tma_fs,
-                                tBgFS[(None, g + GROUPS, s)],
-                                tBsB2[(None, pstate.index)],
-                                tma_bar_ptr=bar,
+                                mcast_mask=b_mcast_mask,
                             )
                             mainloop.producer_commit(pstate)
                             pstate.advance()
-                    # backward weights of the previous group in the stream (11 of the previous tile at g == 0)
-                    do_b = cutlass.Int32(0)
-                    if cnt > 0:
-                        do_b = cutlass.Int32(1)
-                        if g == 0:
-                            do_b = started
-                    if Gi == ntl * GROUPS:
-                        do_b = started
-                    if do_b == 1:
-                        gd = (g + GROUPS - 1) % GROUPS
+                    # backward weights of stream group Gi - LAG (the last tile's groups 10, 11 in the trailing iterations)
+                    if Gi >= LAG:
+                        gd = (Gi - LAG) % GROUPS
                         for s in cutlass.range_constexpr(CH // KB):
                             mainloop.producer_acquire(pstate)
                             bar = mainloop.producer_get_barrier(pstate)
@@ -931,18 +1010,14 @@ class FusedRadialWigner:
                                 tBgBB[(None, gd, s)],
                                 tBsB0[(None, pstate.index)],
                                 tma_bar_ptr=bar,
+                                mcast_mask=b_mcast_mask,
                             )
                             cute.copy(
                                 tma_bs,
                                 tBgBS[(None, gd, s)],
                                 tBsB1[(None, pstate.index)],
                                 tma_bar_ptr=bar,
-                            )
-                            cute.copy(
-                                tma_bs,
-                                tBgBS[(None, gd + GROUPS, s)],
-                                tBsB2[(None, pstate.index)],
-                                tma_bar_ptr=bar,
+                                mcast_mask=b_mcast_mask,
                             )
                             mainloop.producer_commit(pstate)
                             pstate.advance()
@@ -952,7 +1027,10 @@ class FusedRadialWigner:
                 mainloop.producer_tail(pstate)
             if cutlass.const_expr(GM_L2_PF_WARP):
                 if warp_idx == 1:
-                    # gm L2 prefetch warp: group g+1's gm term blocks are pulled into L2 as soon as radial(g) is staged
+                    # gm L2 prefetch warp, limited to tile transitions: once radial(11) of tile k is staged, the next
+                    # tile's group-0 gm rows are pulled into L2 (the Wigner warps' first loads of a tile have no
+                    # in-register lookahead). Steady-state groups rely on the Wigner warps' two-row load lookahead,
+                    # keeping streamed gm lines out of L2 until their evict_first demand loads.
                     plane = tidx % 32
                     pgm0 = cute.make_tensor(
                         gm0.iterator,
@@ -966,45 +1044,31 @@ class FusedRadialWigner:
                         gm2.iterator,
                         cute.make_layout((E, 2, 2, (4, 8, 4)), stride=(512, 256, 128, (1, 4, 32))),
                     )
-                    Gp = cutlass.Int32(0)
-                    started = cutlass.Int32(0)
-                    for Gi in cutlass.range(ntl * GROUPS):
-                        k = Gi // GROUPS
-                        g = Gi % GROUPS
-                        cnt = sTile[(k, 1)]
-                        if cnt > 0:
-                            slot = k % 2
-                            pels = [sE2[(slot, plane)], sE2[(slot, plane + 32)]]
-                            if g == 0:
-                                if started == 0:
-                                    _prefetch_gm_group(pgm0, pgm1, pgm2, pels, 0)
-                            cute.arch.mbarrier_wait(hbar + (Gp % NR), (Gp // NR) % 2)
-                            # next group's rows (same tile) or the next tile's group 0 once radial(11) is staged
-                            for gp in cutlass.range_constexpr(GROUPS - 1):
-                                if g == gp:
-                                    _prefetch_gm_group(pgm0, pgm1, pgm2, pels, gp + 1)
-                            if g == GROUPS - 1:
-                                if k + 1 < ntl:
-                                    cntn = sTile[(k + 1, 1)]
-                                    if cntn > 0:
-                                        pels_n = [
-                                            sE2[(1 - slot, plane)],
-                                            sE2[(1 - slot, plane + 32)],
-                                        ]
-                                        _prefetch_gm_group(pgm0, pgm1, pgm2, pels_n, 0)
-                                started = cutlass.Int32(1)
-                            Gp = Gp + 1
+                    pels0 = [sE2[(0, plane)], sE2[(0, plane + 32)]]
+                    _prefetch_gm_group(pgm0, pgm1, pgm2, pels0, 0)
+                    # Ack once per tile: MMA cannot recycle go_bar twice before
+                    # this observer consumes its next phase.
+                    cute.arch.mbarrier_arrive(pf_done_bar)
+                    # one wait per tile transition on go_bar (the MMA arrives once per transition after staging
+                    # radial(10); tile k+1's edge ids were staged at tile k's g == LAG - 1, before that)
+                    for k in cutlass.range(ntl - 1):
+                        cute.arch.mbarrier_wait(go_bar, k % 2)
+                        nslot = (k + 1) % 2
+                        pels = [sE2[(nslot, plane)], sE2[(nslot, plane + 32)]]
+                        _prefetch_gm_group(pgm0, pgm1, pgm2, pels, 0)
+                        cute.arch.mbarrier_arrive(pf_done_bar)
             if warp_idx >= 2:
-                # metadata stager warps (64 threads): at radial(10) of tile k every Wigner warp is past group 8, so the
-                # pairs-0..3 slots and the other sEI / pairs-4..5 buffers are dead; stage tile k+1 there and publish
-                # through meta_bar (the MMA waits on it before releasing radial(0) of tile k+1)
+                # metadata stager warps (64 threads): at radial(10) of tile k every Wigner warp is past group 7 (the
+                # forward runs LAG groups ahead), so the pairs-0..3 slots and the other sEI buffer are dead; stage tile
+                # k+1 there and publish through meta_bar (the MMA waits on it before releasing radial(0) of tile k+1).
+                # The single pairs-4..5 buffer is restaged after tile k's group 11 and published through m45_bar.
                 ts = tidx - 64  # 0..63: one tile row per thread
                 gph = cutlass.Int32(0)
                 for k in cutlass.range(ntl):
-                    cnt = sTile[(k, 1)]
+                    cnt = cutlass.Int32(1)
                     if cnt > 0:
                         if k + 1 < ntl:
-                            cntn = sTile[(k + 1, 1)]
+                            cntn = cutlass.Int32(1)
                             if cntn > 0:
                                 slot = k % 2
                                 # the MMA signals go_bar once per tile transition right after staging radial(10)
@@ -1027,11 +1091,22 @@ class FusedRadialWigner:
                                                 sWig03[(ts, WIG_SLOTS[pp][tt] + jx)] = wig_v[
                                                     (cutlass.Int64(e_n), base_col + jx)
                                                 ]
-                                            else:
-                                                sWig45[
-                                                    (1 - slot, ts, WIG_SLOTS[pp][tt] - 24 + jx)
-                                                ] = wig_v[(cutlass.Int64(e_n), base_col + jx)]
                                 cute.arch.mbarrier_arrive(meta_bar)
+                                # single pairs-4..5 buffer: restage once every Wigner warp has retired tile k's
+                                # group 11 (its final, deferred arrival); tile k+1 reads it from group 8 on
+                                # Dedicated retirement cannot be overtaken: the next tile needs this m45
+                                # publication before reaching its own retirement event.
+                                cute.arch.mbarrier_wait(retire_bar, k % 2)
+                                for pp in cutlass.range_constexpr(4, 6):
+                                    for tt in cutlass.range_constexpr(len(PAIR_SPECS[pp]["terms"])):
+                                        dd = PAIR_SPECS[pp]["d"]
+                                        kk_ = PAIR_SPECS[pp]["terms"][tt][2]
+                                        base_col = PAIR_SPECS[pp]["ws"] + kk_ * dd
+                                        for jx in cutlass.range_constexpr(dd):
+                                            sWig45[(0, ts, WIG_SLOTS[pp][tt] - 24 + jx)] = wig_v[
+                                                (cutlass.Int64(e_n), base_col + jx)
+                                            ]
+                                cute.arch.mbarrier_arrive(m45_bar)
         elif wg == 1:
             # ============================ MMA warpgroup ============================
             cute.arch.setmaxregister_increase(MMA_REGS)
@@ -1045,11 +1120,10 @@ class FusedRadialWigner:
             thr = tiled_mma.get_slice(tid_wg)
             tRrB0 = tiled_mma.make_fragment_B(thr.partition_B(sB0))
             tRrB1 = tiled_mma.make_fragment_B(thr.partition_B(sB1))
-            tRrB2 = tiled_mma.make_fragment_B(thr.partition_B(sB2))
             # Only radial recompute reads A through SS descriptors; dX remains RS.
             radial_mma = sm90_utils.make_trivial_tiled_mma(
-                self.bf16,
-                self.bf16,
+                self.fp16,
+                self.fp16,
                 OperandMajorMode.K,
                 OperandMajorMode.K,
                 self.f32,
@@ -1059,8 +1133,8 @@ class FusedRadialWigner:
             )
             radial_mma.set(warpgroup.Field.ACCUMULATE, tiled_mma.get(warpgroup.Field.ACCUMULATE))
             radial_mma_z = sm90_utils.make_trivial_tiled_mma(
-                self.bf16,
-                self.bf16,
+                self.fp16,
+                self.fp16,
                 OperandMajorMode.K,
                 OperandMajorMode.K,
                 self.f32,
@@ -1072,18 +1146,15 @@ class FusedRadialWigner:
             radial_thr = radial_mma.get_slice(tid_wg)
             sA0s = storage.sA0.get_tensor(a_ss_layout.outer, swizzle=a_ss_layout.inner)
             sA1s = storage.sA1.get_tensor(a_ss_layout.outer, swizzle=a_ss_layout.inner)
-            sA2s = storage.sA2.get_tensor(a_ss_layout.outer, swizzle=a_ss_layout.inner)
             tAr0 = radial_mma.make_fragment_A(radial_thr.partition_A(sA0s))
             tAr1 = radial_mma.make_fragment_A(radial_thr.partition_A(sA1s))
-            tAr2 = radial_mma.make_fragment_A(radial_thr.partition_A(sA2s))
 
             acc_shape = thr.partition_shape_C((TILE_M, CH))
             acc_r = cute.make_rmem_tensor(acc_shape, self.f32)
             acc_g = cute.make_rmem_tensor(acc_shape, self.f32)
             fA_layout = cute.make_layout(((2, 2, 2), 1, 2), stride=((1, 2, 4), 0, 8))
-            fA0 = cute.make_rmem_tensor_like(fA_layout, self.bf16)
-            fA1 = cute.make_rmem_tensor_like(fA_layout, self.bf16)
-            fA2 = cute.make_rmem_tensor_like(fA_layout, self.bf16)
+            fA0 = cute.make_rmem_tensor_like(fA_layout, self.fp16)
+            fA1 = cute.make_rmem_tensor_like(fA_layout, self.fp16)
             fr16 = cute.make_rmem_tensor((16,), self.f32)
 
             rowl0 = warp_in_wg * 16 + kk
@@ -1115,31 +1186,50 @@ class FusedRadialWigner:
             # previous tile's epilogue state (rows / validity of the tile whose dX(11) is still pending)
             e0p = cutlass.Int32(0)
             e1p = cutlass.Int32(0)
-            v0p = cutlass.Int32(0)
-            v1p = cutlass.Int32(0)
-            for Gi in cutlass.range(ntl * GROUPS + 1):
+            cntp = cutlass.Int32(0)
+            source_factor0 = self.f32(PRODUCT_UNSCALE)
+            source_factor1 = self.f32(PRODUCT_UNSCALE)
+            for Gi in cutlass.range(ntl * GROUPS + LAG):
                 k = Gi // GROUPS
                 g = Gi % GROUPS
                 cnt = cutlass.Int32(0)
+                act = cutlass.Int32(0)
                 if Gi < ntl * GROUPS:
                     cnt = sTile[(k, 1)]
+                    act = cutlass.Int32(1)
                 slot = k % 2
-                if cnt > 0:
-                    # The g-2 dX consumer retired before this iteration; this
-                    # unpublished radial slot is now owned by the MMA warpgroup.
+                if act > 0:
+                    if cutlass.const_expr(self.scale_source):
+                        if g == 0:
+                            source_edge0 = sTile[(k, 0)] + cutlass.max(
+                                cutlass.min(rowl0, cnt - 1), 0
+                            )
+                            source_edge1 = sTile[(k, 0)] + cutlass.max(
+                                cutlass.min(rowl1, cnt - 1), 0
+                            )
+                            if cutlass.const_expr(use_perm):
+                                source_edge0 = perm[cutlass.Int64(source_edge0)]
+                                source_edge1 = perm[cutlass.Int64(source_edge1)]
+                            source_scale0 = mSourceScale[cutlass.Int64(source_edge0)]
+                            source_scale1 = mSourceScale[cutlass.Int64(source_edge1)]
+                            source_factor0 = row_unscale_factor(source_scale0)
+                            source_factor1 = row_unscale_factor(source_scale1)
+                    # The dX of the stream group NR back retired before this
+                    # iteration; this radial slot is now owned by the MMA warpgroup.
                     buf = Gm % NR
-                    # ================= forward radial GEMM of group g: acc_r = source_bf16x3 @ W_fwd[g]
-                    # SS mode reads the same pre-split BF16 source values directly from canonical SMEM.
+                    # ================= forward radial GEMM of group g: acc_r = scaled_source @ W_fwd[g]
+                    # SS mode reads the same pre-split FP16 source values directly from canonical SMEM.
                     # BK32 RN order and every original pipeline wait/release remain unchanged.
                     acc_total = cute.make_rmem_tensor(acc_shape, self.f32)
                     acc_total.fill(0.0)
-                    for kb in cutlass.range_constexpr(8):
+                    for kp in cutlass.range_constexpr(4):
+                        kb = 2 * kp
                         kk2 = kb % KPS
                         if cutlass.const_expr(kk2 == 0):
                             mainloop.consumer_wait(rstate)
                         st = rstate.index
                         warpgroup.fence()
-                        _six_products_ss(
+                        _three_products_ss(
                             radial_mma,
                             radial_mma_z,
                             acc_r,
@@ -1148,27 +1238,35 @@ class FusedRadialWigner:
                             kk2,
                             tAr0,
                             tAr1,
-                            tAr2,
                             tRrB0,
                             tRrB1,
-                            tRrB2,
                             kb % 2 == 0,
                         )
+                        _three_products_ss(
+                            radial_mma,
+                            radial_mma_z,
+                            acc_r,
+                            kb + 1,
+                            st,
+                            kk2 + 1,
+                            tAr0,
+                            tAr1,
+                            tRrB0,
+                            tRrB1,
+                            False,
+                        )
                         warpgroup.commit_group()
-                        if cutlass.const_expr(kk2 == KPS - 1):
+                        warpgroup.wait_group(0)
+                        add_partial(acc_total, acc_r)
+                        if cutlass.const_expr(kk2 + 1 == KPS - 1):
                             rstate.advance()
-                        if cutlass.const_expr(kb >= 1):
-                            if cutlass.const_expr(kb % 2 == 1):
-                                warpgroup.wait_group(0)
-                                add_partial(acc_total, acc_r)
-                            else:
-                                warpgroup.wait_group(1)
-                            if cutlass.const_expr((kb - 1) % KPS == KPS - 1):
-                                mainloop.consumer_release(lstate)
-                                lstate.advance()
+                            mainloop.consumer_release(lstate)
+                            lstate.advance()
                     warpgroup.wait_group(0)
-                    mainloop.consumer_release(lstate)
-                    lstate.advance()
+                    if cutlass.const_expr(self.scale_source):
+                        rescale_rows(acc_total, source_factor0, source_factor1)
+                    else:
+                        acc_total.store(acc_total.load() * self.f32(PRODUCT_UNSCALE))
                     _store_radial(sR_acc, sBias_acc, acc_total, buf, g, rowl0, rowl1, q)
                     if g == 0:
                         if started == 1:
@@ -1177,23 +1275,28 @@ class FusedRadialWigner:
                             mph = mph ^ 1
                     cute.arch.mbarrier_arrive(hbar + buf)
                     if g == GROUPS - 2:
-                        # every Wigner warp is past group 8 once radial(10) is staged: let the stagers prepare tile k+1
+                        # every Wigner warp is past group 7 once radial(10) is staged: let the stagers prepare tile k+1
                         if k + 1 < ntl:
-                            cntn2 = sTile[(k + 1, 1)]
+                            cntn2 = cutlass.Int32(1)
                             if cntn2 > 0:
+                                if cutlass.const_expr(GM_L2_PF_WARP):
+                                    cute.arch.mbarrier_wait(pf_done_bar, k % 2)
                                 cute.arch.mbarrier_arrive(go_bar)
                     if g == GROUPS - 1:
                         # ---- stage the next tile's source pieces into sA (all WGMMA reads of sA have retired);
                         #      the edge id is derived from the tile table, so no cross-thread SMEM dependency
                         if k + 1 < ntl:
                             cntn = sTile[(k + 1, 1)]
-                            if cntn > 0:
+                            if k + 1 < ntl:
                                 srow = tid_wg // 2
                                 shalf = tid_wg % 2
                                 basen = sTile[(k + 1, 0)]
                                 e_n = basen + cutlass.max(cutlass.min(srow, cntn - 1), 0)
                                 if cutlass.const_expr(use_perm):
                                     e_n = perm[cutlass.Int64(e_n)]
+                                next_source_scale = self.f32(256.0)
+                                if cutlass.const_expr(self.scale_source):
+                                    next_source_scale = mSourceScale[cutlass.Int64(e_n)]
                                 for c4 in cutlass.range_constexpr(4):
                                     pseg2 = 4 * shalf + c4
                                     cute.autovec_copy(
@@ -1201,42 +1304,58 @@ class FusedRadialWigner:
                                     )
                                     for i in cutlass.range_constexpr(16):
                                         v = fr16[i]
-                                        q0, q1, q2 = split_fp32_vector(v)
+                                        q0, q1 = split_scaled_fp16(v, next_source_scale)
                                         p0f[i] = q0
                                         p1f[i] = q1
-                                        p2f[i] = q2
                                     cute.autovec_copy(p0w, sA0w[(srow, (None, pseg2))])
                                     cute.autovec_copy(p1w, sA1w[(srow, (None, pseg2))])
-                                    cute.autovec_copy(p2w, sA2w[(srow, (None, pseg2))])
                                 cute.arch.fence_proxy("async.shared", space="cta")
-                # ================= radial dX GEMM of the previous group in the stream
-                #   (in the trailing iteration: dX(11) of the last tile)
-                do_dx = cutlass.Int32(0)
-                if cnt > 0:
-                    do_dx = cutlass.Int32(1)
-                    if g == 0:
-                        do_dx = started
-                if Gi == ntl * GROUPS:
-                    do_dx = started
-                if do_dx == 1:
-                    Gd = Gm - 1
+                # ================= radial dX GEMM of stream group Gi - LAG (fwd ran LAG groups ahead into the
+                #   third radial buffer; the trailing iterations run dX(10), dX(11) of the last tile)
+                if Gi >= LAG:
+                    Gd = Gi - LAG
                     bufd = Gd % NR
                     phd = (Gd // NR) % 2
                     cute.arch.mbarrier_wait(hbar + NR + bufd, phd)
                     sRd = sR_acc[(bufd, None, None)]
-                    # Start with pair zero, then carry the remaining three pairs through the K loop.
+                    grad_row_scales = None
+                    if cutlass.const_expr(self.scale_grad_radial):
+                        # Derive each S once after the existing gradient-ready wait.
+                        # All K16 splits in this group reuse the same two scalars.
+                        grad_scale0, grad_scale1 = _load_grad_row_scale_pair(
+                            sGradAmax,
+                            bufd,
+                            warp_in_wg,
+                            lane,
+                            kk,
+                        )
+                        grad_factor0 = row_unscale_factor(grad_scale0)
+                        grad_factor1 = row_unscale_factor(grad_scale1)
+                        grad_row_scales = (grad_scale0, grad_scale1)
                     for k16 in cutlass.range_constexpr(KPS):
                         kb = 0 * KPS + k16
                         kk2 = k16
                         if cutlass.const_expr(k16 == 0):
                             mainloop.consumer_wait(rstate)
-                        par = k16
+                        par = k16 % 2
                         st = rstate.index
-                        _split_kblock(
-                            sRd, rowl0, rowl1, q, kb, par, fA0, fA1, fA2, self.f32, self.bf16
-                        )
-                        warpgroup.fence()
-                        _six_products(
+                        if cutlass.const_expr(k16 % 2 == 0):
+                            # Prepare both K16 operands without changing issue boundaries.
+                            for rp in cutlass.range_constexpr(2):
+                                _split_kblock(
+                                    sRd,
+                                    rowl0,
+                                    rowl1,
+                                    q,
+                                    kb + rp,
+                                    rp,
+                                    fA0,
+                                    fA1,
+                                    self.f32,
+                                    grad_row_scales,
+                                )
+                            warpgroup.fence()
+                        _three_products(
                             tiled_mma,
                             tiled_mma_z,
                             acc_r,
@@ -1245,31 +1364,44 @@ class FusedRadialWigner:
                             kk2,
                             fA0,
                             fA1,
-                            fA2,
                             tRrB0,
                             tRrB1,
-                            tRrB2,
-                            k16 == 0,
+                            k16 % 2 == 0,
                         )
                         warpgroup.commit_group()
                         if cutlass.const_expr(k16 == KPS - 1):
                             rstate.advance()
-                        if cutlass.const_expr(k16 == 1):
+                        if cutlass.const_expr(k16 % 2 == 1):
                             warpgroup.wait_group(0)
-                            add_partial(acc_g, acc_r)
-                    for bk32 in cutlass.range(1, 4, unroll=1):
+                            if cutlass.const_expr(self.scale_grad_radial):
+                                add_scaled_partial(acc_g, acc_r, grad_factor0, grad_factor1)
+                            else:
+                                add_partial(acc_g, acc_r)
+                    for bk_stage in cutlass.range(1, CH // KB, unroll=1):
                         for k16 in cutlass.range_constexpr(KPS):
-                            kb = bk32 * KPS + k16
+                            kb = bk_stage * KPS + k16
                             kk2 = k16
                             if cutlass.const_expr(k16 == 0):
                                 mainloop.consumer_wait(rstate)
-                            par = k16
+                            par = k16 % 2
                             st = rstate.index
-                            _split_kblock(
-                                sRd, rowl0, rowl1, q, kb, par, fA0, fA1, fA2, self.f32, self.bf16
-                            )
-                            warpgroup.fence()
-                            _six_products(
+                            if cutlass.const_expr(k16 % 2 == 0):
+                                # Prepare both K16 operands without changing issue boundaries.
+                                for rp in cutlass.range_constexpr(2):
+                                    _split_kblock(
+                                        sRd,
+                                        rowl0,
+                                        rowl1,
+                                        q,
+                                        kb + rp,
+                                        rp,
+                                        fA0,
+                                        fA1,
+                                        self.f32,
+                                        grad_row_scales,
+                                    )
+                                warpgroup.fence()
+                            _three_products(
                                 tiled_mma,
                                 tiled_mma_z,
                                 acc_r,
@@ -1278,41 +1410,45 @@ class FusedRadialWigner:
                                 kk2,
                                 fA0,
                                 fA1,
-                                fA2,
                                 tRrB0,
                                 tRrB1,
-                                tRrB2,
-                                k16 == 0,
+                                k16 % 2 == 0,
                             )
                             warpgroup.commit_group()
                             if cutlass.const_expr(k16 == KPS - 1):
                                 rstate.advance()
-                            if cutlass.const_expr(k16 == 1):
+                            if cutlass.const_expr(k16 % 2 == 1):
                                 warpgroup.wait_group(0)
-                                add_partial(acc_g, acc_r)
+                                if cutlass.const_expr(self.scale_grad_radial):
+                                    add_scaled_partial(acc_g, acc_r, grad_factor0, grad_factor1)
+                                else:
+                                    add_partial(acc_g, acc_r)
                             else:
                                 warpgroup.wait_group(1)
-                                mainloop.consumer_release(lstate)
-                                lstate.advance()
+                                if cutlass.const_expr(k16 == 0):
+                                    mainloop.consumer_release(lstate)
+                                    lstate.advance()
                     warpgroup.wait_group(0)
                     mainloop.consumer_release(lstate)
                     lstate.advance()
-                    if g == 0:
+                    if g == LAG - 1:
                         # ---- epilogue of the previous tile: grad_source rows, reset accumulator,
                         #      and stage the edge ids of tile slot k+1 (buffer slot of the previous tile is free)
+                        if cutlass.const_expr(not self.scale_grad_radial):
+                            acc_g.store(acc_g.load() * self.f32(PRODUCT_UNSCALE))
                         for j in cutlass.range_constexpr(16):
-                            if v0p == 1:
+                            if rowl0 < cntp:
                                 cute.autovec_copy(
                                     acc_g[((None, 0, j), 0, 0)],
                                     gs_v[(cutlass.Int64(e0p), (None, q, j))],
                                 )
-                            if v1p == 1:
+                            if rowl1 < cntp:
                                 cute.autovec_copy(
                                     acc_g[((None, 1, j), 0, 0)],
                                     gs_v[(cutlass.Int64(e1p), (None, q, j))],
                                 )
                         acc_g.fill(0.0)
-                        if cnt > 0:
+                        if act > 0:
                             if k + 1 < ntl:
                                 if tid_wg < TILE_M:
                                     _stage_edge_ids(
@@ -1324,13 +1460,12 @@ class FusedRadialWigner:
                                         tid_wg,
                                         use_perm,
                                     )
-                if cnt > 0:
+                if act > 0:
                     if g == GROUPS - 1:
                         # this tile's epilogue rows (its dX(11) runs at the next tile's g == 0 or in the trailing iteration)
                         e0p = sE2[(slot, rowl0)]
                         e1p = sE2[(slot, rowl1)]
-                        v0p = cutlass.Int32(1) if rowl0 < cnt else cutlass.Int32(0)
-                        v1p = cutlass.Int32(1) if rowl1 < cnt else cutlass.Int32(0)
+                        cntp = cnt
                         started = cutlass.Int32(1)
                         # Publish next-tile sA and retire this tile's sE reads
                         # together. All MMA warps must save their endpoint rows
@@ -1341,7 +1476,7 @@ class FusedRadialWigner:
                     Gm = Gm + 1
         else:
             # ============================ Wigner adjoint warpgroups ============================
-            # Keep the launch's initial 128 registers; no redistribution needed here.
+            cute.arch.setmaxregister_increase(WIG_REGS)
             tw = tidx - 256  # 0..255
             w8 = cute.arch.make_warp_uniform(tw // 32)  # warp 0..7 : owns rows 8*w8 .. 8*w8+7
             lane = tw % 32  # owns channels 4*lane .. 4*lane+3
@@ -1368,15 +1503,20 @@ class FusedRadialWigner:
                 storage.sR.data_ptr(),
                 cute.make_layout((NR, TILE_M, (4, 32)), stride=(TILE_M * R_PITCH, R_PITCH, (1, 4))),
             )
+            # An alias of the same allocation, with the ring and row axes flattened.
+            sR_flat = cute.make_tensor(
+                storage.sR.data_ptr(),
+                cute.make_layout((NR * TILE_M, (4, 32)), stride=(R_PITCH, (1, 4))),
+            )
             sWig03_t = cute.make_tensor(
                 storage.sWig.data_ptr(), cute.make_layout((TILE_M, (4, 6)), stride=(24, (1, 4)))
             )
             sWig45_t = cute.make_tensor(
                 storage.sWig45.data_ptr(),
-                cute.make_layout((2, TILE_M, (4, 8)), stride=(TILE_M * 32, 32, (1, 4))),
+                cute.make_layout((1, TILE_M, (4, 8)), stride=(TILE_M * 32, 32, (1, 4))),
             )
             sGW = cute.make_tensor(
-                storage.sGW.data_ptr(), cute.make_layout((TILE_M, 10), stride=(10, 1))
+                storage.sGW.data_ptr(), cute.make_layout((TILE_M, 10), stride=(13, 1))
             )
             sBias_w = cute.make_tensor(
                 storage.sBias.data_ptr(), cute.make_layout((GROUPS, (4, 32)), stride=(CH, (1, 4)))
@@ -1385,20 +1525,10 @@ class FusedRadialWigner:
             # Native policies retain the L2 eviction priorities.
             pol_red = None
             if cutlass.const_expr(RED_EVICT_LAST):
-                pol_red = cutlass.Int64(
-                    CachePolicy(
-                        fraction=1.0,
-                        primary_priority=cute.CacheEvictionPriority.EVICT_LAST,
-                    ).ir_value()
-                )
+                pol_red = make_l2_policy("evict_last")
             pol_gm = None
             if cutlass.const_expr(GM_CG):
-                pol_gm = cutlass.Int64(
-                    CachePolicy(
-                        fraction=1.0,
-                        primary_priority=cute.CacheEvictionPriority.EVICT_FIRST,
-                    ).ir_value()
-                )
+                pol_gm = make_l2_policy("evict_first")
             row0 = 8 * w8
             xA = []
             xB = []
@@ -1412,11 +1542,14 @@ class FusedRadialWigner:
             gmB = [cute.make_rmem_tensor((4,), self.f32), cute.make_rmem_tensor((4,), self.f32)]
             rf = cute.make_rmem_tensor((4,), self.f32)
             grf = cute.make_rmem_tensor((4,), self.f32)
+            if cutlass.const_expr(self.scale_grad_radial):
+                # Two scalars, reused for every constexpr hh=0/1 pair.
+                grad_amax_pair = cute.make_rmem_tensor((2,), self.f32)
+                grad_amax_pairs = cute.make_tensor(
+                    sGradAmax.iterator,
+                    cute.make_layout((NR, (2, TILE_M // 2)), stride=(TILE_M, (1, 2))),
+                )
             runst = cute.make_rmem_tensor((2,), cutlass.Int32)  # [run node, run valid]
-            x_cached_node = cute.make_rmem_tensor((2,), cutlass.Int32)
-            x_cached_band = cute.make_rmem_tensor((2,), cutlass.Int32)
-            x_cached_node.fill(-1)
-            x_cached_band.fill(-1)
             # node id of the row each register slot currently holds, carried from the prefetch so the
             # row start needs no sEI/sE re-read + warp-uniform shuffle on its critical path
             nx_node = cute.make_rmem_tensor((2,), cutlass.Int32)
@@ -1424,13 +1557,13 @@ class FusedRadialWigner:
             Gw = cutlass.Int32(0)
             for k in cutlass.range(ntl):
                 sel_cnt = sTile[(k, 1)]
-                if sel_cnt > 0:
+                if k < ntl:
                     # Acquire current-tile metadata before endpoint preloads.
                     cute.arch.mbarrier_wait(hbar + (Gw % NR), (Gw // NR) % 2)
                     slot = k % 2
                     sE_t = sE2[(slot, None)]
                     sEI_t = sEI2[(slot, None, None)]
-                    sWig45_s = sWig45_t[(slot, None, None)]
+                    sWig45_s = sWig45_t[(0, None, None)]  # single buffer, restaged after tile k-1
                     # gm and x of the tile's first two rows (pair 0, source side) -> both register slots
                     spec0 = PAIR_SPECS[0]
                     gv0 = _gm_view(gm0_r, gm1_r, gm2_r, spec0["terms"][0][0])
@@ -1438,18 +1571,16 @@ class FusedRadialWigner:
                     _gm_load(gv0, spec0["terms"], sE_t[row0 + 1], 0, lane, gmB, pol_gm)
                     node_first = cute.arch.make_warp_uniform(sEI_t[(0, row0)])
                     nx_node[0] = node_first
-                    if node_first != x_cached_node[0] or x_cached_band[0] != spec0["x0"]:
-                        _x_load(x_r, node_first, spec0["x0"], spec0["d"], lane, xA)
-                        x_cached_node[0] = node_first
-                        x_cached_band[0] = cutlass.Int32(spec0["x0"])
+                    # A tile starts in band 0; the preceding tile ended in band 4.
+                    _x_load(x_r, node_first, spec0["x0"], spec0["d"], lane, xA)
                     node_second = cute.arch.make_warp_uniform(sEI_t[(0, row0 + 1)])
                     nx_node[1] = node_second
-                    if node_second != x_cached_node[1] or x_cached_band[1] != spec0["x0"]:
-                        _x_load(x_r, node_second, spec0["x0"], spec0["d"], lane, xB)
-                        x_cached_node[1] = node_second
-                        x_cached_band[1] = cutlass.Int32(spec0["x0"])
+                    _x_load(x_r, node_second, spec0["x0"], spec0["d"], lane, xB)
 
                     for p in cutlass.range_constexpr(6):
+                        if cutlass.const_expr(p == 4):
+                            if k > 0:
+                                cute.arch.mbarrier_wait(m45_bar, (k - 1) % 2)
                         spec = PAIR_SPECS[p]
                         d = spec["d"]
                         x0 = spec["x0"]
@@ -1469,6 +1600,13 @@ class FusedRadialWigner:
                         wsel = cute.make_rmem_tensor((nterms, (4, 2 if d == 5 else 1)), self.f32)
                         gwpA = cute.make_rmem_tensor((nterms, d), self.f32)
                         gwpB = cute.make_rmem_tensor((nterms, d), self.f32)
+                        if cutlass.const_expr(nterms == 1):
+                            gwp4 = [cute.make_rmem_tensor((nterms, d), self.f32) for _r in range(4)]
+                            owners4 = _red_owner(4 * nv)
+                            owner_mask4 = 0
+                            for _v, _l in owners4.items():  # noqa: PERF102
+                                owner_mask4 |= 1 << _l
+                            rplan4 = _red_plan(4 * nv)
 
                         for side in cutlass.range(2):
                             g = 2 * p + side
@@ -1480,199 +1618,412 @@ class FusedRadialWigner:
                                 sBias_w[(g, (None, lane))], bias4
                             )  # fused bias of group g (this lane's 4 channels)
                             cute.arch.mbarrier_wait(hbar + buf, ph)
-                            for ii in cutlass.range(4):
-                                for hh in cutlass.range_constexpr(2):
-                                    if cutlass.const_expr(hh == 0):
-                                        xcur = xA
-                                        gwp_cur = gwpA
-                                        gm_cur = gmA
-                                    else:
-                                        xcur = xB
-                                        gwp_cur = gwpB
-                                        gm_cur = gmB
-                                    i = 2 * ii + hh
-                                    rl = row0 + i
-                                    valid = rl < sel_cnt
-                                    node = nx_node[hh]
-                                    in_side = ii < 3
-
-                                    for tt in cutlass.range_constexpr(nterms):
-                                        for q4 in cutlass.range_constexpr(2 if d == 5 else 1):
-                                            if cutlass.const_expr(p < 4):
-                                                cute.autovec_copy(
-                                                    sWig03_t[
-                                                        (rl, (None, WIG_SLOTS[p][tt] // 4 + q4))
-                                                    ],
-                                                    wsel[(tt, (None, q4))],
-                                                )
+                            if cutlass.const_expr(nterms == 1):
+                                for iq in cutlass.range(2):
+                                    for ii2 in cutlass.range_constexpr(2):
+                                        ii = 2 * iq + ii2
+                                        for hh in cutlass.range_constexpr(2):
+                                            gwp_cur = gwp4[2 * ii2 + hh]
+                                            if cutlass.const_expr(hh == 0):
+                                                xcur = xA
+                                                gm_cur = gmA
                                             else:
-                                                cute.autovec_copy(
-                                                    sWig45_s[
-                                                        (
-                                                            rl,
-                                                            (
-                                                                None,
-                                                                (WIG_SLOTS[p][tt] - 24) // 4 + q4,
-                                                            ),
-                                                        )
-                                                    ],
-                                                    wsel[(tt, (None, q4))],
-                                                )
-                                    cute.autovec_copy(sR_row[(buf, rl, (None, lane))], rf)
-                                    for b4 in cutlass.range_constexpr(4):
-                                        rf[b4] = (
-                                            rf[b4] + bias4[b4]
-                                        )  # radial = accumulator + bias (identical fp32 add)
-                                    same = runst[1] if runst[0] == node else cutlass.Int32(0)
-                                    same = same if valid else cutlass.Int32(0)
-                                    if same == 1:
-                                        _wig_row(
-                                            rf,
-                                            gm_cur,
-                                            xcur,
-                                            wsel,
-                                            gwp_cur,
-                                            grf,
-                                            dxacc,
-                                            terms,
-                                            order,
-                                            d,
-                                            True,
-                                        )
-                                    else:
-                                        if runst[1] == 1:
-                                            _deposit(gx_r, runst[0], x0, d, lane, dxacc, pol_red)
-                                        _wig_row(
-                                            rf,
-                                            gm_cur,
-                                            xcur,
-                                            wsel,
-                                            gwp_cur,
-                                            grf,
-                                            dxacc,
-                                            terms,
-                                            order,
-                                            d,
-                                            False,
-                                        )
-                                    # Publish this row before unrelated next-row input loads. On the final row,
-                                    # all of this warp's grad_radial writes are complete, so dX may proceed
-                                    # while Wigner prefetches the next group and finishes its reductions.
-                                    cute.autovec_copy(grf, sR_row[(buf, rl, (None, lane))])
-                                    if cutlass.const_expr(hh == 1):
-                                        if ii == 3:
-                                            # Keep g11's existing arrival until all
-                                            # old-tile edge-ID reads have retired.
-                                            if g != GROUPS - 1:
-                                                cute.arch.mbarrier_arrive(hbar + NR + buf)
-                                    # ---- loads for row i+2 into the slots this row's math just consumed
-                                    rl2 = (rl + 2) if in_side else (row0 + hh)
-                                    nside2 = side if in_side else (1 - side)
-                                    node2 = cute.arch.make_warp_uniform(sEI_t[(nside2, rl2)])
-                                    el2 = sE_t[rl2]
-                                    if in_side:
-                                        if node2 != x_cached_node[hh] or x_cached_band[hh] != x0:
-                                            _x_load(x_r, node2, x0, d, lane, xcur)
-                                            x_cached_node[hh] = node2
-                                            x_cached_band[hh] = cutlass.Int32(x0)
-                                        _gm_load(gv, terms, el2, side, lane, gm_cur, pol_gm)
-                                    else:
-                                        if side == 0:
-                                            if (
-                                                node2 != x_cached_node[hh]
-                                                or x_cached_band[hh] != x0
-                                            ):
-                                                _x_load(x_r, node2, x0, d, lane, xcur)
-                                                x_cached_node[hh] = node2
-                                                x_cached_band[hh] = cutlass.Int32(x0)
-                                            _gm_load(gv, terms, el2, 1, lane, gm_cur, pol_gm)
-                                        else:
-                                            if cutlass.const_expr(p < 5):
-                                                if (
-                                                    node2 != x_cached_node[hh]
-                                                    or x_cached_band[hh] != spec_n["x0"]
-                                                ):
-                                                    _x_load(
-                                                        x_r,
-                                                        node2,
-                                                        spec_n["x0"],
-                                                        spec_n["d"],
-                                                        lane,
-                                                        xcur,
-                                                    )
-                                                    x_cached_node[hh] = node2
-                                                    x_cached_band[hh] = cutlass.Int32(spec_n["x0"])
-                                                _gm_load(
-                                                    gv_n,
-                                                    spec_n["terms"],
-                                                    el2,
-                                                    0,
-                                                    lane,
-                                                    gm_cur,
-                                                    pol_gm,
-                                                )
-                                    nx_node[hh] = node2
-
-                                    runst[0] = node
-                                    runst[1] = cutlass.Int32(1) if valid else cutlass.Int32(0)
-
-                                # ---- joint grad_wigner reduction of rows 2ii (gwpA) and 2ii+1 (gwpB): one lane-halving
-                                #      tree over 2*nv values per row pair (both rows' loads are already in flight)
-                                rlA = row0 + 2 * ii
-                                okA = rlA < sel_cnt
-                                okB = (rlA + 1) < sel_cnt
-                                elA = sE_t[rlA]
-                                elB = sE_t[rlA + 1]
-                                cur = []
-                                for tt in cutlass.range_constexpr(nterms):
-                                    for jx in cutlass.range_constexpr(d):
-                                        cur.append(gwpA[(tt, jx)])  # noqa: PERF401 - Preserve qualified constexpr flattening and register reads.
-                                for tt in cutlass.range_constexpr(nterms):
-                                    for jx in cutlass.range_constexpr(d):
-                                        cur.append(gwpB[(tt, jx)])  # noqa: PERF401 - Preserve qualified constexpr flattening and register reads.
-                                for rsi in cutlass.range_constexpr(5):
-                                    ro, rn, rh = rplan2[rsi]
-                                    if cutlass.const_expr(rn == 1):
-                                        rv0 = cur[0]
-                                        cur = [rv0 + cute.arch.shuffle_sync_bfly(rv0, ro)]
-                                    else:
-                                        rbit = (lane & ro) != 0
-                                        nxt = []
-                                        for rk in cutlass.range_constexpr(rh):
-                                            rlo = _pad_get(cur, rk, self.f32)
-                                            rhi = _pad_get(cur, rh + rk, self.f32)
-                                            rsend = rlo if rbit else rhi
-                                            rkeep = rhi if rbit else rlo
-                                            rrecv = cute.arch.shuffle_sync_bfly(rsend, ro)
-                                            nxt.append(rkeep + rrecv)
-                                        cur = nxt
-                                tot = cur[0]
-                                vidx = cutlass.Int32(0)
-                                for ro, rn, rh in rplan2:
-                                    if cutlass.const_expr(rn > 1):
-                                        vidx = vidx + ((lane >> _log2(ro)) & 1) * rh
-                                is_owner = ((cutlass.Int32(owner_mask2) >> lane) & 1) == 1
-                                isB = vidx >= nv
-                                lidx = (vidx - nv) if isB else vidx
-                                rl_o = (rlA + 1) if isB else rlA
-                                el_o = elB if isB else elA
-                                ok_o = okB if isB else okA
-                                if cutlass.const_expr(nterms == 1):
-                                    gcol = ws + terms[0][2] * d + lidx
-                                else:
-                                    gcol = (
-                                        (ws + terms[1][2] * d - d + lidx)
-                                        if lidx >= d
-                                        else (ws + terms[0][2] * d + lidx)
-                                    )
-                                if is_owner:
-                                    if ok_o:
-                                        if side == 0:
-                                            sGW[(rl_o, lidx)] = tot
-                                        else:
-                                            gw_v[(cutlass.Int64(el_o), gcol)] = (
-                                                sGW[(rl_o, lidx)] + tot
+                                                xcur = xB
+                                                gm_cur = gmB
+                                            i = 2 * ii + hh
+                                            rl = row0 + i
+                                            valid = rl < sel_cnt
+                                            node = nx_node[hh]
+                                            in_side = ii < 3
+                                            # endpoint / edge ids of row i+2 (or the next side's first rows): issued before
+                                            # this row's math so the shared-memory latency is off the next-load critical path
+                                            rl2 = (rl + 2) if in_side else (row0 + hh)
+                                            nside2 = side if in_side else (1 - side)
+                                            node2 = cute.arch.make_warp_uniform(
+                                                sEI_t[(nside2, rl2)]
                                             )
+                                            el2 = sE_t[rl2]
+
+                                            for tt in cutlass.range_constexpr(nterms):
+                                                for q4 in cutlass.range_constexpr(
+                                                    2 if d == 5 else 1
+                                                ):
+                                                    if cutlass.const_expr(p < 4):
+                                                        cute.autovec_copy(
+                                                            sWig03_t[
+                                                                (
+                                                                    rl,
+                                                                    (
+                                                                        None,
+                                                                        WIG_SLOTS[p][tt] // 4 + q4,
+                                                                    ),
+                                                                )
+                                                            ],
+                                                            wsel[(tt, (None, q4))],
+                                                        )
+                                                    else:
+                                                        cute.autovec_copy(
+                                                            sWig45_s[
+                                                                (
+                                                                    rl,
+                                                                    (
+                                                                        None,
+                                                                        (WIG_SLOTS[p][tt] - 24) // 4
+                                                                        + q4,
+                                                                    ),
+                                                                )
+                                                            ],
+                                                            wsel[(tt, (None, q4))],
+                                                        )
+                                            cute.autovec_copy(
+                                                _wigner_radial_row(
+                                                    sR_row, sR_flat, buf, rl, lane, p
+                                                ),
+                                                rf,
+                                            )
+                                            for b4 in cutlass.range_constexpr(4):
+                                                rf[b4] = (
+                                                    rf[b4] + bias4[b4]
+                                                )  # radial = accumulator + bias (identical fp32 add)
+                                            same = (
+                                                runst[1] if runst[0] == node else cutlass.Int32(0)
+                                            )
+                                            same = same if valid else cutlass.Int32(0)
+                                            if same == 0:
+                                                if runst[1] == 1:
+                                                    _deposit(
+                                                        gx_r, runst[0], x0, d, lane, dxacc, pol_red
+                                                    )
+                                            _wig_row_dynamic(
+                                                rf,
+                                                tuple(gm_cur),
+                                                tuple(xcur),
+                                                wsel,
+                                                gwp_cur,
+                                                grf,
+                                                tuple(dxacc),
+                                                tuple(terms),
+                                                tuple(order),
+                                                d,
+                                                same == 1,
+                                            )
+                                            # Publish this row before unrelated next-row input loads. On the final row,
+                                            # all of this warp's grad_radial writes are complete, so dX may proceed
+                                            # while Wigner prefetches the next group and finishes its reductions.
+                                            if cutlass.const_expr(self.scale_grad_radial):
+                                                _publish_grad_amax_pair(
+                                                    grf,
+                                                    grad_amax_pair,
+                                                    grad_amax_pairs,
+                                                    buf,
+                                                    4 * w8 + ii,
+                                                    lane,
+                                                    hh,
+                                                )
+                                            cute.autovec_copy(
+                                                grf,
+                                                _wigner_radial_row(
+                                                    sR_row, sR_flat, buf, rl, lane, p
+                                                ),
+                                            )
+                                            if cutlass.const_expr(hh == 1):
+                                                if ii == 3:
+                                                    # Keep g11's existing arrival until all
+                                                    # old-tile edge-ID reads have retired.
+                                                    if g != GROUPS - 1:
+                                                        cute.arch.mbarrier_arrive(hbar + NR + buf)
+                                            # ---- loads for row i+2 into the slots this row's math just consumed
+                                            if in_side:
+                                                if node2 != node:
+                                                    _x_load(x_r, node2, x0, d, lane, xcur)
+                                                _gm_load(gv, terms, el2, side, lane, gm_cur, pol_gm)
+                                            else:
+                                                if side == 0:
+                                                    if node2 != node:
+                                                        _x_load(x_r, node2, x0, d, lane, xcur)
+                                                    _gm_load(
+                                                        gv, terms, el2, 1, lane, gm_cur, pol_gm
+                                                    )
+                                                else:
+                                                    if cutlass.const_expr(p < 5):
+                                                        # Only p4 -> p5 retains the same feature band.
+                                                        if cutlass.const_expr(spec_n["x0"] != x0):
+                                                            _x_load(
+                                                                x_r,
+                                                                node2,
+                                                                spec_n["x0"],
+                                                                spec_n["d"],
+                                                                lane,
+                                                                xcur,
+                                                            )
+                                                        else:
+                                                            if node2 != node:
+                                                                _x_load(
+                                                                    x_r,
+                                                                    node2,
+                                                                    spec_n["x0"],
+                                                                    spec_n["d"],
+                                                                    lane,
+                                                                    xcur,
+                                                                )
+                                                        _gm_load(
+                                                            gv_n,
+                                                            spec_n["terms"],
+                                                            el2,
+                                                            0,
+                                                            lane,
+                                                            gm_cur,
+                                                            pol_gm,
+                                                        )
+                                            nx_node[hh] = node2
+
+                                            runst[0] = node
+                                            runst[1] = (
+                                                cutlass.Int32(1) if valid else cutlass.Int32(0)
+                                            )
+
+                                    # ---- joint grad_wigner reduction of rows 4iq .. 4iq+3: one lane-halving tree over 4*nv values
+                                    rlA = row0 + 4 * iq
+                                    cur = []
+                                    for rr in cutlass.range_constexpr(4):
+                                        for jx in cutlass.range_constexpr(d):
+                                            cur.append(gwp4[rr][(0, jx)])  # noqa: PERF401
+                                    for rsi in cutlass.range_constexpr(5):
+                                        ro, rn, rh = rplan4[rsi]
+                                        if cutlass.const_expr(rn == 1):
+                                            rv0 = cur[0]
+                                            cur = [rv0 + cute.arch.shuffle_sync_bfly(rv0, ro)]
+                                        else:
+                                            rbit = (lane & ro) != 0
+                                            nxt = []
+                                            for rk in cutlass.range_constexpr(rh):
+                                                rlo = _pad_get(cur, rk, self.f32)
+                                                rhi = _pad_get(cur, rh + rk, self.f32)
+                                                rsend = rlo if rbit else rhi
+                                                rkeep = rhi if rbit else rlo
+                                                rrecv = cute.arch.shuffle_sync_bfly(rsend, ro)
+                                                nxt.append(rkeep + rrecv)
+                                            cur = nxt
+                                    tot = cur[0]
+                                    is_owner = ((cutlass.Int32(owner_mask4) >> lane) & 1) == 1
+                                    # The first two butterfly splits select one of four rows.
+                                    rsel = (lane >> 3) & 3
+                                    if cutlass.const_expr(d == 1):
+                                        lidx = cutlass.Int32(0)
+                                    elif cutlass.const_expr(d == 3):
+                                        lidx = (lane >> 1) & 3
+                                    else:
+                                        lidx = (lane & 7) - ((lane >> 2) & 1)
+                                    rl_o = rlA + rsel
+                                    gcol = ws + terms[0][2] * d + lidx
+                                    if is_owner:
+                                        if rl_o < sel_cnt:
+                                            if side == 0:
+                                                sGW[(rl_o, lidx)] = tot
+                                            else:
+                                                gw_v[(cutlass.Int64(sE_t[rl_o]), gcol)] = (
+                                                    sGW[(rl_o, lidx)] + tot
+                                                )
+                            else:
+                                for ii in cutlass.range(4):
+                                    for hh in cutlass.range_constexpr(2):
+                                        if cutlass.const_expr(hh == 0):
+                                            xcur = xA
+                                            gwp_cur = gwpA
+                                            gm_cur = gmA
+                                        else:
+                                            xcur = xB
+                                            gwp_cur = gwpB
+                                            gm_cur = gmB
+                                        i = 2 * ii + hh
+                                        rl = row0 + i
+                                        valid = rl < sel_cnt
+                                        node = nx_node[hh]
+                                        in_side = ii < 3
+                                        # endpoint / edge ids of row i+2 (or the next side's first rows): issued before
+                                        # this row's math so the shared-memory latency is off the next-load critical path
+                                        rl2 = (rl + 2) if in_side else (row0 + hh)
+                                        nside2 = side if in_side else (1 - side)
+                                        node2 = cute.arch.make_warp_uniform(sEI_t[(nside2, rl2)])
+                                        el2 = sE_t[rl2]
+
+                                        for tt in cutlass.range_constexpr(nterms):
+                                            for q4 in cutlass.range_constexpr(2 if d == 5 else 1):
+                                                if cutlass.const_expr(p < 4):
+                                                    cute.autovec_copy(
+                                                        sWig03_t[
+                                                            (rl, (None, WIG_SLOTS[p][tt] // 4 + q4))
+                                                        ],
+                                                        wsel[(tt, (None, q4))],
+                                                    )
+                                                else:
+                                                    cute.autovec_copy(
+                                                        sWig45_s[
+                                                            (
+                                                                rl,
+                                                                (
+                                                                    None,
+                                                                    (WIG_SLOTS[p][tt] - 24) // 4
+                                                                    + q4,
+                                                                ),
+                                                            )
+                                                        ],
+                                                        wsel[(tt, (None, q4))],
+                                                    )
+                                        cute.autovec_copy(
+                                            _wigner_radial_row(sR_row, sR_flat, buf, rl, lane, p),
+                                            rf,
+                                        )
+                                        for b4 in cutlass.range_constexpr(4):
+                                            rf[b4] = (
+                                                rf[b4] + bias4[b4]
+                                            )  # radial = accumulator + bias (identical fp32 add)
+                                        same = runst[1] if runst[0] == node else cutlass.Int32(0)
+                                        same = same if valid else cutlass.Int32(0)
+                                        if same == 0:
+                                            if runst[1] == 1:
+                                                _deposit(
+                                                    gx_r, runst[0], x0, d, lane, dxacc, pol_red
+                                                )
+                                        _wig_row_dynamic(
+                                            rf,
+                                            tuple(gm_cur),
+                                            tuple(xcur),
+                                            wsel,
+                                            gwp_cur,
+                                            grf,
+                                            tuple(dxacc),
+                                            tuple(terms),
+                                            tuple(order),
+                                            d,
+                                            same == 1,
+                                        )
+                                        # Publish this row before unrelated next-row input loads. On the final row,
+                                        # all of this warp's grad_radial writes are complete, so dX may proceed
+                                        # while Wigner prefetches the next group and finishes its reductions.
+                                        if cutlass.const_expr(self.scale_grad_radial):
+                                            _publish_grad_amax_pair(
+                                                grf,
+                                                grad_amax_pair,
+                                                grad_amax_pairs,
+                                                buf,
+                                                4 * w8 + ii,
+                                                lane,
+                                                hh,
+                                            )
+                                        cute.autovec_copy(
+                                            grf,
+                                            _wigner_radial_row(sR_row, sR_flat, buf, rl, lane, p),
+                                        )
+                                        if cutlass.const_expr(hh == 1):
+                                            if ii == 3:
+                                                # Keep g11's existing arrival until all
+                                                # old-tile edge-ID reads have retired.
+                                                if g != GROUPS - 1:
+                                                    cute.arch.mbarrier_arrive(hbar + NR + buf)
+                                        # ---- loads for row i+2 into the slots this row's math just consumed
+                                        if in_side:
+                                            if node2 != node:
+                                                _x_load(x_r, node2, x0, d, lane, xcur)
+                                            _gm_load(gv, terms, el2, side, lane, gm_cur, pol_gm)
+                                        else:
+                                            if side == 0:
+                                                if node2 != node:
+                                                    _x_load(x_r, node2, x0, d, lane, xcur)
+                                                _gm_load(gv, terms, el2, 1, lane, gm_cur, pol_gm)
+                                            else:
+                                                if cutlass.const_expr(p < 5):
+                                                    # Only p4 -> p5 retains the same feature band.
+                                                    if cutlass.const_expr(spec_n["x0"] != x0):
+                                                        _x_load(
+                                                            x_r,
+                                                            node2,
+                                                            spec_n["x0"],
+                                                            spec_n["d"],
+                                                            lane,
+                                                            xcur,
+                                                        )
+                                                    else:
+                                                        if node2 != node:
+                                                            _x_load(
+                                                                x_r,
+                                                                node2,
+                                                                spec_n["x0"],
+                                                                spec_n["d"],
+                                                                lane,
+                                                                xcur,
+                                                            )
+                                                    _gm_load(
+                                                        gv_n,
+                                                        spec_n["terms"],
+                                                        el2,
+                                                        0,
+                                                        lane,
+                                                        gm_cur,
+                                                        pol_gm,
+                                                    )
+                                        nx_node[hh] = node2
+
+                                        runst[0] = node
+                                        runst[1] = cutlass.Int32(1) if valid else cutlass.Int32(0)
+
+                                    # ---- joint grad_wigner reduction of rows 2ii (gwpA) and 2ii+1 (gwpB): one lane-halving
+                                    #      tree over 2*nv values per row pair (both rows' loads are already in flight)
+                                    rlA = row0 + 2 * ii
+                                    okA = rlA < sel_cnt
+                                    okB = (rlA + 1) < sel_cnt
+                                    elA = sE_t[rlA]
+                                    elB = sE_t[rlA + 1]
+                                    cur = []
+                                    for tt in cutlass.range_constexpr(nterms):
+                                        for jx in cutlass.range_constexpr(d):
+                                            cur.append(gwpA[(tt, jx)])  # noqa: PERF401 - Preserve qualified constexpr flattening and register reads.
+                                    for tt in cutlass.range_constexpr(nterms):
+                                        for jx in cutlass.range_constexpr(d):
+                                            cur.append(gwpB[(tt, jx)])  # noqa: PERF401 - Preserve qualified constexpr flattening and register reads.
+                                    for rsi in cutlass.range_constexpr(5):
+                                        ro, rn, rh = rplan2[rsi]
+                                        if cutlass.const_expr(rn == 1):
+                                            rv0 = cur[0]
+                                            cur = [rv0 + cute.arch.shuffle_sync_bfly(rv0, ro)]
+                                        else:
+                                            rbit = (lane & ro) != 0
+                                            nxt = []
+                                            for rk in cutlass.range_constexpr(rh):
+                                                rlo = _pad_get(cur, rk, self.f32)
+                                                rhi = _pad_get(cur, rh + rk, self.f32)
+                                                rsend = rlo if rbit else rhi
+                                                rkeep = rhi if rbit else rlo
+                                                rrecv = cute.arch.shuffle_sync_bfly(rsend, ro)
+                                                nxt.append(rkeep + rrecv)
+                                            cur = nxt
+                                    tot = cur[0]
+                                    is_owner = ((cutlass.Int32(owner_mask2) >> lane) & 1) == 1
+                                    # Row and term are the first two butterfly split bits.
+                                    isB = (lane & 16) != 0
+                                    term = (lane >> 3) & 1
+                                    if cutlass.const_expr(d == 3):
+                                        jidx = (lane >> 1) & 3
+                                    else:
+                                        jidx = (lane & 7) - ((lane >> 2) & 1)
+                                    lidx = term * d + jidx
+                                    rl_o = (rlA + 1) if isB else rlA
+                                    el_o = elB if isB else elA
+                                    ok_o = okB if isB else okA
+                                    gcol = (
+                                        ws
+                                        + terms[0][2] * d
+                                        + jidx
+                                        + term * ((terms[1][2] - terms[0][2]) * d)
+                                    )
+                                    if is_owner:
+                                        if ok_o:
+                                            if side == 0:
+                                                sGW[(rl_o, lidx)] = tot
+                                            else:
+                                                gw_v[(cutlass.Int64(el_o), gcol)] = (
+                                                    sGW[(rl_o, lidx)] + tot
+                                                )
                             if runst[1] == 1:
                                 _deposit(gx_r, runst[0], x0, d, lane, dxacc, pol_red)
                         # The next pair can assign these sGW slots to different
@@ -1683,7 +2034,13 @@ class FusedRadialWigner:
                             # MMA may recycle sE only after this final epilogue.
                             final_buf = (Gw + GROUPS - 1) % NR
                             cute.arch.mbarrier_arrive(hbar + NR + final_buf)
+                            cute.arch.mbarrier_arrive(retire_bar)
                     Gw = Gw + GROUPS
+
+        # No CTA may free its SMEM while a peer can still release a weight stage.
+        if cutlass.const_expr(CLUSTER_M > 1):
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
 
 
 # The runtime module owns compilation, device selection, and partition workspaces.

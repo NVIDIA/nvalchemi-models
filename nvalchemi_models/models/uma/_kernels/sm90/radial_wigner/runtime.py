@@ -22,6 +22,8 @@ from nvalchemi_models.models.uma._kernels._indices import compact_indices
 _PATH = 128
 _RADIAL_WIDTH = 1536
 _ALIGNMENT = 16
+_NODE_BYTES = 9 * _PATH * 4
+_BUCKET_BYTES = 8 << 20
 
 
 def _device_index(device: torch.device) -> int:
@@ -43,10 +45,12 @@ class _Runtime:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._forward: dict[tuple[int, tuple[int, int]], Any] = {}
+        self._forward: dict[tuple[int, tuple[int, int], str, bool], Any] = {}
+        self._split: dict[tuple[int, tuple[int, int], int, bool], Any] = {}
         self._backward: dict[tuple[int, tuple[int, int], bool], Any] = {}
         self._partitions: dict[tuple[int, tuple[int, int], int], tuple[Any, Any]] = {}
         self._sm_counts: dict[int, int] = {}
+        self._clusters: dict[tuple[int, int], int] = {}
 
     def _key(self, device: torch.device) -> tuple[int, tuple[int, int]]:
         return _device_index(device), _architecture(device)
@@ -58,6 +62,23 @@ class _Runtime:
             if count is None:
                 count = int(torch.cuda.get_device_properties(index).multi_processor_count)
                 self._sm_counts[index] = count
+            return count
+
+    def _cluster_ctas(self, device: torch.device, cluster: int) -> int:
+        """Co-resident CTAs for one-CTA-per-SM clusters (immutable hardware metadata)."""
+        index = _device_index(device)
+        key = (index, cluster)
+        with self._lock:
+            count = self._clusters.get(key)
+            if count is None:
+                if cluster == 1:
+                    count = self._sm_count(device)
+                else:
+                    from cutlass.utils import HardwareInfo
+
+                    count = cluster * int(HardwareInfo(index).get_max_active_clusters(cluster))
+                    count = max(cluster, min(count, self._sm_count(device)))
+                self._clusters[key] = count
             return count
 
     @staticmethod
@@ -92,63 +113,135 @@ class _Runtime:
         m0: Tensor,
         m1: Tensor,
         m2: Tensor,
+        row_scale: Tensor | None = None,
+        source_row_scale: Tensor | None = None,
     ) -> None:
-        from cuda.bindings.driver import CUstream
-        from cutlass.cute.runtime import from_dlpack
+        from cutlass.runtime import make_fake_stream
 
-        from . import forward as leaf
+        from . import split as split_leaf
 
         key = self._key(source.device)
         index = key[0]
+        edges = int(source.shape[0])
+        nodes = int(x_full.shape[0])
+        # Shape-only choice: visit edges in source-node ranges whose feature
+        # rows (about 8 MiB each) stay warm in L2 while their edges run.
+        buckets = min(split_leaf.MAX_BUCKETS, -(-(nodes * _NODE_BYTES) // _BUCKET_BYTES))
+        use_perm = buckets > 1
+        # A general working-set specialization, independent of edge count,
+        # topology and numerical values. The existing8MiB bucket threshold
+        # separates the two measured memory/compute schedules.
+        if not use_perm:
+            from . import forward_small as leaf
+
+            schedule = "register_high_three_stage"
+        else:
+            from . import forward as leaf
+
+            schedule = "register_high_peer16_packed_three_stage"
         with torch.cuda.device(index):
-            stream = CUstream(torch.cuda.current_stream(index).cuda_stream)
-            # DLPack views are opaque to autograd; detach aliases, never storage.
-            views = (
-                from_dlpack(source.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=1
-                ),
-                from_dlpack(
-                    forward_big.view(_RADIAL_WIDTH, _PATH).detach(), assumed_align=_ALIGNMENT
-                ),
-                from_dlpack(
-                    forward_small.view(2 * _RADIAL_WIDTH, _PATH).detach(),
-                    assumed_align=_ALIGNMENT,
-                ),
-                from_dlpack(bias.detach(), assumed_align=_ALIGNMENT),
-                from_dlpack(x_full.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=2
-                ),
-                from_dlpack(edge_index.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=1
-                ),
-                from_dlpack(wigner.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=1
-                ),
-                from_dlpack(m0.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=1
-                ),
-                from_dlpack(m1.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=1
-                ),
-                from_dlpack(m2.detach(), assumed_align=_ALIGNMENT).mark_layout_dynamic(
-                    leading_dim=1
-                ),
+            n_sm = self._sm_count(source.device)
+            if use_perm:
+                perm = torch.empty(edges, dtype=torch.int32, device=source.device)
+                chunks = (edges + split_leaf.SPLIT_CHUNK - 1) // split_leaf.SPLIT_CHUNK
+                # Bound each scatter CTA's redundant histogram scan to32KiB.
+                # Every count entry is written; no zero/memset launch is needed.
+                fused_prefix = chunks <= 1024
+                counts = torch.empty((buckets, chunks), dtype=torch.int32, device=source.device)
+                skey = (*key, buckets, fused_prefix)
+                kernels = self._split.get(skey)
+                if kernels is None:
+                    with self._lock:
+                        kernels = self._split.get(skey)
+                        if kernels is None:
+                            operation = split_leaf.EdgeBuckets(buckets, fused_prefix)
+                            fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+                            count_kernel = compile_kernel(
+                                split_leaf.cute.compile,
+                                operation.count,
+                                self._dyn(edge_index, 1),
+                                self._dyn(counts, 1, 4),
+                                split_leaf.cutlass.Int32(nodes),
+                                fake_stream,
+                                options="--enable-tvm-ffi",
+                            )
+                            prefix_kernel = None
+                            if not fused_prefix:
+                                prefix_kernel = compile_kernel(
+                                    split_leaf.cute.compile,
+                                    operation.prefix,
+                                    self._dyn(counts, 1, 4),
+                                    fake_stream,
+                                    options="--enable-tvm-ffi",
+                                )
+                            scatter_kernel = compile_kernel(
+                                split_leaf.cute.compile,
+                                operation.scatter,
+                                self._dyn(edge_index, 1),
+                                self._dyn(perm, 0, 4),
+                                self._dyn(counts, 1, 4),
+                                split_leaf.cutlass.Int32(nodes),
+                                fake_stream,
+                                options="--enable-tvm-ffi",
+                            )
+                            kernels = (count_kernel, prefix_kernel, scatter_kernel)
+                            self._split[skey] = kernels
+                kernels[0](edge_index, counts, nodes)
+                if not fused_prefix:
+                    kernels[1](counts)
+                kernels[2](edge_index, perm, counts, nodes)
+            else:
+                # Unused by the identity-order kernel; any int32 vector will do.
+                perm = edge_index[0]
+            arguments = (
+                source,
+                forward_big.view(_RADIAL_WIDTH, _PATH),
+                forward_small.view(_RADIAL_WIDTH, _PATH),
+                bias,
+                x_full,
+                edge_index,
+                wigner,
+                perm,
+                m0,
+                m1,
+                m2,
             )
-            n_sm = leaf.cutlass.Int32(self._sm_count(source.device))
-            compiled = self._forward.get(key)
+            fkey = (*key, schedule, use_perm, row_scale is not None, source_row_scale is not None)
+            compiled = self._forward.get(fkey)
             if compiled is None:
                 with self._lock:
-                    compiled = self._forward.get(key)
+                    compiled = self._forward.get(fkey)
                     if compiled is None:
+                        # Only compilation needs DLPack descriptors; TVM-FFI takes
+                        # the live tensors on each current-stream call.
+                        views = (
+                            self._dyn(arguments[0], 1),
+                            *(self._stat(tensor) for tensor in arguments[1:4]),
+                            self._dyn(arguments[4], 2),
+                            self._dyn(arguments[5], 1),
+                            self._dyn(arguments[6], 1),
+                            self._dyn(arguments[7], 0, 4),
+                            *(self._dyn(tensor, 1) for tensor in arguments[8:]),
+                        )
                         compiled = compile_kernel(
                             leaf.cute.compile,
-                            leaf.RadialWignerFused(),
+                            leaf.RadialWignerFused(
+                                use_perm,
+                                emit_row_scale=row_scale is not None,
+                                scale_source=source_row_scale is not None,
+                            ),
                             *views,
-                            n_sm,
-                            stream,
+                            leaf.cutlass.Int32(n_sm),
+                            make_fake_stream(use_tvm_ffi_env_stream=True),
+                            mRowScale=self._dyn(row_scale, 0) if row_scale is not None else None,
+                            mSourceScale=self._dyn(source_row_scale, 0)
+                            if source_row_scale is not None
+                            else None,
+                            options="--enable-tvm-ffi",
                         )
-                        self._forward[key] = compiled
-            compiled(*views, n_sm, stream)
+                        self._forward[fkey] = compiled
+            scales = tuple(t for t in (row_scale, source_row_scale) if t is not None)
+            compiled(*arguments, n_sm, *scales)
 
     def _partition_kernels(
         self,
@@ -219,6 +312,7 @@ class _Runtime:
         grad_source: Tensor,
         grad_wigner: Tensor,
         workspace: Tensor,
+        source_row_scale: Tensor | None = None,
     ) -> None:
         from cutlass.runtime import make_fake_stream
 
@@ -276,18 +370,20 @@ class _Runtime:
                 pass_offsets = workspace[8:10]
                 num_tiles = base_tiles
 
-            grid = min(num_tiles, self._sm_count(source.device))
+            # clusters of CLUSTER_M CTAs share the multicast weight stream; keep every cluster co-resident
+            grid = min(num_tiles, self._cluster_ctas(source.device, leaf.CLUSTER_M))
             grid = max(grid, -(-num_tiles // leaf.MAXK))
+            grid = -(-grid // leaf.CLUSTER_M) * leaf.CLUSTER_M
             arguments = (
                 gm0,
                 gm1,
                 gm2,
                 source,
                 forward_big.view(_RADIAL_WIDTH, _PATH),
-                forward_small.view(2 * _RADIAL_WIDTH, _PATH),
+                forward_small.view(_RADIAL_WIDTH, _PATH),
                 bias,
                 backward_big.view(_RADIAL_WIDTH, _PATH),
-                backward_small.view(2 * _RADIAL_WIDTH, _PATH),
+                backward_small.view(_RADIAL_WIDTH, _PATH),
                 wigner,
                 x_full,
                 edge_index,
@@ -298,13 +394,17 @@ class _Runtime:
                 pass_offsets,
             )
             arguments = tuple(tensor.detach() for tensor in arguments)
-            key = (index, architecture, use_permutation)
+            key = (index, architecture, use_permutation, source_row_scale is not None)
             compiled = self._backward.get(key)
             if compiled is None:
                 with self._lock:
                     compiled = self._backward.get(key)
                     if compiled is None:
-                        operation = leaf.FusedRadialWigner(use_permutation)
+                        operation = leaf.FusedRadialWigner(
+                            use_permutation,
+                            scale_source=source_row_scale is not None,
+                            scale_grad_radial=source_row_scale is not None,
+                        )
                         compiled = compile_kernel(
                             leaf.cute.compile,
                             operation,
@@ -324,6 +424,9 @@ class _Runtime:
                             leaf.cutlass.Int32(num_tiles),
                             leaf.cutlass.Int32(grid),
                             make_fake_stream(use_tvm_ffi_env_stream=True),
+                            mSourceScale=self._dyn(source_row_scale, 0)
+                            if source_row_scale is not None
+                            else None,
                             options="--enable-tvm-ffi",
                         )
                         self._backward[key] = compiled
@@ -335,6 +438,7 @@ class _Runtime:
                     passes,
                     num_tiles,
                     grid,
+                    *((source_row_scale,) if source_row_scale is not None else ()),
                 )
 
 
@@ -352,12 +456,17 @@ def run_forward_out(
     m0: Tensor,
     m1: Tensor,
     m2: Tensor,
+    *,
+    row_scale: Tensor | None = None,
+    source_row_scale: Tensor | None = None,
 ) -> None:
     """Write all three Conv1 inputs without materializing radial-FC3 output."""
     edges = compact_indices(edges, name="edges")
     if source.shape[0] == 0:
         return
-    _RUNTIME.run_forward(source, big, small, bias, x, edges, wigner, m0, m1, m2)
+    _RUNTIME.run_forward(
+        source, big, small, bias, x, edges, wigner, m0, m1, m2, row_scale, source_row_scale
+    )
 
 
 def run_backward_out(
@@ -376,8 +485,12 @@ def run_backward_out(
     grad_source: Tensor,
     grad_wigner: Tensor,
     grad_x: Tensor,
+    *,
+    source_row_scale: Tensor | None = None,
 ) -> None:
-    """Overwrite source/Wigner gradients and add node gradients to zeroed grad_x."""
+    """Overwrite source/Wigner gradients and add node gradients to grad_x.
+
+    Autograd supplies zeroed storage; lower-level callers may supply an accumulator."""
     edges = compact_indices(edges, name="edges")
     edge_count = int(source.shape[0])
     if edge_count == 0:
@@ -406,4 +519,5 @@ def run_backward_out(
         grad_source,
         grad_wigner,
         workspace,
+        source_row_scale,
     )
