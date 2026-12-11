@@ -27,11 +27,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
 from nvalchemi_models._kernels.fastf32.runtime import (
     _ALIGNMENT,
     CUTE_AVAILABLE,
     _validate_tensor,
+    cached_kernel,
+    compile_kernel,
 )
 from nvalchemi_models.models.uma._kernels.spec import UMA_S, UMASpec, get_uma_spec
 
@@ -2078,92 +2079,90 @@ def _fake_tensor(
 def _get_compiled(key: _CompileKey) -> Any:
     if not CUTE_AVAILABLE or _IMPORT_ERROR is not None:
         raise RuntimeError("CuTe DSL is unavailable")
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            return cached
+    return _compile_for_key(key)
 
-        rows = cute.sym_int32()
-        spec = get_uma_spec(key.spec_key)
-        shape = _mode_shape(spec, key.mode)
-        source_width = shape.input_width if key.direction == "forward" else shape.output_width
-        output_width = shape.output_width if key.direction == "forward" else shape.input_width
-        weight_blocks = (
-            key.route_count * spec.conv1_packed_weight_blocks
-            if key.uses_row_descriptors
-            else shape.weight_blocks
+
+@cached_kernel(_CACHE, _LOCK)
+def _compile_for_key(key: _CompileKey) -> Any:
+    rows = cute.sym_int32()
+    spec = get_uma_spec(key.spec_key)
+    shape = _mode_shape(spec, key.mode)
+    source_width = shape.input_width if key.direction == "forward" else shape.output_width
+    output_width = shape.output_width if key.direction == "forward" else shape.input_width
+    weight_blocks = (
+        key.route_count * spec.conv1_packed_weight_blocks
+        if key.uses_row_descriptors
+        else shape.weight_blocks
+    )
+    fake_source = _fake_tensor(
+        cutlass.Float32,
+        (rows, source_width, 1),
+        key.layouts[0],
+    )
+    fake_weights = tuple(
+        _fake_tensor(
+            cutlass.BFloat16,
+            (_PATH_WIDTH, _PATH_WIDTH, weight_blocks),
+            key.layouts[index],
         )
-        fake_source = _fake_tensor(
+        for index in range(1, 4)
+    )
+    if key.mode == "m0" and key.direction == "forward":
+        fake_bias_or_output = _fake_tensor(
             cutlass.Float32,
-            (rows, source_width, 1),
-            key.layouts[0],
+            (shape.output_width,),
+            key.layouts[4],
         )
-        fake_weights = tuple(
-            _fake_tensor(
-                cutlass.BFloat16,
-                (_PATH_WIDTH, _PATH_WIDTH, weight_blocks),
-                key.layouts[index],
-            )
-            for index in range(1, 4)
-        )
-        if key.mode == "m0" and key.direction == "forward":
-            fake_bias_or_output = _fake_tensor(
-                cutlass.Float32,
-                (shape.output_width,),
-                key.layouts[4],
-            )
-        else:
-            # dX aliases this compile-time-unused argument with its output.
-            fake_bias_or_output = _fake_tensor(
-                cutlass.Float32,
-                (rows, output_width, 1),
-                key.layouts[4],
-            )
-        fake_output = _fake_tensor(
+    else:
+        # dX aliases this compile-time-unused argument with its output.
+        fake_bias_or_output = _fake_tensor(
             cutlass.Float32,
             (rows, output_width, 1),
-            key.layouts[5],
+            key.layouts[4],
         )
-        row_tiles = cute.sym_int32()
-        fake_row_tiles = _fake_tensor(
-            cutlass.Int32,
-            (row_tiles, 4),
-            key.layouts[6],
+    fake_output = _fake_tensor(
+        cutlass.Float32,
+        (rows, output_width, 1),
+        key.layouts[5],
+    )
+    row_tiles = cute.sym_int32()
+    fake_row_tiles = _fake_tensor(
+        cutlass.Int32,
+        (row_tiles, 4),
+        key.layouts[6],
+    )
+    if key.mode == "m0":
+        operation = _Sm80Conv1M0Gemm(
+            spec=spec,
+            direction=key.direction,
+            predicated_rows=key.predicated_rows,
+            route_count=key.route_count,
+            uses_row_descriptors=key.uses_row_descriptors,
+            max_active_ctas=key.max_active_ctas,
+            cta_cap_per_sm=key.cta_cap_per_sm,
         )
-        if key.mode == "m0":
-            operation = _Sm80Conv1M0Gemm(
-                spec=spec,
-                direction=key.direction,
-                predicated_rows=key.predicated_rows,
-                route_count=key.route_count,
-                uses_row_descriptors=key.uses_row_descriptors,
-                max_active_ctas=key.max_active_ctas,
-                cta_cap_per_sm=key.cta_cap_per_sm,
-            )
-        else:
-            operation = _Sm80Conv1ComplexGemm(
-                spec=spec,
-                mode=key.mode,
-                direction=key.direction,
-                predicated_rows=key.predicated_rows,
-                route_count=key.route_count,
-                uses_row_descriptors=key.uses_row_descriptors,
-                max_active_ctas=key.max_active_ctas,
-                cta_cap_per_sm=key.cta_cap_per_sm,
-            )
-        compiled = compile_kernel(
-            cute.compile,
-            operation,
-            fake_source,
-            *fake_weights,
-            fake_bias_or_output,
-            fake_output,
-            fake_row_tiles,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
+    else:
+        operation = _Sm80Conv1ComplexGemm(
+            spec=spec,
+            mode=key.mode,
+            direction=key.direction,
+            predicated_rows=key.predicated_rows,
+            route_count=key.route_count,
+            uses_row_descriptors=key.uses_row_descriptors,
+            max_active_ctas=key.max_active_ctas,
+            cta_cap_per_sm=key.cta_cap_per_sm,
         )
-        _CACHE[key] = compiled
-        return compiled
+    return compile_kernel(
+        cute.compile,
+        operation,
+        fake_source,
+        *fake_weights,
+        fake_bias_or_output,
+        fake_output,
+        fake_row_tiles,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
 def _validate_cta_cap(cta_cap_per_sm: int) -> None:

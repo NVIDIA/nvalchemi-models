@@ -20,7 +20,7 @@ from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
+from nvalchemi_models._kernels.fastf32.runtime import cached_kernel, compile_kernel
 from nvalchemi_models._kernels.fastf32.sm90.grouped_gemm import (
     _ALIGNMENT,
     _unavailable_reason,
@@ -1138,29 +1138,23 @@ def _compile_key(tensors: tuple[torch.Tensor, ...]) -> _CompileKey:
     )
 
 
+@cached_kernel(_FORWARD_CACHE, _LOCK)
 def _get_forward_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _FORWARD_CACHE.get(key)
-        if cached is not None:
-            return cached
-
-        fake_tensors = forward_fake_tensors(
-            key.layouts,
-            input_width=_INPUT_WIDTH,
-            edge_width=_EDGE_WIDTH,
-            message_width=_MESSAGE_WIDTH,
-            output_width=_OUTPUT_WIDTH,
-            packed_weight_blocks=_PACKED_WEIGHT_BLOCKS,
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            _DualRadialW1Forward(predicated_rows=key.predicated_rows),
-            *fake_tensors,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _FORWARD_CACHE[key] = compiled
-        return compiled
+    fake_tensors = forward_fake_tensors(
+        key.layouts,
+        input_width=_INPUT_WIDTH,
+        edge_width=_EDGE_WIDTH,
+        message_width=_MESSAGE_WIDTH,
+        output_width=_OUTPUT_WIDTH,
+        packed_weight_blocks=_PACKED_WEIGHT_BLOCKS,
+    )
+    return compile_kernel(
+        cute.compile,
+        _DualRadialW1Forward(predicated_rows=key.predicated_rows),
+        *fake_tensors,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
 def _get_backward_compiled(key: _CompileKey, *, output_width: int = _INPUT_WIDTH) -> Any:

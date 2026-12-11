@@ -11,11 +11,12 @@ from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
 from nvalchemi_models._kernels.fastf32.runtime import (
     _ALIGNMENT,
     CUTE_AVAILABLE,
     _validate_tensor,
+    cached_kernel,
+    compile_kernel,
 )
 from nvalchemi_models._kernels.fastf32.runtime import (
     _unavailable_reason as _common_unavailable_reason,
@@ -267,41 +268,35 @@ def _fake_tensor(
     )
 
 
+@cached_kernel(_CACHE, _LOCK)
 def _get_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            return cached
+    rows = cute.sym_int32()
+    from nvalchemi_models.models.uma._kernels.spec import get_uma_spec
 
-        rows = cute.sym_int32()
-        from nvalchemi_models.models.uma._kernels.spec import get_uma_spec
-
-        spec = get_uma_spec(key.spec_key)
-        widths = (
-            spec.conv1_activated_width,
-            spec.conv1_activated_width,
-            spec.conv1_auxiliary_width,
-            *spec.conv1_raw_output_widths,
+    spec = get_uma_spec(key.spec_key)
+    widths = (
+        spec.conv1_activated_width,
+        spec.conv1_activated_width,
+        spec.conv1_auxiliary_width,
+        *spec.conv1_raw_output_widths,
+    )
+    emit_row_scale = len(key.layouts) == 7
+    operation = _UMASConv1GateAdjoint(spec, emit_row_scale=emit_row_scale)
+    fake_tensors = tuple(
+        _fake_tensor(
+            (rows, width, 1),
+            key.layouts[index],
         )
-        emit_row_scale = len(key.layouts) == 7
-        operation = _UMASConv1GateAdjoint(spec, emit_row_scale=emit_row_scale)
-        fake_tensors = tuple(
-            _fake_tensor(
-                (rows, width, 1),
-                key.layouts[index],
-            )
-            for index, width in enumerate(widths)
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            operation,
-            *fake_tensors,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            mRowScale=_fake_tensor((rows,), (1,)) if emit_row_scale else None,
-            options="--enable-tvm-ffi",
-        )
-        _CACHE[key] = compiled
-        return compiled
+        for index, width in enumerate(widths)
+    )
+    return compile_kernel(
+        cute.compile,
+        operation,
+        *fake_tensors,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        mRowScale=_fake_tensor((rows,), (1,)) if emit_row_scale else None,
+        options="--enable-tvm-ffi",
+    )
 
 
 def run_conv1_gate_adjoint_out(

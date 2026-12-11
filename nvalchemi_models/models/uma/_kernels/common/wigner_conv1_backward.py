@@ -30,11 +30,12 @@ from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
 from nvalchemi_models._kernels.fastf32.runtime import (
     _ALIGNMENT,
     _unavailable_reason,
     _validate_tensor,
+    cached_kernel,
+    compile_kernel,
 )
 from nvalchemi_models.models.uma._kernels._indices import compact_indices
 from nvalchemi_models.models.uma._kernels.spec import UMA_S, UMASpec, get_uma_spec
@@ -448,73 +449,67 @@ def _make_operation(_key: _CompileKey, spec: UMASpec) -> Any:
     return _WignerConv1BackwardDirectGenerated(make_wigner_conv1_layout(spec))
 
 
+@cached_kernel(_CACHE, _LOCK)
 def _get_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            return cached
-
-        spec = get_uma_spec(key.spec_key)
-        edges = cute.sym_int32()
-        nodes = cute.sym_int32()
-        gm_widths = spec.conv1_input_widths
-        fake_tensors = (
-            _fake_tensor(cutlass.Float32, (edges, gm_widths[0]), key.layouts[0]),
-            _fake_tensor(cutlass.Float32, (edges, gm_widths[1]), key.layouts[1]),
-            _fake_tensor(cutlass.Float32, (edges, gm_widths[2]), key.layouts[2]),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, spec.compact_wigner_width),
-                key.layouts[3],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, spec.conv1_radial_width),
-                key.layouts[4],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (nodes, spec.full_rows, spec.sphere_channels),
-                key.layouts[5],
-            ),
-            _fake_tensor(
-                cutlass.Int32,
-                (edges,),
-                key.layouts[6],
-                alignment=4,
-            ),
-            _fake_tensor(
-                cutlass.Int32,
-                (edges,),
-                key.layouts[7],
-                alignment=4,
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (nodes, spec.full_rows, spec.sphere_channels),
-                key.layouts[8],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, spec.compact_wigner_width),
-                key.layouts[9],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, spec.conv1_radial_width),
-                key.layouts[10],
-            ),
-        )
-        operation = _make_operation(key, spec)
-        compiled = compile_kernel(
-            cute.compile,
-            operation,
-            *fake_tensors,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _CACHE[key] = compiled
-        return compiled
+    spec = get_uma_spec(key.spec_key)
+    edges = cute.sym_int32()
+    nodes = cute.sym_int32()
+    gm_widths = spec.conv1_input_widths
+    fake_tensors = (
+        _fake_tensor(cutlass.Float32, (edges, gm_widths[0]), key.layouts[0]),
+        _fake_tensor(cutlass.Float32, (edges, gm_widths[1]), key.layouts[1]),
+        _fake_tensor(cutlass.Float32, (edges, gm_widths[2]), key.layouts[2]),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, spec.compact_wigner_width),
+            key.layouts[3],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, spec.conv1_radial_width),
+            key.layouts[4],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (nodes, spec.full_rows, spec.sphere_channels),
+            key.layouts[5],
+        ),
+        _fake_tensor(
+            cutlass.Int32,
+            (edges,),
+            key.layouts[6],
+            alignment=4,
+        ),
+        _fake_tensor(
+            cutlass.Int32,
+            (edges,),
+            key.layouts[7],
+            alignment=4,
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (nodes, spec.full_rows, spec.sphere_channels),
+            key.layouts[8],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, spec.compact_wigner_width),
+            key.layouts[9],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, spec.conv1_radial_width),
+            key.layouts[10],
+        ),
+    )
+    operation = _make_operation(key, spec)
+    return compile_kernel(
+        cute.compile,
+        operation,
+        *fake_tensors,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
 def run_wigner_conv1_backward_direct_out(

@@ -16,11 +16,12 @@ from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
 from nvalchemi_models._kernels.fastf32.runtime import (
     _ALIGNMENT,
     _unavailable_reason,
     _validate_tensor,
+    cached_kernel,
+    compile_kernel,
 )
 from nvalchemi_models.models.uma._kernels._indices import compact_indices
 from nvalchemi_models.models.uma._kernels.spec import UMA_S, UMASpec
@@ -489,101 +490,89 @@ def _fake_tensor(
     return make_fake_tensor(dtype, shape, strides, assumed_align=alignment)
 
 
+@cached_kernel(_FORWARD_CACHE, _LOCK)
 def _get_forward_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _FORWARD_CACHE.get(key)
-        if cached is not None:
-            return cached
-
-        edges = cute.sym_int32()
-        nodes = cute.sym_int32()
-        row_boundaries = cute.sym_int32()
-        geometry = key.geometry
-        fake_tensors = (
-            _fake_tensor(
-                cutlass.Float32,
-                (nodes, geometry.full_rows, geometry.channels),
-                key.layouts[0],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, geometry.radial_width),
-                key.layouts[1],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, geometry.wigner_width),
-                key.layouts[2],
-            ),
-            _fake_tensor(
-                cutlass.Int32,
-                (row_boundaries,),
-                key.layouts[3],
-                alignment=4,
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (nodes, geometry.full_rows, geometry.channels),
-                key.layouts[4],
-            ),
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            _EdgeDegreeForward(geometry),
-            *fake_tensors,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _FORWARD_CACHE[key] = compiled
-        return compiled
+    edges = cute.sym_int32()
+    nodes = cute.sym_int32()
+    row_boundaries = cute.sym_int32()
+    geometry = key.geometry
+    fake_tensors = (
+        _fake_tensor(
+            cutlass.Float32,
+            (nodes, geometry.full_rows, geometry.channels),
+            key.layouts[0],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, geometry.radial_width),
+            key.layouts[1],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, geometry.wigner_width),
+            key.layouts[2],
+        ),
+        _fake_tensor(
+            cutlass.Int32,
+            (row_boundaries,),
+            key.layouts[3],
+            alignment=4,
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (nodes, geometry.full_rows, geometry.channels),
+            key.layouts[4],
+        ),
+    )
+    return compile_kernel(
+        cute.compile,
+        _EdgeDegreeForward(geometry),
+        *fake_tensors,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
+@cached_kernel(_BACKWARD_CACHE, _LOCK)
 def _get_backward_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _BACKWARD_CACHE.get(key)
-        if cached is not None:
-            return cached
-
-        edges = cute.sym_int32()
-        nodes = cute.sym_int32()
-        geometry = key.geometry
-        fake_tensors = (
-            _fake_tensor(
-                cutlass.Float32,
-                (nodes, geometry.full_rows, geometry.channels),
-                key.layouts[0],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, geometry.radial_width),
-                key.layouts[1],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, geometry.wigner_width),
-                key.layouts[2],
-            ),
-            _fake_tensor(cutlass.Int32, (edges,), key.layouts[3], alignment=4),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, geometry.radial_width),
-                key.layouts[4],
-            ),
-            _fake_tensor(
-                cutlass.Float32,
-                (edges, geometry.wigner_width),
-                key.layouts[5],
-            ),
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            _EdgeDegreeBackward(geometry),
-            *fake_tensors,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _BACKWARD_CACHE[key] = compiled
-        return compiled
+    edges = cute.sym_int32()
+    nodes = cute.sym_int32()
+    geometry = key.geometry
+    fake_tensors = (
+        _fake_tensor(
+            cutlass.Float32,
+            (nodes, geometry.full_rows, geometry.channels),
+            key.layouts[0],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, geometry.radial_width),
+            key.layouts[1],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, geometry.wigner_width),
+            key.layouts[2],
+        ),
+        _fake_tensor(cutlass.Int32, (edges,), key.layouts[3], alignment=4),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, geometry.radial_width),
+            key.layouts[4],
+        ),
+        _fake_tensor(
+            cutlass.Float32,
+            (edges, geometry.wigner_width),
+            key.layouts[5],
+        ),
+    )
+    return compile_kernel(
+        cute.compile,
+        _EdgeDegreeBackward(geometry),
+        *fake_tensors,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
 def _validate_common_inputs(

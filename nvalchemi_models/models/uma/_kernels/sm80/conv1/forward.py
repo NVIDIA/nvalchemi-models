@@ -25,8 +25,12 @@ from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
-from nvalchemi_models._kernels.fastf32.runtime import CUTE_AVAILABLE, _validate_tensor
+from nvalchemi_models._kernels.fastf32.runtime import (
+    CUTE_AVAILABLE,
+    _validate_tensor,
+    cached_kernel,
+    compile_kernel,
+)
 from nvalchemi_models.models.uma._kernels.conv1 import (
     DEFAULT_CONV1_FORWARD_CTA_CAP_PER_SM,
     DEFAULT_CONV1_SCHEDULER_POLICY,
@@ -1696,85 +1700,83 @@ def _compile_key(
 def _get_compiled(key: _CompileKey) -> Any:
     if not CUTE_AVAILABLE or _IMPORT_ERROR is not None:
         raise RuntimeError("CuTe DSL is unavailable")
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            return cached
+    return _compile_for_key(key)
 
-        spec = get_uma_spec(key.spec_key)
-        rows = cute.sym_int32()
-        fake_a0 = _fake_tensor(
-            cutlass.Float32,
-            (rows, spec.conv1_input_widths[0], 1),
-            key.layouts[0],
+
+@cached_kernel(_CACHE, _LOCK)
+def _compile_for_key(key: _CompileKey) -> Any:
+    spec = get_uma_spec(key.spec_key)
+    rows = cute.sym_int32()
+    fake_a0 = _fake_tensor(
+        cutlass.Float32,
+        (rows, spec.conv1_input_widths[0], 1),
+        key.layouts[0],
+    )
+    fake_a1 = _fake_tensor(
+        cutlass.Float32,
+        (rows, spec.conv1_input_widths[1], 1),
+        key.layouts[1],
+    )
+    fake_a2 = _fake_tensor(
+        cutlass.Float32,
+        (rows, spec.conv1_input_widths[2], 1),
+        key.layouts[2],
+    )
+    fake_weights = tuple(
+        _fake_tensor(
+            cutlass.BFloat16,
+            (
+                _PATH_WIDTH,
+                _PATH_WIDTH,
+                key.route_count * spec.conv1_packed_weight_blocks,
+            ),
+            key.layouts[index],
         )
-        fake_a1 = _fake_tensor(
-            cutlass.Float32,
-            (rows, spec.conv1_input_widths[1], 1),
-            key.layouts[1],
-        )
-        fake_a2 = _fake_tensor(
-            cutlass.Float32,
-            (rows, spec.conv1_input_widths[2], 1),
-            key.layouts[2],
-        )
-        fake_weights = tuple(
-            _fake_tensor(
-                cutlass.BFloat16,
-                (
-                    _PATH_WIDTH,
-                    _PATH_WIDTH,
-                    key.route_count * spec.conv1_packed_weight_blocks,
-                ),
-                key.layouts[index],
-            )
-            for index in range(3, 6)
-        )
-        fake_bias = _fake_tensor(
-            cutlass.Float32,
-            (spec.conv1_raw_output_widths[0],),
-            key.layouts[6],
-        )
-        fake_output = _fake_tensor(
-            cutlass.Float32,
-            (rows, spec.conv1_activated_width, 1),
-            key.layouts[7],
-        )
-        fake_aux = _fake_tensor(
-            cutlass.Float32,
-            (rows, spec.conv1_auxiliary_width, 1),
-            key.layouts[8],
-        )
-        row_tiles = cute.sym_int32()
-        fake_row_tiles = _fake_tensor(
-            cutlass.Int32,
-            (row_tiles, 4),
-            key.layouts[9],
-        )
-        operation = _Sm80GateBundledConv1Forward(
-            spec=spec,
-            predicated_rows=key.predicated_rows,
-            route_count=key.route_count,
-            uses_row_descriptors=key.uses_row_descriptors,
-            max_active_ctas=key.max_active_ctas,
-            cta_cap_per_sm=key.cta_cap_per_sm,
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            operation,
-            fake_a0,
-            fake_a1,
-            fake_a2,
-            *fake_weights,
-            fake_bias,
-            fake_output,
-            fake_aux,
-            fake_row_tiles,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _CACHE[key] = compiled
-        return compiled
+        for index in range(3, 6)
+    )
+    fake_bias = _fake_tensor(
+        cutlass.Float32,
+        (spec.conv1_raw_output_widths[0],),
+        key.layouts[6],
+    )
+    fake_output = _fake_tensor(
+        cutlass.Float32,
+        (rows, spec.conv1_activated_width, 1),
+        key.layouts[7],
+    )
+    fake_aux = _fake_tensor(
+        cutlass.Float32,
+        (rows, spec.conv1_auxiliary_width, 1),
+        key.layouts[8],
+    )
+    row_tiles = cute.sym_int32()
+    fake_row_tiles = _fake_tensor(
+        cutlass.Int32,
+        (row_tiles, 4),
+        key.layouts[9],
+    )
+    operation = _Sm80GateBundledConv1Forward(
+        spec=spec,
+        predicated_rows=key.predicated_rows,
+        route_count=key.route_count,
+        uses_row_descriptors=key.uses_row_descriptors,
+        max_active_ctas=key.max_active_ctas,
+        cta_cap_per_sm=key.cta_cap_per_sm,
+    )
+    return compile_kernel(
+        cute.compile,
+        operation,
+        fake_a0,
+        fake_a1,
+        fake_a2,
+        *fake_weights,
+        fake_bias,
+        fake_output,
+        fake_aux,
+        fake_row_tiles,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
 def run_conv1_forward(

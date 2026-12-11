@@ -17,10 +17,11 @@ from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32._compilation import compile_kernel
 from nvalchemi_models._kernels.fastf32.runtime import (
     _ALIGNMENT,
     _validate_tensor,
+    cached_kernel,
+    compile_kernel,
 )
 from nvalchemi_models.models.uma._kernels._indices import compact_indices
 from nvalchemi_models.models.uma._kernels.common.dual_radial_host import (
@@ -1429,33 +1430,27 @@ def _compile_key(
     )
 
 
+@cached_kernel(_FORWARD_CACHE, _LOCK)
 def _get_forward_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _FORWARD_CACHE.get(key)
-        if cached is not None:
-            return cached
-
-        geometry = key.geometry
-        fake_tensors = forward_fake_tensors(
-            key.layouts,
-            input_width=geometry.input_width,
-            edge_width=geometry.edge_width,
-            message_width=geometry.message_width,
-            output_width=geometry.output_width,
-            packed_weight_blocks=geometry.packed_weight_blocks,
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            _DualRadialW1Forward(
-                predicated_rows=key.predicated_rows,
-                geometry=geometry,
-            ),
-            *fake_tensors,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _FORWARD_CACHE[key] = compiled
-        return compiled
+    geometry = key.geometry
+    fake_tensors = forward_fake_tensors(
+        key.layouts,
+        input_width=geometry.input_width,
+        edge_width=geometry.edge_width,
+        message_width=geometry.message_width,
+        output_width=geometry.output_width,
+        packed_weight_blocks=geometry.packed_weight_blocks,
+    )
+    return compile_kernel(
+        cute.compile,
+        _DualRadialW1Forward(
+            predicated_rows=key.predicated_rows,
+            geometry=geometry,
+        ),
+        *fake_tensors,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
 
 
 def _get_backward_compiled(key: _CompileKey, *, rbf_only: bool = False) -> tuple[Any, Any | None]:
