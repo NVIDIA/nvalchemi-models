@@ -69,18 +69,6 @@ from nvalchemi_models.specs import (
 )
 
 
-def _uses_stock_module_call(module: nn.Module) -> bool:
-    """Check whether a module's normal call can be mirrored by the tangent path."""
-    return not (
-        "forward" in module.__dict__
-        or module._compiled_call_impl is not None
-        or module._forward_pre_hooks
-        or module._forward_hooks
-        or module._backward_pre_hooks
-        or module._backward_hooks
-    )
-
-
 def _validate_structure_segments(
     atomic_numbers: torch.Tensor,
     batch_ptr: torch.Tensor,
@@ -389,7 +377,6 @@ class _UMABackbone(nn.Module):
         self.config = config
         self.dense = dense
         self._fastf32_backend = None
-        self._canonical_radial_tangent_enabled = False
         channels = config.sphere_channels
         self.mapping = DegreeToOrderLayout(config.lmax, config.mmax)
         self.wigner_rotation = SO3WignerRotation(config.lmax)
@@ -650,8 +637,6 @@ class _UMABackbone(nn.Module):
         charge: torch.Tensor,
         spin_multiplicity: torch.Tensor,
         task_index: torch.Tensor,
-        *,
-        canonical_radial_tangent: bool = False,
     ) -> torch.Tensor:
         """Run the node-sorted spectral backbone with call-local MoLE routes.
 
@@ -749,59 +734,16 @@ class _UMABackbone(nn.Module):
         source_z = atomic_numbers.index_select(0, edge_index[0])
         target_z = atomic_numbers.index_select(0, edge_index[1])
         edge_features = None
-        radial_pre_fc3: tuple[torch.Tensor, ...] | None = None
         fast_call = None
         if fast_backend is None:
-            use_radial_tangent = canonical_radial_tangent
-            if use_radial_tangent:
-                from nvalchemi_models.models.uma._radial_tangent_experiment import (
-                    pre_fc3_tangents,
-                    supported_radial_tangent,
-                )
-
-                radial_branches = (
-                    self.edge_degree_embedding.rad_func,
-                    *(block.edge_wise.so2_conv_1.rad_func for block in self.blocks),
-                )
-                radial_consumers = (
-                    self,
-                    self.source_embedding,
-                    self.target_embedding,
-                    self.edge_degree_embedding,
-                    *(
-                        consumer
-                        for block in self.blocks
-                        for consumer in (block, block.edge_wise, block.edge_wise.so2_conv_1)
-                    ),
-                )
-                use_radial_tangent = supported_radial_tangent(
-                    edge_distances,
-                    self.distance_expansion,
-                    radial_branches,
-                    radial_consumers,
-                    self.config.num_radial_basis + 2 * self.config.sphere_channels,
-                )
-            if use_radial_tangent:
-                radial_basis = self.distance_expansion(edge_distances.detach())
-                source_features = self.source_embedding(source_z)
-                target_features = self.target_embedding(target_z)
-                edge_features = torch.cat((radial_basis, source_features, target_features), dim=-1)
-                radial_pre_fc3 = pre_fc3_tangents(
-                    edge_distances,
-                    radial_basis,
-                    edge_features,
-                    self.distance_expansion,
-                    radial_branches,
-                )
-            else:
-                edge_features = torch.cat(
-                    (
-                        self.distance_expansion(edge_distances),
-                        self.source_embedding(source_z),
-                        self.target_embedding(target_z),
-                    ),
-                    dim=-1,
-                )
+            edge_features = torch.cat(
+                (
+                    self.distance_expansion(edge_distances),
+                    self.source_embedding(source_z),
+                    self.target_embedding(target_z),
+                ),
+                dim=-1,
+            )
         else:
             fast_call = fast_backend.prepare_call(
                 self,
@@ -826,26 +768,17 @@ class _UMABackbone(nn.Module):
             dim=1,
         )
         if fast_call is None:
-            if radial_pre_fc3 is None:
-                values = self.edge_degree_embedding(
-                    values,
-                    edge_features,
-                    edge_index[1],
-                    wigner_inverse_envelope,
-                )
-            else:
-                values = self.edge_degree_embedding(
-                    values,
-                    edge_features,
-                    edge_index[1],
-                    wigner_inverse_envelope,
-                    radial_pre_fc3=radial_pre_fc3[0],
-                )
+            values = self.edge_degree_embedding(
+                values,
+                edge_features,
+                edge_index[1],
+                wigner_inverse_envelope,
+            )
         else:
             values = fast_call.edge_degree(values)
 
         for block_index, block in enumerate(self.blocks):
-            block_arguments = (
+            values = block(
                 values,
                 edge_features,
                 edge_index,
@@ -855,20 +788,9 @@ class _UMABackbone(nn.Module):
                 batch_idx,
                 coefficients,
                 edge_ptr,
+                fastf32_call=fast_call,
+                fastf32_index=block_index,
             )
-            if radial_pre_fc3 is None:
-                values = block(
-                    *block_arguments,
-                    fastf32_call=fast_call,
-                    fastf32_index=block_index,
-                )
-            else:
-                values = block(
-                    *block_arguments,
-                    fastf32_call=fast_call,
-                    fastf32_index=block_index,
-                    canonical_radial_pre_fc3=radial_pre_fc3[block_index + 1],
-                )
             scalar = values[:, 0]
             if self.config.charge_balanced_channels:
                 channel_sum = scalar.new_zeros((num_graphs, 3)).index_add(
@@ -1228,27 +1150,6 @@ class UMAModel(NativeModelBase):
                 continue
             if not tensor.is_floating_point():
                 raise ValueError(f"UMA {name} must be real floating point")
-
-    def _enable_radial_tangent_for_experiment(self) -> None:
-        """Opt one frozen, evaluation-mode model into the precision experiment.
-
-        The flag is a plain, non-persistent module attribute. Enable it before
-        constructing the compiled predictor; the normal canonical default and
-        state-dict identity remain unchanged.
-        """
-        if self.training:
-            raise RuntimeError("the canonical radial tangent is limited to eval-mode inference")
-        if any(parameter.requires_grad for parameter in self.parameters()):
-            raise RuntimeError("the canonical radial tangent requires all model parameters frozen")
-        if type(self.backbone) is not _UMABackbone:
-            raise TypeError("the canonical radial tangent requires the native UMA backbone")
-        from nvalchemi_models.models.uma._radial_tangent_experiment import (  # noqa: PLC0415
-            DistanceAdjoint,
-        )
-
-        if not issubclass(DistanceAdjoint, torch.autograd.Function):
-            raise RuntimeError("the canonical radial tangent autograd helper is unavailable")
-        self.backbone._canonical_radial_tangent_enabled = True
 
     def make_predictor(
         self,
@@ -1658,15 +1559,7 @@ class UMAModel(NativeModelBase):
             default_spin_multiplicity=self._default_spin_multiplicity,
             validate_values=self.validate_inputs,
         )
-        use_radial_tangent = (
-            self.backbone._canonical_radial_tangent_enabled
-            and not self.training
-            and not any(parameter.requires_grad for parameter in self.parameters())
-            and _uses_stock_module_call(self)
-            and _uses_stock_module_call(self.backbone)
-            and self.backbone._fastf32_backend is None
-        )
-        backbone_arguments = (
+        neural_spherical = self.backbone(
             atomic_numbers,
             edge_index,
             batch_idx,
@@ -1677,10 +1570,6 @@ class UMAModel(NativeModelBase):
             spin_multiplicity,
             task_index,
         )
-        if use_radial_tangent:
-            neural_spherical = self.backbone(*backbone_arguments, canonical_radial_tangent=True)
-        else:
-            neural_spherical = self.backbone(*backbone_arguments)
         if self.is_merged:
             readout_slot = task_index
         else:
