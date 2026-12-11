@@ -1650,6 +1650,8 @@ def make_predictor(
         by :func:`nvalchemi_models.execution.prepare_execution`.
     example_batch : mapping of str to torch.Tensor, int, or None
         Example inputs used to select geometry layout and compilation.
+        Optimized execution may also bind model-specific input properties from
+        this batch. Later batches must satisfy the model's binding requirements.
         Conversion-enabled, omission-permitted conditioning may use ``None``.
         The optional
         ``num_systems`` sizing value may be a Python integer; complete compiled

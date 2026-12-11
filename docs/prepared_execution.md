@@ -95,8 +95,17 @@ predict_optimized = make_predictor(optimized, batch, request)
 optimized_outputs = predict_optimized(batch)
 ```
 
-For a merged checkpoint, preserve its conditioning and composition when
-building batches. See [UMA model families](model_families.md#uma).
+An optimized UMA predictor binds the elemental ratios, charge, spin and task
+for each system in the example batch, in batch order. With the default
+`validate_inputs=False`, preserve these values when reusing the binding, even
+for an unmerged checkpoint. Changes with the same system count can reuse
+weights prepared for the previous values.
+
+For an unmerged checkpoint, load or construct the model with
+`validate_inputs=True` to check these values and rebind automatically for
+compatible changes. Build a new predictor if you change whether charge or spin
+is supplied. For a merged checkpoint, every system must match the checkpoint's
+stored composition and conditioning. See [UMA model families](model_families.md#uma).
 
 ## State ownership and updates
 
