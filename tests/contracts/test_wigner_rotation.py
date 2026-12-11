@@ -100,6 +100,37 @@ def test_rank_two_matches_tensor_basis_through_second_derivatives(dtype, edges):
         torch.testing.assert_close(actual_gradient, reference_gradient, atol=atol, rtol=atol)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_omitted_roll_matches_explicit_zero_through_second_derivatives(compact):
+    vectors = torch.tensor(
+        [[0.2, 0.5, -0.1], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    module = SO3WignerRotation(2)
+    zero = vectors.new_zeros(vectors.shape[0])
+    if compact:
+        actual = module.compact(vectors, mmax=1)
+        expected = module.compact(vectors, zero, mmax=1)
+    else:
+        actual = module(vectors)
+        expected = module(vectors, zero)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    derivatives = []
+    for values in (actual, expected):
+        loss = sum(
+            (value.flatten() * torch.arange(value.numel(), dtype=value.dtype)).sum()
+            for value in values
+        )
+        (first,) = torch.autograd.grad(loss, vectors, create_graph=True)
+        (second,) = torch.autograd.grad(first.sum(), vectors)
+        derivatives.append((first, second))
+    for got, want in zip(*derivatives, strict=True):
+        torch.testing.assert_close(got, want, atol=2e-12, rtol=2e-12)
+
+
 @pytest.mark.parametrize(
     "lmax,mmax", [(degree, order) for degree in range(5) for order in range(degree + 1)]
 )

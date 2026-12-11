@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from nvalchemi_models.derivatives import resolve_outputs
 from nvalchemi_models.geometry import coo_geometry
 from nvalchemi_models.models.uma import UMAConfig, UMAModel
 from nvalchemi_models.potentials import PotentialRequest
@@ -85,6 +86,55 @@ def test_forward_consumes_prepared_coo_mapping_and_returns_direct_energy_outputs
     assert model.canonical_transforms.fullgraph_derivatives_required
     with pytest.raises(TypeError, match=r"forward\(\) got an unexpected keyword argument"):
         model(**_inputs())
+
+
+def test_canonical_predictions_are_invariant_to_edge_roll() -> None:
+    config = _small_config(lmax=4, mmax=2).model_copy(update={"num_interactions": 2})
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(23)
+        model = UMAModel(config, device="cpu").eval()
+
+    edges = torch.tensor([(i, j) for i in range(4) for j in range(4) if i != j], dtype=torch.int32)
+    batch = {
+        **_inputs(),
+        "atomic_numbers": torch.tensor([1, 6, 8, 1], dtype=torch.int32),
+        "positions": torch.tensor(
+            [[0.1, 0.2, 0.3], [1.0, 0.4, 0.2], [0.3, 1.4, 0.8], [0.8, 0.7, 1.4]],
+            dtype=torch.float32,
+        ),
+        "edge_index": edges.mT,
+        "edge_shifts": torch.zeros((len(edges), 3), dtype=torch.int32),
+        "batch_idx": torch.zeros(4, dtype=torch.int32),
+        "batch_ptr": torch.tensor([0, 4], dtype=torch.int32),
+        "cell": (4 * torch.eye(3, dtype=torch.float32)).unsqueeze(0),
+    }
+    outputs = ("energy", "forces", "stress")
+    request = PotentialRequest(outputs)
+
+    def predict():
+        inputs, geometry = coo_geometry(batch, forces=True, stress=True)
+        return resolve_outputs(
+            model(inputs), geometry, request, spec=model.spec, create_graph=False, inputs=inputs
+        )
+
+    zero_roll = predict()
+
+    roll = torch.linspace(0.3, 5.8, len(edges))
+    roll_injected = False
+
+    def inject_edge_roll(_rotation, args):
+        nonlocal roll_injected
+        vectors, gamma = args
+        assert gamma is None
+        roll_injected = True
+        return vectors, roll.to(vectors)
+
+    with model.backbone.wigner_rotation.register_forward_pre_hook(inject_edge_roll):
+        nonzero_roll = predict()
+
+    assert roll_injected
+    for name in outputs:
+        torch.testing.assert_close(nonzero_roll[name], zero_roll[name], rtol=1e-5, atol=1e-6)
 
 
 def test_config_uses_identity_calibration_and_checks_spectral_relationships() -> None:

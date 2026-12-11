@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from nvalchemi_models.models.uma import UMAConfig, UMAModel
+from nvalchemi_models.nn._o3.rotation import SO3WignerRotation
 from tests.models.uma.backends.fastf32 import test_activation as activation_tests
 
 
@@ -60,7 +61,7 @@ def test_optimized_cutoff_guard_survives_copy_and_rejects_mutation(fake_backend)
 
 
 @pytest.mark.parametrize("random_gamma", [False, True])
-def test_only_optimized_eval_uses_configured_random_wigner_roll(fake_backend, random_gamma):
+def test_random_wigner_roll_is_training_only(fake_backend, monkeypatch, random_gamma):
     model = (
         UMAModel(
             UMAConfig(element_table_size=10, num_experts=2, random_gamma=random_gamma), device="cpu"
@@ -69,9 +70,21 @@ def test_only_optimized_eval_uses_configured_random_wigner_roll(fake_backend, ra
         .requires_grad_(False)
     )
     bound = activation_tests._bound(activation_tests._execution(model))
+    batch = activation_tests._batch()
+    rolls = []
+    original_blocks = SO3WignerRotation._blocks
+
+    def record_roll(self, vectors, gamma):
+        rolls.append(gamma)
+        return original_blocks(self, vectors, gamma)
+
+    monkeypatch.setattr(SO3WignerRotation, "_blocks", record_roll)
     with torch.random.fork_rng(devices=[]):
         before = torch.get_rng_state()
-        activation_tests._evaluate(model, activation_tests._batch())
+        activation_tests._evaluate(model, batch)
+        activation_tests._evaluate(bound, batch)
+        assert rolls == [None, None]
         assert torch.equal(torch.get_rng_state(), before)
-        activation_tests._evaluate(bound, activation_tests._batch())
-        assert (not torch.equal(torch.get_rng_state(), before)) is random_gamma
+
+        activation_tests._evaluate(model.train(), batch)
+        assert (rolls[-1] is not None) is random_gamma

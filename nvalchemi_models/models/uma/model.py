@@ -719,12 +719,12 @@ class _UMABackbone(nn.Module):
         # The shared Wigner primitive returns full L-major rotations. UMA uses
         # receiver-to-sender directions and reduces those rotations into M order.
         uma_vectors = -edge_vectors
-        if self.config.random_gamma and (self.training or fast_backend is not None):
+        if self.training and self.config.random_gamma:
             gamma = torch.rand(
                 uma_vectors.shape[0], dtype=uma_vectors.dtype, device=uma_vectors.device
             ) * (2.0 * torch.pi)
         else:
-            gamma = uma_vectors.new_zeros((uma_vectors.shape[0],))
+            gamma = None
         if fast_backend is None:
             envelope = self.envelope(edge_distances)
             wigner_full, wigner_inverse_full = self.wigner_rotation(uma_vectors, gamma)

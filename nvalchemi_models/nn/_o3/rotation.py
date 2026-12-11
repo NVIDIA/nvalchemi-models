@@ -88,14 +88,13 @@ def _degree_two_from_rotation(rotation: torch.Tensor) -> torch.Tensor:
 class SO3WignerRotation(nn.Module):
     """Compute source-convention real Wigner matrices for nonzero vectors.
 
-    ``vectors`` has shape ``[N, 3]`` and ``gamma`` has shape ``[N]``; the
-    returned vector-to-``+Y`` and inverse matrices each have shape ``[E,K,K]``,
+    ``vectors`` has shape ``[N, 3]`` and optional ``gamma`` has shape ``[N]``.
+    The returned vector-to-``+Y`` and inverse matrices each have shape ``[E,K,K]``,
     where ``K=(lmax+1)**2``. The nonzero vector is rotated to ``+Y`` with a
     piecewise-smooth two-chart quaternion construction. Its chart/sign boundary
     can change the selected frame discontinuously, so derivatives are local to
     the chosen branch and finite differences must not cross that boundary. An
-    explicit ``gamma`` applies the Y-axis roll; no train/eval mode or random
-    policy is captured here.
+    explicit ``gamma`` applies the Y-axis roll. Omit it to skip the roll.
     For l=2, the real basis is ``(xz, xy, 2*y*y-x*x-z*z, yz, z*z-x*x)`` with
     orthonormal traceless quadratic components. The output dtype follows
     ``vectors``. Zero-length vector directions are undefined; empty vector tensors
@@ -159,15 +158,17 @@ class SO3WignerRotation(nn.Module):
             setattr(self, name, self._coupling(degree, getattr(self, name).device))
         return self
 
-    def _blocks(self, vectors: torch.Tensor, gamma: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def _blocks(
+        self, vectors: torch.Tensor, gamma: torch.Tensor | None
+    ) -> tuple[torch.Tensor, ...]:
         """Build shared degree blocks for dense and compact representations."""
         if vectors.ndim != 2 or vectors.shape[-1] != 3:
             raise ValueError("vectors must have shape (E, 3)")
-        if gamma.shape != (vectors.shape[0],):
+        if gamma is not None and gamma.shape != (vectors.shape[0],):
             raise ValueError("gamma must have shape (E,)")
         if not vectors.is_floating_point():
             raise TypeError("vectors must have a floating-point dtype")
-        if gamma.device != vectors.device:
+        if gamma is not None and gamma.device != vectors.device:
             raise ValueError("gamma and vectors must be on the same device")
 
         # SPDX-SnippetBegin
@@ -176,18 +177,19 @@ class SO3WignerRotation(nn.Module):
         # SPDX-SnippetCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
         directions = F.normalize(vectors, dim=-1)
         vector_to_y = _quaternion_to_y_axis(directions)
-        gamma = gamma.to(dtype=vectors.dtype)
-        half_gamma = gamma / 2.0
-        q_gamma = torch.stack(
-            (
-                half_gamma.cos(),
-                torch.zeros_like(gamma),
-                half_gamma.sin(),
-                torch.zeros_like(gamma),
-            ),
-            dim=-1,
-        )
-        rotation = _rotation_from_quaternion(_quaternion_multiply(q_gamma, vector_to_y))
+        if gamma is not None:
+            half_gamma = gamma.to(dtype=vectors.dtype) / 2.0
+            q_gamma = torch.stack(
+                (
+                    half_gamma.cos(),
+                    torch.zeros_like(half_gamma),
+                    half_gamma.sin(),
+                    torch.zeros_like(half_gamma),
+                ),
+                dim=-1,
+            )
+            vector_to_y = _quaternion_multiply(q_gamma, vector_to_y)
+        rotation = _rotation_from_quaternion(vector_to_y)
         # SPDX-SnippetEnd
 
         blocks = [vectors.new_ones((vectors.shape[0], 1, 1))]
@@ -210,7 +212,7 @@ class SO3WignerRotation(nn.Module):
     def forward(
         self,
         vectors: torch.Tensor,
-        gamma: torch.Tensor,
+        gamma: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return vector-to-``+Y`` and inverse real Wigner matrices.
 
@@ -218,8 +220,9 @@ class SO3WignerRotation(nn.Module):
         ----------
         vectors : torch.Tensor
             Vectors with shape ``(N, 3)`` and a floating-point dtype.
-        gamma : torch.Tensor
-            Y-axis roll angle for each vector with shape ``(N,)``.
+        gamma : torch.Tensor or None, optional
+            Y-axis roll angle for each vector with shape ``(N,)``. The default
+            skips the roll.
 
         Returns
         -------
@@ -246,7 +249,7 @@ class SO3WignerRotation(nn.Module):
         return wigner, inverse
 
     def compact(
-        self, vectors: torch.Tensor, gamma: torch.Tensor, *, mmax: int
+        self, vectors: torch.Tensor, gamma: torch.Tensor | None = None, *, mmax: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pack retained degree rows directly, avoiding a dense Wigner arena.
 
@@ -254,8 +257,9 @@ class SO3WignerRotation(nn.Module):
         ----------
         vectors : torch.Tensor
             Vectors with shape ``(N, 3)`` and a floating-point dtype.
-        gamma : torch.Tensor
-            Y-axis roll angle for each vector with shape ``(N,)``.
+        gamma : torch.Tensor or None, optional
+            Y-axis roll angle for each vector with shape ``(N,)``. The default
+            skips the roll.
         mmax : int
             Maximum retained local order, between zero and ``lmax``.
 
