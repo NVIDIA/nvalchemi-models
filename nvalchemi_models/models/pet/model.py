@@ -11,6 +11,7 @@ import copy
 import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Literal
 
 import torch
 from torch import nn
@@ -26,6 +27,7 @@ from nvalchemi_models.models.pet._neighbors import (
     pack_neighbor_data,
     prepare_neighbor_data,
     select_adaptive_neighbors,
+    select_adaptive_neighbors_capped,
 )
 from nvalchemi_models.models.pet._rotations import rotate_neighbors, rotational_quadrature
 from nvalchemi_models.models.pet.checkpoint import PETConstruction
@@ -47,6 +49,8 @@ from nvalchemi_models.specs import (
 )
 
 PET_MODEL_TYPE = "pet"
+
+AdaptiveSizing = Literal["exact", "capped"]
 
 
 def make_spec(config: PETConfig) -> ModelSpec:
@@ -256,6 +260,14 @@ class PETModel(NativeModelBase):
         ``neighbor_overflow`` is set for their systems, as above. ``None``
         (the default) uses :func:`default_adaptive_edge_budget`. Only valid
         with adaptive cutoffs.
+    adaptive_sizing : {"exact", "capped"}, optional
+        How adaptive neighbor tensors are sized. ``"exact"`` (the default)
+        keeps every edge and sizes ``K'`` and ``E`` to the kept counts on
+        every call, ignoring both limits above. It costs one device-to-host
+        read per call, which rules out CUDA graphs, and does not support
+        rotational averaging yet. ``"capped"`` uses the two limits, which
+        keeps shapes static. No effect without adaptive cutoffs. Saved in
+        checkpoints.
     device : torch.device or str or None, optional
         Parameter device. ``None`` selects the current CUDA device.
     validate_inputs : bool, optional
@@ -271,11 +283,25 @@ class PETModel(NativeModelBase):
         rotational_average_order: int | None = None,
         max_adaptive_neighbors: int | None = None,
         adaptive_edge_budget: int | None = None,
+        adaptive_sizing: AdaptiveSizing = "exact",
         device: torch.device | str | None = None,
         validate_inputs: bool = False,
     ) -> None:
         """Initialize PET from its validated configuration."""
         super().__init__(validate_inputs=validate_inputs, family_name="PET")
+        if adaptive_sizing not in ("exact", "capped"):
+            raise ValueError(
+                f"adaptive_sizing must be 'exact' or 'capped', got {adaptive_sizing!r}"
+            )
+        if (
+            adaptive_sizing == "exact"
+            and config.num_neighbors_adaptive is not None
+            and rotational_average_order is not None
+        ):
+            raise ValueError(
+                "adaptive_sizing='exact' does not support rotational_average_order yet; "
+                "pass adaptive_sizing='capped'"
+            )
         for name, value in (
             ("max_adaptive_neighbors", max_adaptive_neighbors),
             ("adaptive_edge_budget", adaptive_edge_budget),
@@ -290,6 +316,7 @@ class PETModel(NativeModelBase):
         self._rotational_average_order = rotational_average_order
         self._max_adaptive_neighbors = max_adaptive_neighbors
         self._adaptive_edge_budget = adaptive_edge_budget
+        self._adaptive_sizing: AdaptiveSizing = adaptive_sizing
         self._spec = make_spec(config)
         self._canonical_derivatives = DerivativeSupport(
             forward=True,
@@ -410,6 +437,16 @@ class PETModel(NativeModelBase):
         """Requested kept edges per atom over a batch, or ``None`` for the default."""
         return self._adaptive_edge_budget
 
+    @property
+    def adaptive_sizing(self) -> AdaptiveSizing:
+        """``"exact"`` (sized per call) or ``"capped"`` (fixed limits)."""
+        return self._adaptive_sizing
+
+    @property
+    def _exact_sizing(self) -> bool:
+        """Whether this model sizes adaptive neighbors exactly (needs adaptive cutoffs)."""
+        return self._adaptive_sizing == "exact" and self.config.num_neighbors_adaptive is not None
+
     @torch.no_grad()
     def adaptive_neighbor_counts(self, inputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """Count the edges every atom of a batch keeps under adaptive cutoffs.
@@ -454,7 +491,7 @@ class PETModel(NativeModelBase):
             raise ValueError("adaptive_neighbor_counts needs adaptive cutoffs")
         self.validate_prepared_inputs(inputs)
         neighbor_matrix = inputs["neighbor_matrix"]
-        selected = select_adaptive_neighbors(
+        selected = select_adaptive_neighbors_capped(
             neighbor_matrix,
             inputs["num_neighbors"],
             inputs["matrix_vectors"],
@@ -492,7 +529,8 @@ class PETModel(NativeModelBase):
         Returns
         -------
         PETModel
-            Restored model in evaluation mode.
+            Restored model in evaluation mode, with the saved construction
+            (including ``adaptive_sizing``).
         """
         from nvalchemi_models.registry import _load_registered_model
 
@@ -548,7 +586,8 @@ class PETModel(NativeModelBase):
             stress are float32 ``[N,3]`` eV/Angstrom and ``[B,3,3]``
             eV/Angstrom cubed. With adaptive cutoffs, its ``adaptive_limits``
             attribute holds the ``(max_adaptive_neighbors,
-            adaptive_edge_budget)`` in use.
+            adaptive_edge_budget)`` in use, or ``None`` with exact sizing,
+            which ignores ``size_adaptive_limits`` and ``raise_on_overflow``.
 
         Raises
         ------
@@ -570,8 +609,9 @@ class PETModel(NativeModelBase):
         ``raise_on_overflow=True``. On overflow, build a new predictor from a
         representative batch or set larger limits on the model.
         """
-        if self.config.num_neighbors_adaptive is None:
-            return make_predictor(
+        if self.config.num_neighbors_adaptive is None or self._exact_sizing:
+            # Exact sizing keeps every edge, so there are no limits to size or check.
+            predictor = make_predictor(
                 self,
                 example_batch,
                 request,
@@ -579,6 +619,9 @@ class PETModel(NativeModelBase):
                 freeze_parameters=freeze_parameters,
                 auto_convert_inputs=auto_convert_inputs,
             )
+            if self._exact_sizing:
+                predictor.adaptive_limits = None
+            return predictor
         model = self
         if (
             size_adaptive_limits
@@ -667,6 +710,7 @@ class PETModel(NativeModelBase):
             rotational_average_order=self.rotational_average_order,
             max_adaptive_neighbors=self.max_adaptive_neighbors,
             adaptive_edge_budget=self.adaptive_edge_budget,
+            adaptive_sizing=self.adaptive_sizing,
         )
 
     @classmethod
@@ -707,6 +751,7 @@ class PETModel(NativeModelBase):
             rotational_average_order=construction.rotational_average_order,
             max_adaptive_neighbors=construction.max_adaptive_neighbors,
             adaptive_edge_budget=construction.adaptive_edge_budget,
+            adaptive_sizing=construction.adaptive_sizing,
             device=construction_device,
             validate_inputs=validate_inputs,
         )
@@ -739,16 +784,15 @@ class PETModel(NativeModelBase):
         Raises
         ------
         RuntimeError
-            From the runner, with adaptive cutoffs, when a batch keeps more
-            edges than ``max_adaptive_neighbors`` or ``adaptive_edge_budget``
-            allow, since its loss and gradients would be wrong.
+            With capped adaptive sizing, when a batch keeps more edges than
+            ``max_adaptive_neighbors`` or ``adaptive_edge_budget`` allow.
 
         Notes
         -----
-        With adaptive cutoffs the runner reads the overflow flag back after
-        every step. Training syncs for the loss anyway, so this costs little.
+        With adaptive cutoffs, training uses exact sizing by default. Capped
+        sizing reads the overflow flag back after every step.
         """
-        if self.config.num_neighbors_adaptive is None:
+        if self.config.num_neighbors_adaptive is None or self._exact_sizing:
             return make_training_runner(
                 self, example_batch, request, auto_convert_inputs=auto_convert_inputs
             )
@@ -951,6 +995,9 @@ class PETModel(NativeModelBase):
         node_energy = self.node_readout_projection(self.node_head(node)).squeeze(-1)
         edge_energy = self.edge_readout_projection(self.edge_head(messages)).squeeze(-1)
         # Summing per atom in the padded layout keeps the result deterministic.
+        # Empty slots read row 0 with a zero factor; the appended zero row keeps
+        # that read in bounds when there are no edge rows (exact sizing, E = 0).
+        edge_energy = torch.nn.functional.pad(edge_energy, (0, 1))
         edge_energy = edge_energy.index_select(0, edge_rows.flatten()).view_as(cutoff_factors)
         return node_energy + (edge_energy * cutoff_factors).sum(dim=1)
 
@@ -964,7 +1011,7 @@ class PETModel(NativeModelBase):
 
     def _prepare_neighbors(
         self, inputs: Mapping[str, torch.Tensor], species: torch.Tensor
-    ) -> tuple[_PreparedNeighbors, torch.Tensor, int, torch.Tensor | None]:
+    ) -> tuple[_PreparedNeighbors, torch.Tensor, int | torch.SymInt, torch.Tensor | None]:
         """Compute the neighbor tensors shared by every layer, once per call.
 
         Parameters
@@ -982,9 +1029,10 @@ class PETModel(NativeModelBase):
             adaptive cutoffs are enabled.
         num_neighbors : torch.Tensor, shape (N,)
             Number of valid neighbor slots per atom in the prepared list.
-        num_rows : int
+        num_rows : int or torch.SymInt
             Packed edge capacity determined by the input shape and, when
-            enabled, the adaptive limits.
+            enabled, the adaptive limits. With exact sizing, the kept edge
+            count ``E`` (a data-dependent size under ``torch.compile``).
         overflow : torch.Tensor or None, shape (N,) when present
             Boolean flag for each atom that lost edges to the adaptive limits.
             ``None`` when adaptive cutoffs are disabled.
@@ -999,10 +1047,22 @@ class PETModel(NativeModelBase):
         overflow = None
         # Without adaptive cutoffs every slot gets a row, so nothing is dropped.
         num_rows = num_atoms * max_neighbors
-        if config.num_neighbors_adaptive is not None:
+        exact = config.num_neighbors_adaptive is not None and self._exact_sizing
+        if exact:
+            selected, num_rows = select_adaptive_neighbors(
+                neighbor_matrix,
+                num_neighbors,
+                matrix_vectors,
+                matrix_distances,
+                method=config.adaptive_cutoff_method,
+                num_neighbors_adaptive=config.num_neighbors_adaptive,
+                max_cutoff=config.cutoff,
+                width=config.adaptive_cutoff_width,
+            )
+        elif config.num_neighbors_adaptive is not None:
             capacity, budget = self._adaptive_limits()
             num_rows = num_atoms * min(budget, capacity, max_neighbors)
-            selected = select_adaptive_neighbors(
+            selected = select_adaptive_neighbors_capped(
                 neighbor_matrix,
                 num_neighbors,
                 matrix_vectors,
@@ -1014,6 +1074,7 @@ class PETModel(NativeModelBase):
                 capacity=capacity,
                 num_rows=num_rows,
             )
+        if config.num_neighbors_adaptive is not None:
             neighbor_matrix = selected.neighbor_matrix
             num_neighbors = selected.num_neighbors
             matrix_vectors = selected.matrix_vectors
@@ -1029,6 +1090,7 @@ class PETModel(NativeModelBase):
             cutoff=cutoff,
             cutoff_width=config.cutoff_width,
             cutoff_function=config.cutoff_function,
+            append_padding_column=exact,
         )
         return neighbors, num_neighbors, num_rows, overflow
 
@@ -1119,6 +1181,7 @@ class PETModel(NativeModelBase):
         # validation is on.
         if (
             overflow is not None
+            and not self._exact_sizing
             and self.validate_inputs
             and not skip_eager_validation()
             and bool(overflow.any())
@@ -1138,7 +1201,12 @@ class PETModel(NativeModelBase):
             species = species.repeat(num_rotations)
             num_neighbors = num_neighbors.repeat(num_rotations)
             num_rows = num_rows * num_rotations
-        packed = pack_neighbor_data(neighbors, num_neighbors, num_rows)
+        packed = pack_neighbor_data(
+            neighbors,
+            num_neighbors,
+            num_rows,
+            exact_rows=self._exact_sizing and self.config.num_neighbors_adaptive is not None,
+        )
         # Training through the geometry requires double backward through attention.
         double_backward = (
             self.training and torch.is_grad_enabled() and inputs["matrix_vectors"].requires_grad
@@ -1177,7 +1245,13 @@ class PETModel(NativeModelBase):
             "energy": total_energy.unsqueeze(-1),
             "atomic_energies": atomic_energies,
         }
-        if overflow is not None:
+        if overflow is not None and self._exact_sizing:
+            # Exact sizing keeps every edge. Skipping the index_add of a constant
+            # also avoids an Inductor atomic-add codegen failure.
+            outputs["neighbor_overflow"] = torch.zeros(
+                num_graphs, dtype=torch.bool, device=overflow.device
+            )
+        elif overflow is not None:
             overflow_atoms = torch.zeros(num_graphs, dtype=torch.int32, device=overflow.device)
             overflow_atoms.index_add_(0, batch_idx, overflow.to(torch.int32))
             outputs["neighbor_overflow"] = overflow_atoms > 0

@@ -18,6 +18,7 @@ listed below.
 | --- | --- | --- |
 | [AIMNet2](docs/model_families.md#aimnet2-citations) | [Isayev Lab — AIMNetCentral](https://github.com/isayevlab/aimnetcentral) | [Anstine, Zubatyuk, and Isayev: AIMNet2](https://doi.org/10.1039/D4SC08572H) |
 | [MACE](docs/model_families.md#mace-citations) | [ACEsuit — MACE](https://github.com/ACEsuit/mace) | [Batatia et al.: Higher Order Equivariant Message Passing Neural Networks](https://arxiv.org/abs/2206.07697) |
+| [PET](docs/model_families.md#pet-citations) | [metatrain — PET](https://github.com/metatensor/metatrain/tree/main/src/metatrain/pet) | [Pozdnyakov and Ceriotti: Smooth, Exact Rotational Symmetrization for Deep Learning on Point Clouds](https://arxiv.org/abs/2305.19302) |
 | [SevenNet](docs/model_families.md#sevennet-citations) | [MDIL, Seoul National University — SevenNet](https://github.com/MDIL-SNU/SevenNet) | [Park et al.: Scalable Parallel Algorithm for Graph Neural Network Interatomic Potentials](https://doi.org/10.1021/acs.jctc.4c00190) |
 | [UMA](docs/model_families.md#uma-citations) | [FAIR Chemistry — fairchem](https://github.com/facebookresearch/fairchem) | [Wood et al.: A Family of Universal Models for Atoms](https://arxiv.org/abs/2506.23971) |
 

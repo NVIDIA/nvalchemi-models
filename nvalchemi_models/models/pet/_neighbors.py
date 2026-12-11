@@ -8,9 +8,13 @@ path::
 
     PETModel._forward_with_operations
     |-- _prepare_neighbors
-    |   |-- select_adaptive_neighbors (adaptive cutoffs only)
-    |   |   |-- _valid_slots and _masked_geometry on the full list
-    |   |   `-- compute atomic cutoffs and select edges
+    |   |-- select_adaptive_neighbors (adaptive cutoffs, exact sizing)
+    |   |   |-- _adaptive_keep: _valid_slots, _masked_geometry, atomic
+    |   |   |   cutoffs and the keep mask on the full list
+    |   |   `-- compact kept edges in input order to the data-dependent K' and E
+    |   |-- select_adaptive_neighbors_capped (adaptive cutoffs, capped sizing)
+    |   |   |-- _adaptive_keep, as above
+    |   |   `-- rank kept edges and truncate to the fixed K' and E limits
     |   `-- prepare_neighbor_data
     |       |-- _valid_slots and _masked_geometry on the selected or full list
     |       |-- reverse_neighbor_slots to find surviving reverse edges
@@ -38,6 +42,7 @@ __all__ = (
     "prepare_neighbor_data",
     "reverse_neighbor_slots",
     "select_adaptive_neighbors",
+    "select_adaptive_neighbors_capped",
 )
 
 from collections.abc import Callable
@@ -65,6 +70,14 @@ _PAIR_MISMATCH_TOLERANCE = 1e-2
 # Fixed Newton-bisection iterations of the adaptive-cutoff solver, enough to
 # converge to float32 precision.
 _SOLVER_ITERATIONS = 10
+
+# Inductor sizes kernels for unbacked sizes from a fallback hint (8192 by
+# default), which for K' + 1 squared in the attention backward exceeds the CUDA
+# grid. These typical values replace it; they never change results or guards.
+_EXACT_TOKENS_HINT = 64
+_EXACT_EDGES_HINT = 65_536
+# Smallest K' exact sizing uses (empty, masked slots); see exact_adaptive_order.
+_EXACT_MIN_SLOTS = 2
 
 # Lower bound of an adaptive cutoff, as a fraction of the maximum cutoff.
 _MIN_ADAPTIVE_CUTOFF_FRACTION = 1.0 / 16.0
@@ -166,11 +179,17 @@ class _AttentionLayout(NamedTuple):
     pack_indices : torch.Tensor, shape (N+E,), dtype int64
         For each packed row, gives the attention output to read back into it.
         The output for atom ``i`` at slot ``s`` has flat index ``i * (K+1) + s``.
+    exact_rows : bool
+        Whether ``K'`` and ``E`` are the data-dependent sizes of exact sizing.
+        Layers then build the ``N+E`` token buffer without ``torch.cat``
+        (Inductor can allocate a concatenation before the op that defines
+        ``E`` has run), and PyTorch attention uses the explicit softmax.
     """
 
     attention_bias: torch.Tensor
     unpack_indices: torch.Tensor
     pack_indices: torch.Tensor
+    exact_rows: bool = False
 
 
 # --------------------------
@@ -298,6 +317,8 @@ def _masked_geometry(
 def reverse_neighbor_slots(
     padded_neighbors: torch.Tensor,
     matrix_vectors: torch.Tensor,
+    *,
+    append_padding_column: bool = False,
 ) -> torch.Tensor:
     """Find the flat slot of each neighbor's reverse edge.
 
@@ -314,6 +335,11 @@ def reverse_neighbor_slots(
     matrix_vectors : torch.Tensor, shape (N, K, 3)
         Neighbor-minus-central vectors, zero on padded slots. Only their
         values are used.
+    append_padding_column : bool, optional
+        Append one padded candidate column so the partner search never
+        reduces over an empty dimension. Exact adaptive sizing sets it because
+        its ``K`` is data dependent and may be zero, so the ``K == 0`` early
+        return cannot be decided while tracing. The result is the same.
 
     Returns
     -------
@@ -329,15 +355,21 @@ def reverse_neighbor_slots(
     # rebuild time. Remap it after adaptive selection.
     num_atoms, max_neighbors = padded_neighbors.shape
     device = padded_neighbors.device
-    if max_neighbors == 0:
+    if not append_padding_column and max_neighbors == 0:
         return torch.empty(0, dtype=torch.int32, device=device)
 
     # Identify candidate edges that point back to the central atom.
     is_padding = padded_neighbors >= num_atoms
     rows = torch.where(is_padding, torch.zeros_like(padded_neighbors), padded_neighbors)
     flat_rows = rows.flatten()  # [N*K], one row index per neighbor slot.
-    candidates = padded_neighbors.index_select(0, flat_rows).view(
-        num_atoms, max_neighbors, max_neighbors
+    # The optional padding column uses atom index N, which never matches.
+    candidate_neighbors, candidate_vectors = padded_neighbors, matrix_vectors
+    if append_padding_column:
+        candidate_neighbors = torch.nn.functional.pad(padded_neighbors, (0, 1), value=num_atoms)
+        candidate_vectors = torch.nn.functional.pad(matrix_vectors, (0, 0, 0, 1))
+    width = candidate_neighbors.shape[1]
+    candidates = candidate_neighbors.index_select(0, flat_rows).view(
+        num_atoms, max_neighbors, width
     )
     atoms = torch.arange(num_atoms, dtype=padded_neighbors.dtype, device=device)
     is_reverse_candidate = candidates == atoms[:, None, None]
@@ -346,12 +378,12 @@ def reverse_neighbor_slots(
     # Compare one component at a time to avoid an [N, K, K, 3] tensor.
     # Inductor can fuse the [N, K, K] comparison into the reduction.
     mismatch = torch.zeros(
-        num_atoms, max_neighbors, max_neighbors, dtype=matrix_vectors.dtype, device=device
+        num_atoms, max_neighbors, width, dtype=matrix_vectors.dtype, device=device
     )
     for component in range(3):
         values = matrix_vectors[..., component]
-        candidate_values = values.index_select(0, flat_rows).view_as(mismatch)
-        mismatch += (candidate_values + values[..., None]).square()
+        candidate_values = candidate_vectors[..., component].index_select(0, flat_rows)
+        mismatch += (candidate_values.view_as(mismatch) + values[..., None]).square()
     mismatch = mismatch.masked_fill(~is_reverse_candidate, float("inf"))
     best_mismatch, partner_slots = mismatch.min(dim=-1)
     unpaired = is_padding | ~(best_mismatch <= _PAIR_MISMATCH_TOLERANCE)
@@ -461,6 +493,7 @@ def prepare_neighbor_data(
     cutoff: float | torch.Tensor,
     cutoff_width: float,
     cutoff_function: Literal["bump", "cosine"],
+    append_padding_column: bool = False,
 ) -> _PreparedNeighbors:
     """Build the masks, geometry, and biases shared by all PET layers.
 
@@ -479,7 +512,7 @@ def prepare_neighbor_data(
         Optional cached norms of ``matrix_vectors``.
     cutoff : float or torch.Tensor
         Cutoff radius in Angstrom: a scalar, a per-slot ``[N, K]`` tensor
-        such as the pair cutoffs from :func:`select_adaptive_neighbors`, or a
+        such as the pair cutoffs from :func:`select_adaptive_neighbors_capped`, or a
         per-atom ``[N]`` tensor such as its atomic cutoffs. Per-atom cutoffs
         ``r_i`` give each paired slot ``i -> j`` the pair cutoff
         ``(r_i + r_j) / 2``; unpaired slots are weighted out anyway.
@@ -487,6 +520,9 @@ def prepare_neighbor_data(
         Width of the switching region in Angstrom.
     cutoff_function : {"bump", "cosine"}
         Switching function.
+    append_padding_column : bool, optional
+        Passed to :func:`reverse_neighbor_slots`; set when ``K`` is data
+        dependent (exact adaptive sizing).
 
     Returns
     -------
@@ -497,7 +533,9 @@ def prepare_neighbor_data(
     vectors, distances = _masked_geometry(valid, matrix_vectors, matrix_distances)
     # reverse_index has shape (N * K,). Entry i * K + k gives the flat index
     # of the reverse partner for slot (i, k).
-    reverse_index = reverse_neighbor_slots(padded_neighbors, vectors.detach())
+    reverse_index = reverse_neighbor_slots(
+        padded_neighbors, vectors.detach(), append_padding_column=append_padding_column
+    )
     # A slot without a reverse partner maps to itself. It is weighted out like
     # padding, so no message ever crosses an unmatched pair.
     own_slots = torch.arange(
@@ -534,9 +572,13 @@ def prepare_neighbor_data(
 
 
 def pack_neighbor_data(
-    neighbors: _PreparedNeighbors, num_neighbors: torch.Tensor, num_rows: int
+    neighbors: _PreparedNeighbors,
+    num_neighbors: torch.Tensor,
+    num_rows: int | torch.SymInt,
+    *,
+    exact_rows: bool = False,
 ) -> _PackedNeighbors:
-    """Pack the real neighbor slots of every atom into ``num_rows`` edge rows.
+    """Pack neighbor slots into ``num_rows`` edge rows and build the attention layout.
 
     Parameters
     ----------
@@ -546,8 +588,12 @@ def pack_neighbor_data(
         Valid-prefix length of each row.
     num_rows : int
         Number of edge rows ``E``. Must be at least ``num_neighbors.sum()``;
-        :func:`select_adaptive_neighbors` enforces this with its ``num_rows``
+        :func:`select_adaptive_neighbors_capped` enforces this with its ``num_rows``
         budget, and ``N * K`` always suffices.
+    exact_rows : bool, optional
+        Whether ``num_rows`` is the exact, data-dependent edge count from
+        :func:`select_adaptive_neighbors`. Recorded on the attention
+        layout.
 
     Returns
     -------
@@ -575,12 +621,14 @@ def pack_neighbor_data(
     reverse_slots = neighbors.reverse_index.long().index_select(0, flat_slots)
     atoms = torch.arange(num_atoms, device=device)
     width = max_neighbors + 1
+    unpack_indices = torch.cat(
+        (atoms[:, None], torch.where(valid, num_atoms + edge_rows, atoms[:, None])), dim=1
+    )
     tokens = _AttentionLayout(
         attention_bias=neighbors.attention_bias,
-        unpack_indices=torch.cat(
-            (atoms[:, None], torch.where(valid, num_atoms + edge_rows, atoms[:, None])), dim=1
-        ),
+        unpack_indices=unpack_indices,
         pack_indices=torch.cat((atoms * width, row_atoms * width + row_slots + 1)),
+        exact_rows=exact_rows,
     )
     return _PackedNeighbors(
         neighbor_species=neighbors.neighbor_species.flatten().index_select(0, flat_slots),
@@ -796,7 +844,181 @@ class _AdaptiveNeighbors(NamedTuple):
     atomic_cutoffs: torch.Tensor
 
 
+class _AdaptiveKeep(NamedTuple):
+    """Adaptive cutoffs and the keep mask on the full ``[N, K]`` list.
+
+    Shared by capped and exact selection, so both keep the same edges.
+    """
+
+    padded_neighbors: torch.Tensor
+    vectors: torch.Tensor
+    distances: torch.Tensor
+    pair_cutoffs: torch.Tensor
+    atomic_cutoffs: torch.Tensor
+    keep: torch.Tensor
+
+
+def _adaptive_keep(
+    neighbor_matrix: torch.Tensor,
+    num_neighbors: torch.Tensor,
+    matrix_vectors: torch.Tensor,
+    matrix_distances: torch.Tensor | None,
+    *,
+    method: Literal["solver", "grid"],
+    num_neighbors_adaptive: float,
+    max_cutoff: float,
+    width: float,
+) -> _AdaptiveKeep:
+    """Compute each atom's adaptive cutoff and which slots fall inside their pair cutoff.
+
+    Each atom's cutoff is computed from its full row, since edges in the
+    smoothing region beyond the kept ones still shape it and its gradient.
+    The pair cutoff ``(r_i + r_j) / 2`` is symmetric, so ``i`` keeps ``j``
+    exactly when ``j`` keeps ``i``.
+    """
+    padded_neighbors, safe_neighbors, valid = _valid_slots(neighbor_matrix, num_neighbors)
+    vectors, distances = _masked_geometry(valid, matrix_vectors, matrix_distances)
+    atomic_cutoffs = _ADAPTIVE_CUTOFF_METHODS[method](
+        distances,
+        valid,
+        num_neighbors_adaptive=num_neighbors_adaptive,
+        max_cutoff=max_cutoff,
+        width=width,
+    )
+    pair_cutoffs = 0.5 * (atomic_cutoffs[:, None] + atomic_cutoffs[safe_neighbors])
+    return _AdaptiveKeep(
+        padded_neighbors=padded_neighbors,
+        vectors=vectors,
+        distances=distances,
+        pair_cutoffs=pair_cutoffs,
+        atomic_cutoffs=atomic_cutoffs,
+        keep=valid & (distances <= pair_cutoffs),
+    )
+
+
+# A custom op so Dynamo sees two data-dependent sizes (K' and E) without
+# capture_scalar_outputs or capture_dynamic_output_shape_ops, which the shared
+# runners do not set. Its fake kernel allocates them as unbacked symbols, so
+# one compiled graph serves every K' and E. The real kernel reads both sizes
+# back to the host in one copy; that is the only host sync exact sizing adds.
+@torch.library.custom_op("nvalchemi_pet::exact_adaptive_order", mutates_args=())
+def _exact_adaptive_order(keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compact the keep mask to ``[N, K']`` slot indices and ``[E]`` flat slots.
+
+    ``K'`` is the largest kept count, but at least ``_EXACT_MIN_SLOTS`` (2)
+    when the input has that many slots: Inductor tiles a flattened
+    ``[N * K']`` loop onto an ``[N, K']`` reduction only if it can prove
+    ``N * K' > N`` (it fails with ``CantSplit`` otherwise). The extra slots
+    are empty and masked like any other.
+    """
+    kept = keep.sum(dim=1)
+    # The appended zero keeps max() defined for a batch without atoms.
+    largest = torch.nn.functional.pad(kept, (0, 1)).max()
+    sizes = torch.stack((largest, kept.sum())).cpu()
+    largest_kept, num_edges = (int(value) for value in sizes)
+    max_kept = min(max(largest_kept, _EXACT_MIN_SLOTS), keep.shape[1])
+    # A stable sort moves kept slots first and leaves them in input order.
+    gather_slots = torch.argsort((~keep).to(torch.uint8), dim=1, stable=True)[:, :max_kept]
+    flat_slots = torch.nonzero_static(keep.flatten(), size=num_edges).squeeze(1)
+    return gather_slots.contiguous(), flat_slots
+
+
+def _optimization_hint(size: int | torch.SymInt, value: int) -> None:
+    """Hint a data-dependent size for Inductor (constant ``value``; no-op for ints)."""
+    torch._dynamo.override_optimization_hint(size, value)
+
+
+@_exact_adaptive_order.register_fake
+def _exact_adaptive_order_fake(keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Declare ``K'`` and ``E`` as data-dependent sizes.
+
+    The optimization hints are set here, not by the caller: they live only in
+    the current trace's shape environment, and this function runs again
+    whenever a traced graph is retraced (e.g. a predictor's FX graph compiled
+    by ``torch.compile``). Without them Inductor sizes kernels for its large
+    default fallback, which can exceed the CUDA grid limit.
+    """
+    ctx = torch.library.get_ctx()
+    num_atoms = keep.shape[0]
+    # No ``max=K`` bound: predictors trace K as a symbol, and bounds must be static.
+    # K' >= min(2, K); a symbolic K is already at least 2.
+    width = keep.shape[1]
+    minimum = min(width, _EXACT_MIN_SLOTS) if isinstance(width, int) else _EXACT_MIN_SLOTS
+    max_kept = ctx.new_dynamic_size(min=minimum)
+    _optimization_hint(max_kept, _EXACT_TOKENS_HINT - 1)
+    num_edges = ctx.new_dynamic_size()
+    _optimization_hint(num_edges, _EXACT_EDGES_HINT)
+    return (
+        keep.new_empty((num_atoms, max_kept), dtype=torch.long),
+        keep.new_empty((num_edges,), dtype=torch.long),
+    )
+
+
 def select_adaptive_neighbors(
+    neighbor_matrix: torch.Tensor,
+    num_neighbors: torch.Tensor,
+    matrix_vectors: torch.Tensor,
+    matrix_distances: torch.Tensor | None,
+    *,
+    method: Literal["solver", "grid"],
+    num_neighbors_adaptive: float,
+    max_cutoff: float,
+    width: float,
+) -> tuple[_AdaptiveNeighbors, int | torch.SymInt]:
+    """Keep every edge inside the adaptive pair cutoffs, in data-dependent shapes.
+
+    Parameters
+    ----------
+    neighbor_matrix, num_neighbors, matrix_vectors, matrix_distances
+        As for :func:`select_adaptive_neighbors_capped`.
+    method, num_neighbors_adaptive, max_cutoff, width
+        As for :func:`select_adaptive_neighbors_capped`.
+
+    Returns
+    -------
+    neighbors : _AdaptiveNeighbors
+        The kept edges as a valid prefix of each row, in input order, with
+        width ``K'`` equal to the largest kept count (at least ``min(2, K)``). ``overflow`` is all
+        false.
+    num_rows : int or torch.SymInt
+        Total kept edges ``E``, the exact ``num_rows`` for
+        :func:`pack_neighbor_data`. Under ``torch.compile`` both ``K'`` and
+        ``E`` are unbacked symbols, so changing counts reuse one graph.
+
+    Notes
+    -----
+    The keep mask is the one :func:`select_adaptive_neighbors_capped` uses, so the
+    two keep the same edges whenever the capped limits do not bind. Sizing
+    reads ``K'`` and ``E`` back to the host once per call (see
+    ``nvalchemi_pet::exact_adaptive_order``). Geometry and cutoffs are gathered
+    from the differentiable full-list tensors, as in capped selection. ``K'``
+    is at least ``min(2, K)``, with empty, masked slots when fewer edges are
+    kept. Pass ``append_padding_column=True`` to :func:`prepare_neighbor_data`.
+    """
+    padded_neighbors, vectors, distances, pair_cutoffs, atomic_cutoffs, keep = _adaptive_keep(
+        neighbor_matrix,
+        num_neighbors,
+        matrix_vectors,
+        matrix_distances,
+        method=method,
+        num_neighbors_adaptive=num_neighbors_adaptive,
+        max_cutoff=max_cutoff,
+        width=width,
+    )
+    gather_slots, flat_slots = torch.ops.nvalchemi_pet.exact_adaptive_order(keep)
+    selected = _AdaptiveNeighbors(
+        neighbor_matrix=padded_neighbors.gather(1, gather_slots),
+        num_neighbors=keep.sum(dim=1, dtype=torch.int32),
+        matrix_vectors=vectors.gather(1, gather_slots[..., None].expand(-1, -1, 3)),
+        matrix_distances=distances.gather(1, gather_slots),
+        pair_cutoffs=pair_cutoffs.gather(1, gather_slots),
+        overflow=torch.zeros(keep.shape[0], dtype=torch.bool, device=keep.device),
+        atomic_cutoffs=atomic_cutoffs,
+    )
+    return selected, flat_slots.shape[0]
+
+
+def select_adaptive_neighbors_capped(
     neighbor_matrix: torch.Tensor,
     num_neighbors: torch.Tensor,
     matrix_vectors: torch.Tensor,
@@ -859,24 +1081,23 @@ def select_adaptive_neighbors(
     partners then have no reverse slot, and :func:`prepare_neighbor_data`
     weights them out.
     """
-    padded_neighbors, safe_neighbors, valid = _valid_slots(neighbor_matrix, num_neighbors)
-    vectors, distances = _masked_geometry(valid, matrix_vectors, matrix_distances)
-    atomic_cutoffs = _ADAPTIVE_CUTOFF_METHODS[method](
-        distances,
-        valid,
+    padded_neighbors, vectors, distances, pair_cutoffs, atomic_cutoffs, keep = _adaptive_keep(
+        neighbor_matrix,
+        num_neighbors,
+        matrix_vectors,
+        matrix_distances,
+        method=method,
         num_neighbors_adaptive=num_neighbors_adaptive,
         max_cutoff=max_cutoff,
         width=width,
     )
-    pair_cutoffs = 0.5 * (atomic_cutoffs[:, None] + atomic_cutoffs[safe_neighbors])
-    keep = valid & (distances <= pair_cutoffs)
     kept = keep.sum(dim=1, dtype=torch.int32)
 
     capacity = min(capacity, neighbor_matrix.shape[1])
     # Kept slots sort first, deepest inside the cutoff first; dropped slots
     # sort last, so each row of the result is a valid prefix.
     rank = torch.where(keep, distances - pair_cutoffs, torch.full_like(distances, float("inf")))
-    order = torch.topk(rank, capacity, dim=1, largest=False).indices
+    gather_slots = torch.topk(rank, capacity, dim=1, largest=False).indices
     num_kept = kept.clamp_max(capacity)
     if num_rows is not None:
         # Atoms take rows in order; once the shared rows run out, later atoms
@@ -884,11 +1105,11 @@ def select_adaptive_neighbors(
         starts = torch.cumsum(num_kept, dim=0, dtype=torch.long) - num_kept
         num_kept = torch.minimum(num_kept, (num_rows - starts).clamp_min(0).to(num_kept.dtype))
     return _AdaptiveNeighbors(
-        neighbor_matrix=padded_neighbors.gather(1, order),
+        neighbor_matrix=padded_neighbors.gather(1, gather_slots),
         num_neighbors=num_kept,
-        matrix_vectors=vectors.gather(1, order[..., None].expand(-1, -1, 3)),
-        matrix_distances=distances.gather(1, order),
-        pair_cutoffs=pair_cutoffs.gather(1, order),
+        matrix_vectors=vectors.gather(1, gather_slots[..., None].expand(-1, -1, 3)),
+        matrix_distances=distances.gather(1, gather_slots),
+        pair_cutoffs=pair_cutoffs.gather(1, gather_slots),
         overflow=kept > num_kept,
         atomic_cutoffs=atomic_cutoffs,
     )

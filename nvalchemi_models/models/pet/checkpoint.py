@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt
 
 from nvalchemi_models.models.pet.config import PETConfig
@@ -32,6 +34,12 @@ class PETConstruction(BaseModel):
         Kept edges per atom, on average over a batch, after adaptive cutoffs.
         ``None`` (the default) picks a size from
         ``config.num_neighbors_adaptive``. Also an inference setting.
+    adaptive_sizing : {"exact", "capped"}
+        How adaptive neighbor tensors are sized (see
+        :class:`~nvalchemi_models.models.pet.model.PETModel`). ``"exact"`` (the default)
+        sizes ``K'`` and the packed edges per call and ignores the two limits
+        above; ``"capped"`` uses them. An inference setting, stored so every
+        rebuild (checkpoints, folding) keeps it.
 
     Notes
     -----
@@ -46,3 +54,4 @@ class PETConstruction(BaseModel):
     rotational_average_order: NonNegativeInt | None = None
     max_adaptive_neighbors: PositiveInt | None = None
     adaptive_edge_budget: PositiveInt | None = None
+    adaptive_sizing: Literal["exact", "capped"] = "exact"

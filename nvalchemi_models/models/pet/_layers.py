@@ -71,6 +71,25 @@ def _selected_operation(
     return operation_table.get(operation_path, canonical)
 
 
+class _RMSNorm(nn.RMSNorm):
+    """``nn.RMSNorm`` that computes the formula from plain ops in training.
+
+    On CUDA, ``nn.RMSNorm`` runs a fused kernel whose double-backward formula
+    takes concrete sizes, so tracing a training step (forces in the loss) with
+    exact adaptive sizing's data-dependent ``N + E`` rows fails. Inference
+    keeps the kernel; ``torch.compile`` lowers it to this same formula.
+    """
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        if not self.training:
+            return super().forward(features)
+        eps = torch.finfo(features.dtype).eps if self.eps is None else self.eps
+        dims = tuple(range(-len(self.normalized_shape), 0))
+        scale = torch.rsqrt(features.square().mean(dim=dims, keepdim=True) + eps)
+        normalized = features * scale
+        return normalized if self.weight is None else normalized * self.weight
+
+
 def make_norm(kind: Literal["rms_norm", "layer_norm"], width: int) -> nn.Module:
     """Build the transformer normalization layer.
 
@@ -87,7 +106,7 @@ def make_norm(kind: Literal["rms_norm", "layer_norm"], width: int) -> nn.Module:
         ``RMSNorm`` (weight only) or ``LayerNorm`` (weight and bias).
     """
     if kind == "rms_norm":
-        return nn.RMSNorm(width)
+        return _RMSNorm(width)
     return nn.LayerNorm(width)
 
 
@@ -115,9 +134,9 @@ def attention_core(
     scale : float
         Logit scale, ``1 / (sqrt(head_dim) * temperature)``.
     double_backward : bool
-        Whether the result must support a second derivative (training on
-        forces). Selects the explicit softmax path to support double backward
-        regardless of the SDPA backend.
+        Selects the explicit softmax path instead of SDPA: for a second
+        derivative (training on forces), and for exact adaptive sizing, whose
+        data-dependent token count the CUDA SDPA backward cannot compile.
 
     Returns
     -------
@@ -264,8 +283,11 @@ class PETAttention(nn.Module):
         query, key, value = qkv.transpose(1, 3).unbind(dim=2)
 
         core = _selected_operation(operation_table, operation_path, attention_core)
+        # Exact sizing makes K' data dependent. The explicit softmax compiles
+        # for any K'; the CUDA SDPA efficient-attention backward does not.
+        explicit = double_backward or (layout.exact_rows and core is attention_core)
         attended = core(
-            query, key, value, layout.attention_bias, self.scale, double_backward=double_backward
+            query, key, value, layout.attention_bias, self.scale, double_backward=explicit
         )
 
         attended = attended.transpose(1, 2).flatten(-2).flatten(0, 1)
@@ -370,8 +392,10 @@ class PETTransformerLayer(nn.Module):
         """
         num_atoms = node.shape[0]
         center_contraction = self.center_contraction
-        tokens = torch.cat(
-            (node if center_contraction is None else center_contraction(node), edges), dim=0
+        tokens = _concat_rows(
+            node if center_contraction is None else center_contraction(node),
+            edges,
+            exact_rows=layout.exact_rows,
         )
         attention_path = None if operation_path is None else f"{operation_path}.attention"
         pre_ln = self.transformer_type == "pre_ln"
@@ -459,6 +483,23 @@ class PETTransformer(nn.Module):
                 ),
             )
         return node, edges
+
+
+def _concat_rows(
+    head: torch.Tensor, tail: torch.Tensor, *, exact_rows: bool = False
+) -> torch.Tensor:
+    """``torch.cat((head, tail))`` along rows.
+
+    With ``exact_rows`` under ``torch.compile``, ``tail`` has a data-dependent
+    row count. Inductor may allocate the concatenation buffer while computing
+    ``head``, before the operation that computes ``tail``'s row count has run.
+    The generated wrapper then reads the count before it's assigned, raising
+    ``UnboundLocalError``. Adding the two zero-padded inputs gives the same
+    result as ``cat`` and defers output allocation until both inputs exist.
+    """
+    if exact_rows and torch.compiler.is_compiling():
+        return F.pad(head, (0, 0, 0, tail.shape[0])) + F.pad(tail, (0, 0, head.shape[0], 0))
+    return torch.cat((head, tail), dim=0)
 
 
 class PETGNNLayer(nn.Module):

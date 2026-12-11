@@ -200,7 +200,9 @@ class TestPETModel:
             torch.testing.assert_close(gradient, torch.zeros_like(vectors))
             return result
 
-        torch.testing.assert_close(evaluate(0), evaluate(1))
+        # FP32 rounding: the extra slot is a masked attention key that still
+        # changes the reduction order (outputs are float64).
+        torch.testing.assert_close(evaluate(0), evaluate(1), rtol=1e-5, atol=1e-6)
 
     def test_neural_state_is_float32(self, model):
         assert all(p.dtype == torch.float32 for p in model.parameters())
@@ -293,12 +295,20 @@ class TestPETModel:
         torch.testing.assert_close(native_forces, reference_forces, rtol=1e-5, atol=1e-5 * scale)
 
     @pytest.mark.parametrize("method", ["solver", "grid"])
-    @pytest.mark.parametrize("max_adaptive_neighbors", [None, 1000])
-    def test_matches_reference_pet_with_adaptive_cutoffs(self, method, max_adaptive_neighbors):
+    @pytest.mark.parametrize(
+        ("max_adaptive_neighbors", "adaptive_sizing"),
+        [(None, "capped"), (1000, "capped"), (2, "exact")],
+    )
+    def test_matches_reference_pet_with_adaptive_cutoffs(
+        self, method, max_adaptive_neighbors, adaptive_sizing
+    ):
         # The default keeps only the edges inside the adaptive cutoffs; 1000
-        # keeps every slot of the full neighbor list.
+        # keeps every slot of the full neighbor list. Exact sizing ignores its
+        # K' of 2, which would overflow when capped.
         native_energy, reference_energy, native_forces, reference_forces = _compare_to_reference(
-            adaptive=method, max_adaptive_neighbors=max_adaptive_neighbors
+            adaptive=method,
+            max_adaptive_neighbors=max_adaptive_neighbors,
+            adaptive_sizing=adaptive_sizing,
         )
         scale = reference_forces.abs().max()
         torch.testing.assert_close(
@@ -308,8 +318,10 @@ class TestPETModel:
 
     def test_adaptive_overflow_is_flagged_per_system(self):
         torch.manual_seed(0)
-        small = PETModel(_adaptive_config(), max_adaptive_neighbors=4, device="cpu").eval()
-        ample = PETModel(_adaptive_config(), device="cpu").eval()
+        small = PETModel(
+            _adaptive_config(), max_adaptive_neighbors=4, adaptive_sizing="capped", device="cpu"
+        ).eval()
+        ample = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cpu").eval()
         ample.load_state_dict(small.state_dict())
         positions, cell, atomic_numbers = _adaptive_structure()
         inputs = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
@@ -325,15 +337,15 @@ class TestPETModel:
         config = _adaptive_config()
         positions, cell, atomic_numbers = _adaptive_structure()
         inputs = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
-        counts = PETModel(config, max_adaptive_neighbors=4, device="cpu").adaptive_neighbor_counts(
-            inputs
-        )
+        counts = PETModel(
+            config, max_adaptive_neighbors=4, adaptive_sizing="capped", device="cpu"
+        ).adaptive_neighbor_counts(inputs)
         assert counts.shape == atomic_numbers.shape
         most, total = int(counts.max()), int(counts.sum())
         assert most > 4
 
         def overflows(**limits):
-            sized = PETModel(config, device="cpu", **limits).eval()
+            sized = PETModel(config, adaptive_sizing="capped", device="cpu", **limits).eval()
             return sized(inputs)["neighbor_overflow"].tolist() == [True]
 
         assert not overflows(max_adaptive_neighbors=most)
@@ -369,11 +381,18 @@ class TestPETModel:
         )
         dense = _periodic_inputs(*_adaptive_structure(), cutoff=4.5)
         batch = _concatenate_systems(sparse, dense)
-        ample = PETModel(config, adaptive_edge_budget=1000, device="cpu").eval()
+        ample = PETModel(
+            config, adaptive_edge_budget=1000, adaptive_sizing="capped", device="cpu"
+        ).eval()
         counts = ample.adaptive_neighbor_counts(batch)
         assert counts[:3].tolist() == [1, 0, 1]
         num_atoms, total = counts.numel(), int(counts.sum())
-        tight = PETModel(config, adaptive_edge_budget=(total - 1) // num_atoms, device="cpu")
+        tight = PETModel(
+            config,
+            adaptive_edge_budget=(total - 1) // num_atoms,
+            adaptive_sizing="capped",
+            device="cpu",
+        )
         tight.load_state_dict(ample.state_dict())
 
         expected, truncated = ample(batch), tight.eval()(batch)
@@ -427,7 +446,7 @@ class TestPETModel:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_predictor_sizes_adaptive_limits_from_example(self):
         torch.manual_seed(0)
-        model = PETModel(_adaptive_config(), device="cuda").eval()
+        model = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cuda").eval()
         positions, cell, atomic_numbers = _adaptive_structure()
         raw = {
             key: value.cuda()
@@ -468,7 +487,9 @@ class TestPETModel:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_predictor_overflow_is_flagged_and_raises_on_request(self):
         torch.manual_seed(0)
-        model = PETModel(_adaptive_config(), max_adaptive_neighbors=2, device="cuda").eval()
+        model = PETModel(
+            _adaptive_config(), max_adaptive_neighbors=2, adaptive_sizing="capped", device="cuda"
+        ).eval()
         positions, cell, atomic_numbers = _adaptive_structure()
         raw = {
             key: value.cuda()
@@ -483,7 +504,7 @@ class TestPETModel:
         flagged = model.make_predictor(raw, PotentialRequest(("energy", "neighbor_overflow")))
         assert flagged(raw)["neighbor_overflow"].tolist() == [True]
 
-        ample = PETModel(_adaptive_config(), device="cuda").eval()
+        ample = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cuda").eval()
         for outputs in (("energy",), ("energy", "neighbor_overflow")):
             fine = ample.make_predictor(raw, PotentialRequest(outputs), raise_on_overflow=True)
             assert set(fine(raw)) == set(outputs)
@@ -507,10 +528,12 @@ class TestPETModel:
             ).items()
         }
         request = PotentialRequest(("energy", "forces"))
-        small = PETModel(_adaptive_config(), max_adaptive_neighbors=2, device="cuda").train()
+        small = PETModel(
+            _adaptive_config(), max_adaptive_neighbors=2, adaptive_sizing="capped", device="cuda"
+        ).train()
         with pytest.raises(RuntimeError, match="max_adaptive_neighbors=2"):
             small.make_training_runner(raw, request)(raw)
-        ample = PETModel(_adaptive_config(), device="cuda").train()
+        ample = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cuda").train()
         outputs = ample.make_training_runner(raw, request)(raw)
         assert set(outputs) == {"energy", "forces"}
         assert outputs["energy"].requires_grad
@@ -525,14 +548,20 @@ class TestPETModel:
         positions, cell, atomic_numbers = _adaptive_structure()
         inputs = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
         validated = PETModel(
-            config, max_adaptive_neighbors=4, device="cpu", validate_inputs=True
+            config,
+            max_adaptive_neighbors=4,
+            adaptive_sizing="capped",
+            device="cpu",
+            validate_inputs=True,
         ).eval()
         with pytest.raises(
             ValueError,
             match=r"max_adaptive_neighbors=4 or adaptive_edge_budget=\d+ in systems \[0\]",
         ):
             validated(inputs)
-        ample = PETModel(config, device="cpu", validate_inputs=True).eval()
+        ample = PETModel(
+            config, adaptive_sizing="capped", device="cpu", validate_inputs=True
+        ).eval()
         assert ample(inputs)["neighbor_overflow"].tolist() == [False]
 
     @pytest.mark.slow
@@ -647,7 +676,10 @@ def _adaptive_structure() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
 
 def _compare_to_reference(
-    *, adaptive: str | None = None, max_adaptive_neighbors: int | None = None
+    *,
+    adaptive: str | None = None,
+    max_adaptive_neighbors: int | None = None,
+    adaptive_sizing: str = "capped",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate the reference PET and the native model with the same weights.
 
@@ -685,7 +717,12 @@ def _compare_to_reference(
     with torch.no_grad():
         for parameter in reference.parameters():
             parameter.normal_(0.0, 0.1)  # avoid near-zero default outputs
-    native = PETModel(config, max_adaptive_neighbors=max_adaptive_neighbors, device="cpu").eval()
+    native = PETModel(
+        config,
+        max_adaptive_neighbors=max_adaptive_neighbors,
+        adaptive_sizing=adaptive_sizing,
+        device="cpu",
+    ).eval()
     state = {}
     for key, value in reference.state_dict().items():
         native_key = _reference_to_native_key(key)
@@ -722,3 +759,237 @@ def _compare_to_reference(
     native_energy = outputs["energy"].sum()
     (native_forces,) = torch.autograd.grad(-native_energy, native_positions)
     return native_energy, reference_energy, native_forces, reference_forces
+
+
+def _energy_and_forces(model: PETModel, inputs: dict[str, torch.Tensor]):
+    """Return per-system energies, the input-vector gradient, and the overflow flag."""
+    vectors = inputs["matrix_vectors"].detach().clone().requires_grad_(True)
+    outputs = model({**inputs, "matrix_vectors": vectors})
+    (gradient,) = torch.autograd.grad(outputs["energy"].sum(), vectors)
+    return outputs["energy"].detach(), gradient, outputs["neighbor_overflow"]
+
+
+class TestExactAdaptiveSizing:
+    @staticmethod
+    def _models(**limits) -> tuple[PETModel, PETModel]:
+        torch.manual_seed(0)
+        config = _adaptive_config()
+        ample = PETModel(
+            config,
+            max_adaptive_neighbors=1000,
+            adaptive_edge_budget=1000,
+            adaptive_sizing="capped",
+            device="cpu",
+        )
+        exact = PETModel(
+            config,
+            adaptive_sizing="exact",
+            device="cpu",
+            **limits,
+        )
+        exact.load_state_dict(ample.state_dict())
+        return ample.eval(), exact.eval()
+
+    @pytest.mark.parametrize(
+        "limits",
+        [{}, {"max_adaptive_neighbors": 2}, {"adaptive_edge_budget": 1}],
+        ids=["default", "per-atom-cap", "edge-budget"],
+    )
+    def test_matches_ample_capped_and_ignores_limits(self, limits):
+        ample, exact = self._models(**limits)
+        positions, cell, atomic_numbers = _adaptive_structure()
+        inputs = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
+        if limits:
+            # The same limits overflow with capped sizing.
+            config = _adaptive_config()
+            capped = PETModel(config, adaptive_sizing="capped", device="cpu", **limits).eval()
+            assert capped(inputs)["neighbor_overflow"].tolist() == [True]
+        expected = _energy_and_forces(ample, inputs)
+        energy, gradient, overflow = _energy_and_forces(exact, inputs)
+        torch.testing.assert_close(energy, expected[0])
+        torch.testing.assert_close(gradient, expected[1], rtol=1e-5, atol=1e-6)
+        assert overflow.tolist() == [False]
+
+    def test_mixed_batch_matches_separate_systems(self):
+        ample, exact = self._models()
+        positions, cell, atomic_numbers = _adaptive_structure()
+        dense = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
+        sparse = _periodic_inputs(positions, 1.4 * cell, atomic_numbers, cutoff=4.5)
+        water = _water_inputs()
+        batch = _concatenate_systems(dense, sparse, water)
+        energy, gradient, overflow = _energy_and_forces(exact, batch)
+        assert overflow.tolist() == [False, False, False]
+        expected = _energy_and_forces(ample, batch)
+        # FP32 rounding: padded attention slots change the reduction order.
+        torch.testing.assert_close(energy, expected[0], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(gradient, expected[1], rtol=1e-5, atol=1e-6)
+        offset = 0
+        for system, system_energy in zip((dense, sparse, water), energy):
+            alone, alone_gradient, _ = _energy_and_forces(exact, system)
+            torch.testing.assert_close(system_energy, alone[0], rtol=1e-6, atol=1e-6)
+            rows = slice(offset, offset + system["neighbor_matrix"].shape[0])
+            width = system["neighbor_matrix"].shape[1]
+            torch.testing.assert_close(gradient[rows, :width], alone_gradient, rtol=1e-5, atol=1e-6)
+            offset += system["neighbor_matrix"].shape[0]
+
+    def test_no_retained_edges(self):
+        _, exact = self._models()
+        inputs = _water_inputs()
+        isolated = {**inputs, "num_neighbors": torch.zeros_like(inputs["num_neighbors"])}
+        energy, gradient, overflow = _energy_and_forces(exact, isolated)
+        assert bool(torch.isfinite(energy).all())
+        assert bool((gradient == 0).all())
+        assert overflow.tolist() == [False]
+        prepared, num_neighbors, num_rows, _ = exact._prepare_neighbors(
+            isolated, exact.species_lookup(isolated["atomic_numbers"])
+        )
+        # Two empty, masked slots remain (K' >= 2).
+        assert num_rows == 0 and prepared.cutoff_factors.shape == (3, 2)
+
+    def test_option_is_validated_and_serialized(self, tmp_path):
+        config = _adaptive_config()
+        assert PETModel(config, device="cpu").adaptive_sizing == "exact"  # the default
+        # Without adaptive cutoffs there is nothing to size.
+        plain = PETModel(PETConfig(atomic_numbers=ATOMIC_NUMBERS), device="cpu")
+        assert plain.adaptive_sizing == "exact" and not plain._exact_sizing
+        with pytest.raises(ValueError, match="rotational_average_order"):
+            PETModel(config, rotational_average_order=0, device="cpu")
+        PETModel(config, adaptive_sizing="capped", rotational_average_order=0, device="cpu")
+        with pytest.raises(ValueError, match="'exact' or 'capped'"):
+            PETModel(config, adaptive_sizing="tight", device="cpu")
+
+        capped = PETModel(config, adaptive_edge_budget=30, adaptive_sizing="capped", device="cpu")
+        assert capped.export_construction().adaptive_sizing == "capped"
+        exact = PETModel.from_construction(
+            capped.export_construction().model_copy(update={"adaptive_sizing": "exact"}),
+            device="cpu",
+        )
+        exact.load_state_dict(capped.state_dict())
+        assert exact.adaptive_sizing == "exact"
+        rebuilt = PETModel.from_construction(exact.export_construction(), device="cpu")
+        assert rebuilt.adaptive_sizing == "exact"
+
+        path = tmp_path / "pet.safetensors"
+        capped.save_checkpoint(path)
+        assert PETModel.from_checkpoint(path, device="cpu").adaptive_sizing == "capped"
+        exact.save_checkpoint(path)
+        restored = PETModel.from_checkpoint(path, device="cpu")
+        assert restored.adaptive_sizing == "exact"
+        for key, value in capped.state_dict().items():
+            assert torch.equal(restored.state_dict()[key], value)
+
+    def test_runtime_specialization_keeps_sizing(self):
+        # prepare_execution(..., mode="optimized") rebuilds the model from its
+        # construction record with only device and validate_inputs.
+        from nvalchemi_models.execution import _specialize_native_model
+
+        config = _adaptive_config()
+        for sizing in ("exact", "capped"):
+            model = PETModel(config, adaptive_sizing=sizing, device="cpu")
+            assert _specialize_native_model(model).adaptive_sizing == sizing
+
+    def test_inference_folding_keeps_exact_sizing(self):
+        from nvalchemi_models.models.pet._folding import apply_inference_folding
+
+        ample, exact = self._models(max_adaptive_neighbors=2)
+        folded = apply_inference_folding(exact)
+        assert folded.adaptive_sizing == "exact"
+        positions, cell, atomic_numbers = _adaptive_structure()
+        inputs = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
+        expected = _energy_and_forces(ample, inputs)
+        energy, gradient, overflow = _energy_and_forces(folded, inputs)
+        torch.testing.assert_close(energy, expected[0])
+        torch.testing.assert_close(gradient, expected[1], rtol=1e-4, atol=1e-5)
+        assert overflow.tolist() == [False]
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "cpu",
+            # SDPA's CUDA efficient-attention backward would fail to compile here.
+            pytest.param(
+                "cuda",
+                marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+            ),
+        ],
+    )
+    def test_one_compiled_graph_for_changing_counts(self, device):
+        ample, exact = self._models()
+        ample, exact = ample.to(device), exact.to(device)
+        positions, cell, atomic_numbers = _adaptive_structure()
+        base = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
+        generator = torch.Generator().manual_seed(1)
+        frames = [base]
+        # Same [N, K]: rattled, compressed, and truncated candidate lists.
+        for scale in (1.0, 0.85, 1.2):
+            noise = 0.15 * torch.randn(base["matrix_vectors"].shape, generator=generator)
+            valid = torch.arange(base["neighbor_matrix"].shape[1]) < base["num_neighbors"][:, None]
+            vectors = torch.where(valid[..., None], scale * base["matrix_vectors"] + noise, 0.0)
+            frames.append({**base, "matrix_vectors": vectors})
+        frames.append({**base, "num_neighbors": base["num_neighbors"] // 3})
+        frames.append({**base, "num_neighbors": torch.zeros_like(base["num_neighbors"])})
+        frames = [{key: value.to(device) for key, value in frame.items()} for frame in frames]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(exact, fullgraph=True)
+        sizes = set()
+        for index, frame in enumerate(frames):
+            with torch._dynamo.config.patch(error_on_recompile=index > 0):
+                energy, gradient, overflow = _energy_and_forces(compiled, frame)
+            expected = _energy_and_forces(ample, frame)
+            torch.testing.assert_close(energy, expected[0], rtol=1e-6, atol=1e-6)
+            torch.testing.assert_close(gradient, expected[1], rtol=1e-4, atol=1e-5)
+            assert overflow.tolist() == [False]
+            prepared, _, num_rows, _ = exact._prepare_neighbors(
+                frame, exact.species_lookup(frame["atomic_numbers"])
+            )
+            sizes.add((prepared.cutoff_factors.shape[1], num_rows))
+        assert len(sizes) >= 4
+        assert (2, 0) in sizes
+
+    @pytest.mark.slow
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_predictor_skips_sizing_and_overflow_checks(self):
+        torch.manual_seed(0)
+        positions, cell, atomic_numbers = _adaptive_structure()
+        raw = {
+            key: value.cuda()
+            for key, value in _raw_periodic_batch(
+                positions, cell, atomic_numbers, cutoff=4.5
+            ).items()
+        }
+        ample = PETModel(
+            _adaptive_config(),
+            max_adaptive_neighbors=1000,
+            adaptive_sizing="capped",
+            device="cuda",
+        ).eval()
+        # The exact default ignores the cap and compiles with data-dependent K' and E.
+        exact = PETModel(_adaptive_config(), max_adaptive_neighbors=2, device="cuda").eval()
+        exact.load_state_dict(ample.state_dict())
+        request = PotentialRequest(("energy", "forces"))
+        expected = ample.make_predictor(raw, request)(raw)
+        for compile_derivatives in (False, True):
+            predictor = exact.make_predictor(
+                raw, request, compile_derivatives=compile_derivatives, raise_on_overflow=True
+            )
+            assert predictor.adaptive_limits is None
+            assert not isinstance(predictor, _OverflowCheckedRunner)
+            outputs = predictor(raw)
+            assert set(outputs) == {"energy", "forces"}
+            torch.testing.assert_close(outputs["energy"], expected["energy"])
+            torch.testing.assert_close(outputs["forces"], expected["forces"], rtol=1e-4, atol=1e-5)
+        flagged = exact.make_predictor(raw, PotentialRequest(("energy", "neighbor_overflow")))
+        assert flagged(raw)["neighbor_overflow"].tolist() == [False]
+        # Training traces the double backward through data-dependent K' and E
+        # (on CUDA the fused RMSNorm's double backward needs concrete sizes).
+        trainable = exact.train()
+        runner = trainable.make_training_runner(raw, request)
+        assert not isinstance(runner, _OverflowCheckedRunner)
+        outputs = runner(raw)
+        torch.testing.assert_close(outputs["energy"], expected["energy"])
+        torch.testing.assert_close(outputs["forces"], expected["forces"], rtol=1e-4, atol=1e-5)
+        outputs["forces"].square().sum().backward()
+        gradients = [p.grad for p in trainable.parameters() if p.grad is not None]
+        assert gradients and all(bool(torch.isfinite(g).all()) for g in gradients)
