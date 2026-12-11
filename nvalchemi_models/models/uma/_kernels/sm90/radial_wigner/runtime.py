@@ -240,7 +240,11 @@ class _Runtime:
                             options="--enable-tvm-ffi",
                         )
                         self._forward[fkey] = compiled
-            scales = tuple(t for t in (row_scale, source_row_scale) if t is not None)
+            # CuTe keeps optional Python argument slots, including a leading None.
+            if source_row_scale is not None:
+                scales = (row_scale, source_row_scale)
+            else:
+                scales = () if row_scale is None else (row_scale,)
             compiled(*arguments, n_sm, *scales)
 
     def _partition_kernels(

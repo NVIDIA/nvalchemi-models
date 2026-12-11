@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import inspect
+import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -451,3 +453,104 @@ def test_empty_sm90_runtime_skips_native_launches(monkeypatch):
     runtime.run_backward_out(
         None, None, None, source, None, None, None, None, None, None, edges, None, None, None, None
     )
+
+
+@pytest.mark.parametrize("nodes", [3, 1821], ids=["small", "permuted"])
+@pytest.mark.parametrize(
+    ("emit_row_scale", "scale_source"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["neither", "output-only", "source-only", "both"],
+)
+def test_sm90_runtime_preserves_optional_scale_argument_slots(
+    monkeypatch, nodes, emit_row_scale, scale_source
+):
+    from nvalchemi_models.models.uma._kernels.sm90 import radial_wigner as native
+    from nvalchemi_models.models.uma._kernels.sm90.radial_wigner import runtime
+
+    launcher = runtime._Runtime()
+    monkeypatch.setattr(launcher, "_key", lambda _: (0, (9, 0)))
+    monkeypatch.setattr(launcher, "_sm_count", lambda _: 132)
+    monkeypatch.setattr(launcher, "_dyn", lambda tensor, *_: tensor)
+    monkeypatch.setattr(launcher, "_stat", lambda tensor: tensor)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    fake_stream = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "cutlass.runtime",
+        SimpleNamespace(make_fake_stream=lambda **_: fake_stream),
+    )
+    leaf = SimpleNamespace(
+        cute=SimpleNamespace(compile=object()),
+        cutlass=SimpleNamespace(Int32=int),
+        RadialWignerFused=lambda use_perm, **flags: (use_perm, flags),
+    )
+    monkeypatch.setattr(native, "forward", leaf, raising=False)
+    monkeypatch.setattr(native, "forward_small", leaf, raising=False)
+    monkeypatch.setattr(
+        native, "split", SimpleNamespace(MAX_BUCKETS=8, SPLIT_CHUNK=256), raising=False
+    )
+    # The larger node fixture selects two buckets. Keep its split launches
+    # inert so both forward schedules exercise the real host argument assembly.
+    launcher._split[(0, (9, 0), 2, True)] = (
+        lambda *args: None,
+        None,
+        lambda *args: None,
+    )
+    compiles, launches = [], []
+
+    def compile_kernel(_compiler, operation, *args, **kwargs):
+        compiles.append(operation)
+        assert operation == (
+            nodes == 1821,
+            {"emit_row_scale": emit_row_scale, "scale_source": scale_source},
+        )
+        assert args[-2] == 132
+        assert args[-1] is fake_stream
+        assert kwargs["mRowScale"] is row_scale
+        assert kwargs["mSourceScale"] is source_row_scale
+
+        # Match the optional argument names/order of both CuTe entry points;
+        # TVM-FFI supplies the current stream outside the positional arguments.
+        def launch(
+            _source,
+            _big,
+            _small,
+            _bias,
+            _x,
+            _edges,
+            _wigner,
+            _perm,
+            _m0,
+            _m1,
+            _m2,
+            n_sm,
+            mRowScale=None,
+            mSourceScale=None,
+        ):
+            assert n_sm == 132
+            launches.append((mRowScale, mSourceScale))
+
+        return launch
+
+    monkeypatch.setattr(runtime, "compile_kernel", compile_kernel)
+    arguments = (
+        torch.empty(2, 128),
+        torch.empty(1536, 128),
+        torch.empty(1536, 128),
+        torch.empty(1536),
+        torch.empty(nodes, 9, 128),
+        torch.zeros(2, 2, dtype=torch.int32),
+        torch.empty(2, 35),
+        *(torch.empty(2, width) for width in (768, 1024, 512)),
+    )
+    expected = []
+    for invocation in range(2):
+        row_scale = torch.full((2,), float(invocation + 1)) if emit_row_scale else None
+        source_row_scale = torch.full((2,), float(invocation + 10)) if scale_source else None
+        expected.append((row_scale, source_row_scale))
+        launcher.run_forward(*arguments, row_scale=row_scale, source_row_scale=source_row_scale)
+    assert len(compiles) == 1
+    assert len(launches) == 2
+    for actual, wanted in zip(launches, expected, strict=True):
+        assert actual[0] is wanted[0]
+        assert actual[1] is wanted[1]

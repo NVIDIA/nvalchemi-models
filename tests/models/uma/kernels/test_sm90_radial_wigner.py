@@ -130,6 +130,52 @@ def test_grouped_radial_pack_matches_reference_and_preserves_accumulator(radial_
         torch.testing.assert_close(result.cpu(), reference.float(), atol=5e-5, rtol=0)
 
 
+@pytest.mark.parametrize("nodes", [3, 2049])
+@pytest.mark.parametrize("emit_row_scale", [False, True])
+@pytest.mark.parametrize("scale_source", [False, True])
+def test_forward_optional_scale_slots(radial_pack, nodes, emit_row_scale, scale_source):
+    from nvalchemi_models.models.uma._kernels.sm90.radial_wigner import runtime
+
+    weight, bias, plan = radial_pack
+    rows = 65
+    generator = torch.Generator(device="cuda").manual_seed(20261211)
+    source = torch.randn(rows, 128, device="cuda", generator=generator) * 0.1
+    x = torch.randn(nodes, 9, 128, device="cuda", generator=generator) * 0.1
+    wigner = torch.randn(rows, 35, device="cuda", generator=generator) * 0.1
+    edge = torch.arange(rows, dtype=torch.int32, device="cuda")
+    edges = torch.stack(((edge * 17) % nodes, (edge * 31 + 1) % nodes))
+    expected = _reference(
+        source.cpu().double(),
+        x.cpu().double(),
+        wigner.cpu().double(),
+        edges.cpu().long(),
+        weight.cpu().double(),
+        bias.cpu().double(),
+    )
+    for _ in range(2):
+        # Fresh storage also checks that a cached launch uses this call's metadata.
+        output_scale = torch.full((rows,), float("nan"), device="cuda") if emit_row_scale else None
+        input_scale = _row_scale(source).clone() if scale_source else None
+        actual = tuple(torch.empty(rows, width, device="cuda") for width in (768, 1024, 512))
+        runtime.run_forward_out(
+            source,
+            plan.forward_big,
+            plan.forward_small,
+            plan.bias,
+            x,
+            edges,
+            wigner,
+            *actual,
+            row_scale=output_scale,
+            source_row_scale=input_scale,
+        )
+        for result, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result.cpu(), reference.float(), atol=5e-5, rtol=0)
+        if output_scale is not None:
+            assert torch.isfinite(output_scale).all()
+            assert (output_scale > 0).all()
+
+
 @pytest.mark.parametrize("mutated", ["weight", "bias", "packed"])
 def test_grouped_radial_source_and_pack_mutations_are_rejected(mutated):
     weight = torch.zeros(1536, 128, device="cuda")
