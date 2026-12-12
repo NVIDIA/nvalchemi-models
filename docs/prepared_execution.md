@@ -17,8 +17,10 @@ live = prepare_execution(model, mode="canonical", state="live")
 specialized = prepare_execution(model, mode="canonical", state="specialized")
 ```
 
-Only `mode="canonical"` is currently supported. Preparation takes no example
-input mapping. Geometry preparation and input variants are separate concerns.
+Canonical execution is the default. Optimized execution is opt-in and requires
+specialized state and a supported model and GPU. Preparation takes no example
+input mapping. Pass a representative raw batch to `make_predictor` to bind an
+optimized execution.
 
 ## Prepare a UMA calculation
 
@@ -79,6 +81,31 @@ Calling `live(inputs)` or `specialized(inputs)` directly returns direct model
 outputs. It does not construct geometry or resolve forces. Passing an execution
 to a predictor supplies those shared operations. For AIMNet2, prepare inputs with
 `matrix_geometry` instead of `coo_geometry`.
+
+## Use optimized UMA execution
+
+Use an eligible float32 UMA checkpoint on a CUDA GPU with compute capability
+8.0 or 9.0. Set the model to evaluation mode and use float32 matmul precision
+`"highest"`. To try the optimized route, use `model`, `batch` and `request`
+from the example above.
+
+```python
+optimized = prepare_execution(model, mode="optimized", state="specialized")
+predict_optimized = make_predictor(optimized, batch, request)
+optimized_outputs = predict_optimized(batch)
+```
+
+An optimized UMA predictor binds the elemental ratios, charge, spin and task
+for each system in the example batch, in batch order. With the default
+`validate_inputs=False`, preserve these values when reusing the binding, even
+for an unmerged checkpoint. Changes with the same system count can reuse
+weights prepared for the previous values.
+
+For an unmerged checkpoint, load or construct the model with
+`validate_inputs=True` to check these values and rebind automatically for
+compatible changes. Build a new predictor if you change whether charge or spin
+is supplied. For a merged checkpoint, every system must match the checkpoint's
+stored composition and conditioning. See [UMA model families](model_families.md#uma).
 
 ## State ownership and updates
 

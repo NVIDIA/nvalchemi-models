@@ -10,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
+import nvalchemi_models.inputs as input_api
 from nvalchemi_models.inputs import prepare_inputs
 from nvalchemi_models.specs import ConditioningSpec, ModelSpec, RepresentationSpec, TensorSpec
 
@@ -52,6 +54,74 @@ def test_native_inputs_reuse_tensors_and_preserve_mapping_and_raw_geometry():
     assert result["positions"] is positions
     assert result == batch
     assert "q" not in prepare_inputs(_model(), {})
+
+
+class _RejectScalarReads(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten._local_scalar_dense.default:
+            raise AssertionError("trusted normalization read tensor values on the host")
+        return func(*args, **(kwargs or {}))
+
+
+def test_graph_index_normalization_reuses_native_and_trusts_valid_wide_storage():
+    native = torch.tensor([0, 3], dtype=torch.int32)
+    original = native.long()
+    with _RejectScalarReads():
+        assert input_api.normalize_graph_index(native, name="edge_index") is native
+        narrow = input_api.normalize_graph_index(original, name="edge_index")
+    torch.testing.assert_close(narrow, native)
+    assert original.dtype == torch.int64
+    with pytest.raises(TypeError, match="int32 or int64"):
+        input_api.normalize_graph_index(native.float(), name="edge_index")
+
+
+def test_checked_graph_index_normalization_validates_before_narrowing():
+    with pytest.raises(ValueError, match="representable"):
+        input_api.normalize_graph_index(
+            torch.tensor([2**32], dtype=torch.int64), name="edge_index", check_values=True
+        )
+    with pytest.raises(ValueError, match="outside"):
+        input_api.normalize_graph_index(
+            torch.tensor([4], dtype=torch.int32),
+            name="edge_index",
+            check_values=True,
+            min_value=0,
+            max_value=3,
+        )
+
+
+def test_canonical_trusted_index_option_only_skips_declared_graph_index_range():
+    original = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
+    spec = _model().spec
+    model = SimpleNamespace(
+        spec=replace(
+            spec,
+            optional_inputs=spec.optional_inputs | {"edge_index"},
+            tensors={
+                **spec.tensors,
+                "edge_index": TensorSpec(
+                    shape="[2,E]",
+                    native_dtype=torch.int32,
+                    quantity="atom_index",
+                    unit=None,
+                    convertible_dtypes=("int",),
+                ),
+            },
+        ),
+    )
+    with _RejectScalarReads():
+        prepared = prepare_inputs(
+            model, {"edge_index": original}, auto_convert_inputs=True, check_index_values=False
+        )
+    torch.testing.assert_close(prepared["edge_index"], original.int())
+    with pytest.raises(ValueError, match="native dtype"):
+        prepare_inputs(model, {"edge_index": original})
+    with pytest.raises(ValueError, match="representable"):
+        prepare_inputs(model, {"edge_index": original + 2**32}, auto_convert_inputs=True)
+    with pytest.raises(ValueError, match="representable"):
+        prepare_inputs(
+            model, {"q": torch.tensor([2**32])}, auto_convert_inputs=True, check_index_values=False
+        )
 
 
 @pytest.mark.parametrize("convert", [False, True])

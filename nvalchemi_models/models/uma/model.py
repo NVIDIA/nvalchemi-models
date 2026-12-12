@@ -52,7 +52,7 @@ from nvalchemi_models.nn._linear import ExpertMixtureLinear
 from nvalchemi_models.nn._o3.nonlinear import SO3RMSNorm
 from nvalchemi_models.nn._o3.rotation import SO3WignerRotation
 from nvalchemi_models.nn._radial.basis import ShiftedGaussianBasis
-from nvalchemi_models.nn._radial.cutoffs import PolynomialCutoff
+from nvalchemi_models.nn._radial.cutoffs import PolynomialCutoff, polynomial_cutoff
 from nvalchemi_models.nn._so2.layout import DegreeToOrderLayout
 from nvalchemi_models.potentials import PotentialOutputs, PotentialRequest
 from nvalchemi_models.registry import register_model_type
@@ -376,6 +376,7 @@ class _UMABackbone(nn.Module):
         super().__init__()
         self.config = config
         self.dense = dense
+        self._fastf32_backend = None
         channels = config.sphere_channels
         self.mapping = DegreeToOrderLayout(config.lmax, config.mmax)
         self.wigner_rotation = SO3WignerRotation(config.lmax)
@@ -614,7 +615,15 @@ class _UMABackbone(nn.Module):
         if self.dense:
             raise ValueError("a dense UMA model has no MoLE routes to merge")
         system = self.system_embedding(charge.reshape(1), spin_multiplicity.reshape(1), task_index)
-        composition = self.composition_embedding(atomic_numbers).mean(0, keepdim=True)
+        atomic_composition = self.composition_embedding(atomic_numbers)
+        composition = atomic_composition.new_zeros((1, atomic_composition.shape[1]))
+        composition.index_reduce_(
+            0,
+            torch.zeros_like(atomic_numbers, dtype=torch.long),
+            atomic_composition,
+            reduce="mean",
+            include_self=False,
+        )
         return self._route_from_composition(composition, system, training=False)
 
     def forward(
@@ -661,9 +670,26 @@ class _UMABackbone(nn.Module):
         num_nodes = atomic_numbers.shape[0]
         num_graphs = batch_ptr.shape[0] - 1
         atom_counts = batch_ptr[1:] - batch_ptr[:-1]
+        fast_backend = self._fastf32_backend
+        if fast_backend is not None:
+            fast_backend.check_call(
+                atomic_numbers, batch_idx, batch_ptr, charge, spin_multiplicity, task_index
+            )
+            order = torch.argsort(edge_index[1], stable=True)
+            # Own these indices for this invocation and its saved adjoints.
+            edge_index = edge_index.index_select(1, order).contiguous()
+            edge_vectors = edge_vectors.index_select(0, order)
+            edge_distances = edge_distances.index_select(0, order)
+            torch._assert_async(
+                torch.all(
+                    batch_idx.index_select(0, edge_index[0])
+                    == batch_idx.index_select(0, edge_index[1])
+                ),
+                "UMA FastF32 edges must not cross system boundaries",
+            )
 
         system_embedding = self.system_embedding(charge, spin_multiplicity, task_index)
-        if self.dense:
+        if self.dense or fast_backend is not None:
             coefficients = edge_vectors.new_empty((0, 0))
             edge_ptr = torch.zeros((num_graphs + 1,), dtype=torch.int32, device=edge_vectors.device)
         else:
@@ -683,25 +709,53 @@ class _UMABackbone(nn.Module):
                 uma_vectors.shape[0], dtype=uma_vectors.dtype, device=uma_vectors.device
             ) * (2.0 * torch.pi)
         else:
-            gamma = uma_vectors.new_zeros((uma_vectors.shape[0],))
-        wigner_full, wigner_inverse_full = self.wigner_rotation(uma_vectors, gamma)
-        to_m = self.mapping.to_m.to(dtype=wigner_full.dtype)
-        wigner = torch.matmul(to_m.unsqueeze(0), wigner_full)
-        wigner_inverse = torch.matmul(wigner_inverse_full, to_m.mT)
-        envelope = self.envelope(edge_distances).reshape(-1, 1, 1)
-        wigner_inverse_envelope = wigner_inverse * envelope
+            gamma = None
+        if fast_backend is None:
+            envelope = self.envelope(edge_distances)
+            wigner_full, wigner_inverse_full = self.wigner_rotation(uma_vectors, gamma)
+            to_m = self.mapping.to_m.to(dtype=wigner_full.dtype)
+            wigner = torch.matmul(to_m.unsqueeze(0), wigner_full)
+            wigner_inverse = torch.matmul(wigner_inverse_full, to_m.mT)
+            wigner_inverse_envelope = wigner_inverse * envelope.reshape(-1, 1, 1)
+        else:
+            # Preparation validates and guards the equivalent persistent buffers.
+            envelope = polynomial_cutoff(
+                edge_distances,
+                self.envelope.cutoff,
+                float(self.config.cutoff_exponent),
+                factored=True,
+            )
+            compact_wigner, compact_inverse = self.wigner_rotation.compact(
+                uma_vectors, gamma, mmax=self.config.mmax
+            )
+            compact_inverse = compact_inverse * envelope.reshape(-1, 1)
+            wigner = wigner_inverse_envelope = None
 
-        distances = self.distance_expansion(edge_distances)
         source_z = atomic_numbers.index_select(0, edge_index[0])
         target_z = atomic_numbers.index_select(0, edge_index[1])
-        edge_features = torch.cat(
-            (
-                distances,
-                self.source_embedding(source_z),
-                self.target_embedding(target_z),
-            ),
-            dim=-1,
-        )
+        edge_features = None
+        fast_call = None
+        if fast_backend is None:
+            edge_features = torch.cat(
+                (
+                    self.distance_expansion(edge_distances),
+                    self.source_embedding(source_z),
+                    self.target_embedding(target_z),
+                ),
+                dim=-1,
+            )
+        else:
+            fast_call = fast_backend.prepare_call(
+                self,
+                edge_distances,
+                source_z,
+                target_z,
+                compact_wigner,
+                compact_inverse,
+                edge_index,
+                batch_ptr,
+                num_nodes,
+            )
 
         scalar = self.sphere_embedding(atomic_numbers)
         scalar = scalar + system_embedding.index_select(0, batch_idx)
@@ -713,14 +767,17 @@ class _UMABackbone(nn.Module):
             ),
             dim=1,
         )
-        values = self.edge_degree_embedding(
-            values,
-            edge_features,
-            edge_index[1],
-            wigner_inverse_envelope,
-        )
+        if fast_call is None:
+            values = self.edge_degree_embedding(
+                values,
+                edge_features,
+                edge_index[1],
+                wigner_inverse_envelope,
+            )
+        else:
+            values = fast_call.edge_degree(values)
 
-        for block in self.blocks:
+        for block_index, block in enumerate(self.blocks):
             values = block(
                 values,
                 edge_features,
@@ -731,6 +788,8 @@ class _UMABackbone(nn.Module):
                 batch_idx,
                 coefficients,
                 edge_ptr,
+                fastf32_call=fast_call,
+                fastf32_index=block_index,
             )
             scalar = values[:, 0]
             if self.config.charge_balanced_channels:
@@ -744,7 +803,7 @@ class _UMABackbone(nn.Module):
                     (scalar[:, :3] - correction.index_select(0, batch_idx), scalar[:, 3:]), dim=-1
                 )
                 values = torch.cat((balanced_scalar[:, None, :], values[:, 1:]), dim=1)
-        return self.norm(values)
+        return self.norm(values, inverse_power=fast_backend is not None)
 
 
 class UMAModel(NativeModelBase):
@@ -1014,6 +1073,16 @@ class UMAModel(NativeModelBase):
             derivative requirements and no halo support.
         """
         return self._canonical_transforms
+
+    def _prepare_optimized_execution(
+        self, *, example_inputs: Mapping[str, torch.Tensor] | None
+    ) -> nn.Module:
+        """Prepare UMA-owned optimized operations from this captured snapshot."""
+        from nvalchemi_models.models.uma._backends.fastf32.activation import (
+            prepare_optimized_execution,
+        )
+
+        return prepare_optimized_execution(self, example_inputs=example_inputs)
 
     def _validate_model_precision(self) -> None:
         """Require FP32 neural state while retaining intentional FP64 buffers."""
@@ -1510,15 +1579,61 @@ class UMAModel(NativeModelBase):
                 task_index.reshape(1),
             ).reshape(())
         neural_atomic = self.energy_readout(neural_spherical[:, 0], readout_slot)
-        atomic_energy, total_energy = self.energy_head.atomic_and_total_energy(
-            neural_atomic,
-            atomic_numbers,
-            batch_idx,
-            num_graphs,
-            batch_ptr=batch_ptr,
-            task_index=task_index,
-        )
+        if self.energy_readout._fastf32_backend is None:
+            atomic_energy, total_energy = self.energy_head.atomic_and_total_energy(
+                neural_atomic,
+                atomic_numbers,
+                batch_idx,
+                num_graphs,
+                batch_ptr=batch_ptr,
+                task_index=task_index,
+            )
+        else:
+            atomic_energy, total_energy = self._pool_optimized_energy(
+                neural_atomic, atomic_numbers, batch_idx, batch_ptr, task_index
+            )
         return {"energy": total_energy.unsqueeze(-1), "atomic_energies": atomic_energy}
+
+    def _inference_derivative_scale(self, task: int | None = None) -> torch.Tensor | None:
+        """Return the fixed normalizer for the prepared UMA task."""
+        if self.is_merged:
+            task = self.merge_conditioning.task_index
+        if task is None:
+            return None
+        head = self.energy_head
+        if head.scale_layout == "scalar":
+            return head.scale
+        if head.scale_layout == "task":
+            return head.scale[task]
+        raise ValueError("UMA task calibration requires a scalar or task scale")
+
+    def _pool_optimized_energy(self, neural_atomic, atomic_numbers, batch_idx, batch_ptr, task):
+        """Pool neural, bias and reference energies separately before reporting."""
+        head = self.energy_head
+        if head.scale_layout not in {"scalar", "task"}:
+            raise ValueError("UMA task calibration requires a scalar or task scale")
+        num_graphs = batch_ptr.shape[0] - 1
+        scale = head._select(head.scale, head.scale_layout, atomic_numbers, task)
+        total = neural_atomic.new_zeros(num_graphs, dtype=torch.float64)
+        total.index_add_(0, batch_idx, neural_atomic.double())
+        total = total * scale.double()
+        if head.bias is not None:
+            bias = head._select(head.bias, head.bias_layout, atomic_numbers, task)
+            total = total + torch.zeros_like(total).index_add_(
+                0, batch_idx, bias.expand_as(neural_atomic).double()
+            )
+        if head.reference is not None:
+            reference = head._select(head.reference, head.reference_layout, atomic_numbers, task)
+            total = total + torch.zeros_like(total).index_add_(
+                0, batch_idx, reference.expand_as(neural_atomic).double()
+            )
+        atomic = head._calibrated_atomic_energy(neural_atomic, atomic_numbers, task, None)
+        graph_offset = head._graph_offset_values(task, num_graphs)
+        if graph_offset is not None:
+            total = total + graph_offset
+            counts = (batch_ptr[1:] - batch_ptr[:-1]).double().clamp_min(1)
+            atomic = atomic + graph_offset[batch_idx] / counts[batch_idx]
+        return atomic, total
 
     @torch.no_grad()
     def merge_mole(
@@ -1626,14 +1741,20 @@ class UMAModel(NativeModelBase):
                 target_module = dense_modules.get(name)
                 if not isinstance(target_module, nn.Linear):
                     raise RuntimeError(f"merged UMA module {name!r} must be a dense linear layer")
-                merged_linear = source_module.to_linear(coefficients)
-                transformed_parameters[f"{name}.weight"] = merged_linear.weight
+                # Contract the FP32 expert bank in the route-major order used by UMA.
+                transformed_parameters[f"{name}.weight"] = (
+                    torch.einsum(
+                        "eoi,re->roi",
+                        source_module.weight.float(),
+                        coefficients.float().unsqueeze(0),
+                    )
+                    .squeeze(0)
+                    .contiguous()
+                )
                 if (source_module.bias is None) != (target_module.bias is None):
                     raise RuntimeError(f"merged UMA module {name!r} has incompatible bias")
-                if merged_linear.bias is not None:
-                    if target_module.bias is None:
-                        raise RuntimeError(f"merged UMA module {name!r} has incompatible bias")
-                    transformed_parameters[f"{name}.bias"] = merged_linear.bias
+                if source_module.bias is not None:
+                    transformed_parameters[f"{name}.bias"] = source_module.bias
 
             source_parameters = dict(self.named_parameters())
             dense_parameters = dict(dense.named_parameters())

@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+import sympy
 import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -20,12 +21,15 @@ from torch.fx.experimental.symbolic_shapes import (
     ShapeEnv,
     StatelessSymbolicContext,
 )
+from torch.utils._sympy import functions as _sympy_functions
 
 from nvalchemi_models._runtime.compilation_context import capture_derivative_route
-from nvalchemi_models._runtime.compile import create_compiled_runner
+from nvalchemi_models._runtime.compile import _preserve_rng_state, create_compiled_runner
+from nvalchemi_models._runtime.module_guard import _class_attribute
 from nvalchemi_models.execution import (
     DerivativeSupport,
     TransformSupport,
+    _optimized_rng_devices,
     _prepared_executions,
     _state_signature,
     _validate_prepared_operations,
@@ -33,6 +37,87 @@ from nvalchemi_models.execution import (
 )
 
 __all__ = ("compile_calculation",)
+
+# Deliberately bounded: unknown expression types keep the original evaluator.
+# Exact library classes, not a class's self-declared namespace, authorize reuse.
+_SHAPE_EXPRESSION_TYPES = frozenset(
+    [
+        getattr(sympy, name)
+        for name in (
+            "Symbol",
+            "Dummy",
+            "Integer",
+            "Rational",
+            "Float",
+            "Add",
+            "Mul",
+            "Pow",
+            "Mod",
+            "Min",
+            "Max",
+            "Equality",
+            "Unequality",
+            "StrictLessThan",
+            "LessThan",
+            "StrictGreaterThan",
+            "GreaterThan",
+            "And",
+            "Or",
+            "Not",
+            "Xor",
+        )
+    ]
+    + [
+        type(value)
+        for value in (
+            sympy.S.Zero,
+            sympy.S.One,
+            sympy.S.NegativeOne,
+            sympy.S.Half,
+            sympy.true,
+            sympy.false,
+        )
+    ]
+    + [
+        getattr(_sympy_functions, name)
+        for name in (
+            "FloorDiv",
+            "CleanDiv",
+            "ModularIndexing",
+            "PythonMod",
+            "Mod",
+            "Min",
+            "Max",
+            "CeilToInt",
+            "FloorToInt",
+            "CeilDiv",
+            "TruncToInt",
+            "IntTrueDiv",
+            "IsNonOverlappingAndDenseIndicator",
+        )
+        if hasattr(_sympy_functions, name)
+    ]
+)
+_SHAPE_EVALUATORS = {
+    kind: tuple((kind, name, getattr(kind, name)) for name in ("subs", "_subs", "_eval_subs"))
+    for kind in _SHAPE_EXPRESSION_TYPES
+}
+
+
+@dataclass(frozen=True)
+class _SpecializedPlanRunner:
+    """Keep independent pointer-bound plans alive with one compiled variant.
+
+    The owners are deliberately outside the numerical GraphModule. An opaque
+    descriptor may reference registered allocations absent from FX tensor
+    reads; retaining only get_attr tensors would release those allocations.
+    """
+
+    runner: Callable[..., Any]
+    owners: tuple[nn.Module, ...]
+
+    def __call__(self, *args: torch.Tensor) -> Any:
+        return self.runner(*args)
 
 
 @dataclass(frozen=True)
@@ -53,6 +138,256 @@ class _ShapeGuard:
     expression: Any
     bindings: tuple[tuple[Any, str, str, int], ...]
     expected: bool
+    _cache_expression: Any = field(default=None, init=False, compare=False, hash=False, repr=False)
+    _cache_observers: tuple[Any, ...] = field(
+        default=(), init=False, compare=False, hash=False, repr=False
+    )
+    _evaluations: list[Any] = field(
+        default_factory=lambda: [None], init=False, compare=False, hash=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.expression, sympy.Basic):
+            return
+        kinds = frozenset(type(node) for node in sympy.preorder_traversal(self.expression))
+        if not kinds <= _SHAPE_EXPRESSION_TYPES or any(
+            type(symbol) not in (sympy.Symbol, sympy.Dummy) for symbol, _, _, _ in self.bindings
+        ):
+            return
+        observers = tuple(observer for kind in kinds for observer in _SHAPE_EVALUATORS[kind])
+        if all(getattr(kind, name) is original for kind, name, original in observers):
+            object.__setattr__(self, "_cache_expression", self.expression)
+            object.__setattr__(self, "_cache_observers", observers)
+
+
+# Host observation batching has a fixed safety-preflight cost. This measured
+# strategy cutover counts predicates only, never tensor sizes or input values.
+_MIN_PREPARED_SHAPE_GUARDS = 16
+
+
+class _PreparedShapeGuards(tuple):
+    """Variant-owned observation sharing for an entirely trusted guard set.
+
+    Only pure symbolic results survive calls. Metadata is collected lazily in
+    an invocation-local dictionary; custom observers use the ordered reference
+    evaluator instead. No batch/tensor objects enter the prepared plan.
+    """
+
+    def __new__(cls, guards):
+        self = super().__new__(cls, guards)
+        self._plan = None
+        records = []
+        observers = {}
+        names = set()
+        properties = {}
+        locations = {}
+        location_specs = []
+        for guard in self:
+            if (
+                type(guard) is not _ShapeGuard
+                or type(guard.expected) is not bool
+                or guard._cache_expression is None
+                or guard.expression is not guard._cache_expression
+                or type(guard.bindings) is not tuple
+                or type(guard._cache_observers) is not tuple
+                or type(guard._evaluations) is not list
+                or len(guard._evaluations) != 1
+            ):
+                return self
+            bindings = []
+            for binding in guard.bindings:
+                if (
+                    type(binding) is not tuple
+                    or len(binding) != 4
+                    or type(binding[0]) not in (sympy.Symbol, sympy.Dummy)
+                    or type(binding[1]) is not str
+                    or type(binding[2]) is not str
+                    or binding[2] not in ("shape", "stride")
+                    or type(binding[3]) is not int
+                ):
+                    return self
+                symbol, name, kind, axis = binding
+                property_slot = properties.setdefault((name, kind), len(properties))
+                location = name, kind, axis
+                if location not in locations:
+                    locations[location] = len(locations)
+                    location_specs.append((property_slot, axis))
+                bindings.append((symbol, locations[location]))
+                names.add(name)
+            for kind, name, original in guard._cache_observers:
+                observers[kind, name] = original
+            records.append(
+                (
+                    guard,
+                    guard.expression,
+                    guard.bindings,
+                    guard.expected,
+                    guard._cache_observers,
+                    guard._evaluations,
+                    tuple(bindings),
+                    [None],
+                )
+            )
+        # Never bless preexisting user metadata descriptors as a baseline.
+        for name in ("shape", "stride", "__getattribute__"):
+            original = _class_attribute(torch._C.TensorBase, name)
+            if _class_attribute(torch.Tensor, name) is not original:
+                return self
+            observers[torch.Tensor, name] = original
+        for name in ("__torch_function__", "__torch_dispatch__"):
+            observers[torch.Tensor, name] = _class_attribute(torch.Tensor, name)
+        # Resolve every exact (kind, name), including ABSENT entries in every
+        # preceding MRO class. Sharing these raw reads avoids repeated Python
+        # MRO searches while still detecting a new subclass override/descriptor.
+        absent = object()
+        mros = {}
+        namespaces = {}
+        metaclass_names = {}
+        for (kind, name), original in observers.items():
+            if _class_attribute(kind, name) is not original:
+                return self
+            mro = type.__getattribute__(kind, "__mro__")
+            mros[kind] = (mro, type(kind))
+            metaclass_names.setdefault(type(kind), set()).add(name)
+            for base in mro:
+                value = type.__getattribute__(base, "__dict__").get(name, absent)
+                namespaces.setdefault(base, {})[name] = value
+                if value is not absent:
+                    break
+        # Ordinary class getattr also consults its metaclass. Reject custom
+        # lookup hooks/observer slots rather than blessing their current return
+        # value; record ABSENT slots so later descriptors cannot be missed.
+        for meta, names_in_meta in metaclass_names.items():
+            if _class_attribute(meta, "__getattribute__") is not type.__getattribute__:
+                return self
+            mro = type.__getattribute__(meta, "__mro__")
+            mros[meta] = (mro, type(meta))
+            for base in mro:
+                namespace = type.__getattribute__(base, "__dict__")
+                watched = namespaces.setdefault(base, {})
+                for name in ("__getattribute__", "__getattr__", *names_in_meta):
+                    value = namespace.get(name, absent)
+                    if name == "__getattribute__":
+                        if (
+                            value is not absent
+                            and value is not type.__getattribute__
+                            and value is not object.__getattribute__
+                        ):
+                            return self
+                    elif value is not absent:
+                        return self
+                    watched[name] = value
+        self._plan = (
+            tuple(records),
+            tuple(observers.items()),
+            tuple(names),
+            tuple(mros.items()),
+            tuple((kind, tuple(attributes.items())) for kind, attributes in namespaces.items()),
+            absent,
+            tuple(properties),
+            tuple(location_specs),
+        )
+        return self
+
+    def _match(self, batch):
+        """Return None for whole-set fallback, otherwise an ordered match."""
+        if (
+            self._plan is None
+            or type(batch) is not dict
+            or any(type(key) is not str for key in batch)
+        ):
+            return None
+        records, _, names, mros, namespaces, absent, properties, locations = self._plan
+        if any(name not in batch or type(batch[name]) is not torch.Tensor for name in names):
+            return None
+        # Metadata interception can make repeated reads observable or mutate a
+        # later predicate. Missing optional inspection APIs disable grouping.
+        checks = (
+            "_is_torch_function_mode_enabled",
+            "_len_torch_dispatch_stack",
+            "_are_functorch_transforms_active",
+        )
+        try:
+            if any(
+                getattr(torch._C, name, None) is None or getattr(torch._C, name)()
+                for name in checks
+            ):
+                return None
+            pre_dispatch = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)
+            is_included = getattr(torch._C, "_dispatch_tls_is_dispatch_key_included", None)
+            if pre_dispatch is None or is_included is None or is_included(pre_dispatch):
+                return None
+            mode_key = getattr(torch._C, "_TorchDispatchModeKey", None)
+            mode_getter = getattr(torch._C, "_get_dispatch_mode", None)
+            if (
+                mode_key is None
+                or mode_getter is None
+                or any(mode_getter(key) is not None for key in mode_key.__members__.values())
+            ):
+                return None
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
+        for guard, expression, bindings, expected, cached_observers, evaluations, _, _ in records:
+            if (
+                guard.expression is not expression
+                or guard.bindings is not bindings
+                or guard.expected is not expected
+                or guard._cache_expression is not expression
+                or guard._cache_observers is not cached_observers
+                or guard._evaluations is not evaluations
+                or len(evaluations) != 1
+            ):
+                return None
+        for kind, (original_mro, original_meta) in mros:
+            if (
+                type(kind) is not original_meta
+                or type.__getattribute__(kind, "__mro__") is not original_mro
+            ):
+                return None
+        for kind, attributes in namespaces:
+            namespace = type.__getattribute__(kind, "__dict__")
+            for name, original in attributes:
+                if namespace.get(name, absent) is not original:
+                    return None
+        metadata = [None] * len(properties)
+        values = [None] * len(locations)
+        for guard, expression, _, _, _, evaluations, bindings, recent in records:
+            current = []
+            for symbol, location in bindings:
+                if values[location] is None:
+                    property_slot, axis = locations[location]
+                    if metadata[property_slot] is None:
+                        name, kind = properties[property_slot]
+                        tensor = batch[name]
+                        metadata[property_slot] = (
+                            tensor.shape if kind == "shape" else tensor.stride()
+                        )
+                    # Keep metadata errors outside the symbolic try/except and
+                    # first-use ordered, just as in the reference evaluator.
+                    values[location] = int(metadata[property_slot][axis])
+                current.append(values[location])
+            current = tuple(current)
+            try:
+                cached = evaluations[0]
+                previous = recent[0]
+                if previous is not None and previous[0] == current and previous[1] is cached:
+                    observed = cached[1]
+                else:
+                    substitutions = {
+                        symbol: value for (symbol, _), value in zip(bindings, current, strict=True)
+                    }
+                    key = tuple(substitutions.items())
+                    if cached is not None and cached[0] == key:
+                        observed = cached[1]
+                    else:
+                        observed = bool(expression.subs(substitutions))
+                        evaluations[0] = (key, observed)
+                    recent[0] = (current, evaluations[0])
+            except (AttributeError, TypeError, ValueError):
+                return False
+            if observed != guard.expected:
+                return False
+        return True
 
 
 def _attribute(root: nn.Module, target: str) -> Any:
@@ -159,6 +494,14 @@ def _validate_prepared_associations(calculation: nn.Module) -> tuple[Any, ...]:
     prepared = _prepared_executions(calculation)
     _validate_prepared_operations(prepared)
     for execution in prepared:
+        if (
+            execution._report.mode == "optimized"
+            and execution._report.numerical_policy == "unbound"
+        ):
+            raise ValueError(
+                "unbound optimized execution does not support external composition; "
+                "use make_predictor to bind and run it"
+            )
         execution._validate_current_state()
         canonical = execution._canonical_model
         if id(canonical) not in registered:
@@ -214,6 +557,60 @@ def _state_names_and_values(
     return tuple(names), tuple(values), indices
 
 
+def _replay_state_signature(
+    module: nn.Module, frozen_modules: frozenset[int]
+) -> tuple[Any, ...] | None:
+    """Observe caller-owned state without entering fixed optimized owners.
+
+    Container modes, direct registered state and child registration identities
+    remain live contracts, including for mixed calculations. Private optimized
+    descendants are intentionally opaque during replay; full diagnostic and
+    variant-setup audits still use the ordinary complete signature.
+    """
+    if id(module) in frozen_modules:
+        return (id(module),)
+    # Arbitrary caller-owned enumeration overrides retain their original full
+    # metadata contract. This rare fallback does not invoke family plan/version
+    # audits. Overrides inside fixed private owners are intentionally ignored.
+    if any(
+        getattr(getattr(module, name), "__func__", None) is not getattr(nn.Module, name)
+        for name in ("named_modules", "named_parameters", "named_buffers")
+    ):
+        return None
+    children = []
+    for name, child in module._modules.items():
+        if child is not None:
+            signature = _replay_state_signature(child, frozen_modules)
+            if signature is None:
+                return None
+            children.append((name, signature))
+    state = tuple(
+        (
+            kind,
+            name,
+            (
+                id(value),
+                value.untyped_storage()._cdata if value.layout == torch.strided else None,
+            ),
+            value.device,
+            value.dtype,
+            value.layout,
+            tuple(value.shape),
+            tuple(value.stride()) if value.layout == torch.strided else None,
+            (value.untyped_storage().nbytes(), value.storage_offset())
+            if value.layout == torch.strided
+            else None,
+            value.requires_grad,
+        )
+        for kind, values in (
+            ("parameter", module.named_parameters(recurse=False, remove_duplicate=False)),
+            ("buffer", module.named_buffers(recurse=False, remove_duplicate=False)),
+        )
+        for name, value in values
+    )
+    return id(module), module.training, state, tuple(children)
+
+
 def _registered_state_identity(module: nn.Module) -> tuple[tuple[str, str, int], ...]:
     """Record every parameter and buffer registration without deduplicating aliases."""
     return tuple(
@@ -247,22 +644,25 @@ def _same_storage(left: torch.Tensor, right: torch.Tensor) -> bool:
 
 
 def _validate_input_aliases(
-    batch: Mapping[str, torch.Tensor], state_owners: tuple[nn.Module, ...]
+    batch: Mapping[str, torch.Tensor],
+    state_owners: tuple[nn.Module, ...] = (),
+    *,
+    state_storage: frozenset[tuple[Any, ...] | None] | None = None,
 ) -> None:
     """Reject distinct inputs sharing storage and inputs aliasing registered state."""
-    state_storage = {
-        _storage_identity(tensor)
-        for owner in state_owners
-        for tensor in _state_names_and_values(owner)[1]
-    }
-    state_storage.discard(None)
+    if state_storage is None:
+        state_storage = frozenset(
+            _storage_identity(tensor)
+            for owner in state_owners
+            for tensor in _state_names_and_values(owner)[1]
+        )
     inputs: dict[tuple[Any, ...], str] = {}
     seen: set[int] = set()
     for name, value in sorted(batch.items()):
         if id(value) in seen:
             continue
         storage = _storage_identity(value)
-        if storage in state_storage:
+        if storage is not None and storage in state_storage:
             raise ValueError(f"input {name!r} shares storage with registered model state")
         if storage is not None:
             if storage in inputs:
@@ -394,7 +794,7 @@ def _check_unregistered_tensor_aliases(calculation: nn.Module) -> None:
 
 
 def _lift_state(graph: GraphModule, trace_module: nn.Module) -> tuple[GraphModule, tuple[int, ...]]:
-    """Replace traced registered-state attributes with live graph arguments.
+    """Lift live state while retaining independently prepared specialized packs.
 
     Parameters
     ----------
@@ -418,10 +818,24 @@ def _lift_state(graph: GraphModule, trace_module: nn.Module) -> tuple[GraphModul
 
     Notes
     -----
-    Traced attributes no longer used after lifting are removed so compiled
-    variants do not retain private tensor copies.
+    Optimized specialized owners may prepare pointer-bound device plans on the
+    private trace copy. Their source weights, packs, guards and schedules must
+    stay together: substituting original tensors would invalidate the copied
+    plan's pointer metadata. Retain those tensors as frozen graph constants.
+    Ordinary/canonical/live state is lifted unchanged, and unused attributes
+    from lifted state are removed. Mutations of either form remain forbidden
+    by the graph write audit; runtime still validates the original execution.
     """
     _, state, state_indices = _state_names_and_values(trace_module)
+    specialized_ids = {
+        id(tensor)
+        for execution in _prepared_executions(trace_module)
+        if execution._report.mode == "optimized" and execution.report.state == "specialized"
+        for tensor in (
+            *execution._call_model.parameters(),
+            *execution._call_model.buffers(),
+        )
+    }
     used: list[int] = []
     placeholder_by_index: dict[int, Node] = {}
     graph_nodes = list(graph.graph.nodes)
@@ -438,6 +852,10 @@ def _lift_state(graph: GraphModule, trace_module: nn.Module) -> tuple[GraphModul
             continue
         value = _attribute(graph, str(node.target))
         index = state_indices.get(id(value))
+        if id(value) in specialized_ids:
+            if value.requires_grad:
+                raise ValueError("optimized specialized compiler state must be frozen")
+            continue
         if index is None:
             aliases = (
                 [
@@ -659,7 +1077,22 @@ def _shape_guards(
                 "compiled calculation produced a shape guard that cannot be evaluated"
             ) from error
         result.append(_ShapeGuard(guard.expr, tuple(bindings), expected))
-    return tuple(result)
+    guards = tuple(result)
+    if len(guards) < _MIN_PREPARED_SHAPE_GUARDS:
+        return guards
+    prepared = _PreparedShapeGuards(guards)
+    if prepared._plan is None:
+        return guards
+    # Without observations shared by different guards there is no work for
+    # grouping to remove. This is structural, not a size/cost threshold.
+    seen = set()
+    for guard in guards:
+        observations = {("metadata", name, kind) for _, name, kind, _ in guard.bindings}
+        observations.update(("evaluator", kind, name) for kind, name, _ in guard._cache_observers)
+        if seen.intersection(observations):
+            return prepared
+        seen.update(observations)
+    return guards
 
 
 def _shape_guards_match(guards: tuple[_ShapeGuard, ...], batch: Mapping[str, torch.Tensor]) -> bool:
@@ -677,6 +1110,10 @@ def _shape_guards_match(guards: tuple[_ShapeGuard, ...], batch: Mapping[str, tor
     bool
         Whether every bound predicate retains its traced truth value.
     """
+    if type(guards) is _PreparedShapeGuards:
+        matched = guards._match(batch)
+        if matched is not None:
+            return matched
     for guard in guards:
         substitutions = {
             symbol: int(
@@ -685,7 +1122,24 @@ def _shape_guards_match(guards: tuple[_ShapeGuard, ...], batch: Mapping[str, tor
             for symbol, name, property_name, axis in guard.bindings
         }
         try:
-            observed = bool(guard.expression.subs(substitutions))
+            cacheable = (
+                guard._cache_expression is not None
+                and guard.expression is guard._cache_expression
+                and all(
+                    getattr(kind, name) is original
+                    for kind, name, original in guard._cache_observers
+                )
+            )
+            key = tuple(substitutions.items())
+            cached = guard._evaluations[0] if cacheable else None
+            if cached is not None and cached[0] == key:
+                observed = cached[1]
+            else:
+                observed = bool(guard.expression.subs(substitutions))
+                if cacheable:
+                    # One immutable entry bounds memory and publishes the key
+                    # and result together. Every binding was reread above.
+                    guard._evaluations[0] = (key, observed)
         except (AttributeError, TypeError, ValueError):
             return False
         if observed != guard.expected:
@@ -785,9 +1239,11 @@ def _trace_variant(
     arguments before backend compilation. Prepared call targets and their
     operation bindings are copied through the same memo, isolating specialized
     snapshots during tracing while keeping bound operations attached to the
-    copied target. Registered copied state is lifted into inputs. Hidden specialized
-    tensors used by caller-authored calculations remain independent frozen graph
-    constants; unused copied state is not retained.
+    copied target. Live registered state is lifted into inputs. Optimized
+    specialized state remains independent frozen graph constants; its owners
+    are retained by the variant so opaque pointer-bound allocations stay live.
+    New variants trace isolated copies rather than sharing state with an
+    already compiled variant or with the original preparation.
     """
     keys = tuple(sorted(example_batch))
     _validate_batch(example_batch)
@@ -892,7 +1348,18 @@ def _trace_variant(
     )
     for execution in prepared_executions:
         execution._validate_current_state()
-    runner = create_compiled_runner(graph, fullgraph=requested_fullgraph or requires_fullgraph)
+    specialized_owners = tuple(
+        execution._call_model
+        for execution in trace_executions
+        if execution._report.mode == "optimized" and execution.report.state == "specialized"
+    )
+    runner = create_compiled_runner(
+        graph,
+        fullgraph=requested_fullgraph or requires_fullgraph,
+        **({"preserve_setup_rng": True} if specialized_owners else {}),
+    )
+    if specialized_owners:
+        runner = _SpecializedPlanRunner(runner, specialized_owners)
     return runner, keys, state_inputs, derivative_route, shape_guards
 
 
@@ -1009,6 +1476,40 @@ def compile_calculation(
         if execution.report.state == "specialized"
     )
     expected_signature = _state_signature(calculation)
+    optimized_executions = tuple(
+        execution
+        for execution, _ in specialized_signatures
+        if execution._report.mode == "optimized"
+    )
+    frozen_modules = frozenset(
+        id(module)
+        for execution in optimized_executions
+        for module in execution._call_model.modules()
+    )
+    replay_signature = (
+        _replay_state_signature(calculation, frozen_modules) if frozen_modules else None
+    )
+    _, state_values, _ = _state_names_and_values(calculation)
+    # Frozen owners are sealed at setup, so retain their allocation identities
+    # without rereading every private tensor on replay. The remaining raw live
+    # tensors retain identity under the replay metadata guard; read their
+    # current allocation pointers without applying custom attribute getters.
+    alias_values = {
+        id(tensor): tensor for owner in state_owners for tensor in _state_names_and_values(owner)[1]
+    }
+    frozen_tensor_ids = {
+        id(tensor)
+        for execution in optimized_executions
+        for tensor in _state_names_and_values(execution._call_model)[1]
+    }
+    frozen_storage = frozenset(
+        _storage_identity(tensor)
+        for identity, tensor in alias_values.items()
+        if identity in frozen_tensor_ids
+    )
+    live_alias_values = tuple(
+        tensor for identity, tensor in alias_values.items() if identity not in frozen_tensor_ids
+    )
     runners: dict[
         tuple[Any, ...],
         list[tuple[Callable[..., Any], tuple[str, ...], tuple[int, ...], tuple[_ShapeGuard, ...]]],
@@ -1018,9 +1519,22 @@ def compile_calculation(
         batch: Mapping[str, torch.Tensor],
     ) -> tuple[Callable[..., Any], tuple[str, ...], tuple[int, ...], tuple[_ShapeGuard, ...]]:
         """Trace and compile one variant from the supplied tensor batch."""
-        runner, keys, state_inputs, _, shape_guards = _trace_variant(
-            calculation, batch, participants, fullgraph
-        )
+        optimized = optimized_executions
+        if optimized:
+            devices = set(_optimized_rng_devices(calculation))
+            for execution in optimized:
+                devices.update(_optimized_rng_devices(execution._call_model))
+            devices.update(value.device.index for value in batch.values() if value.is_cuda)
+            # Tracing a new shape variant may clone and prepare device plans.
+            # This setup must not consume the caller's numerical RNG stream.
+            with _preserve_rng_state(devices=sorted(devices), always_restore=True):
+                runner, keys, state_inputs, _, shape_guards = _trace_variant(
+                    calculation, batch, participants, fullgraph
+                )
+        else:
+            runner, keys, state_inputs, _, shape_guards = _trace_variant(
+                calculation, batch, participants, fullgraph
+            )
         return runner, keys, state_inputs, shape_guards
 
     initial_key = _variant_key(example_batch)
@@ -1032,21 +1546,51 @@ def compile_calculation(
         raise RuntimeError("specialized prepared execution state changed while compiling")
     runners[initial_key] = [initial_variant]
 
+    def validate_state() -> None:
+        """Explicitly audit the complete calculation and its prepared owners."""
+        if _state_signature(calculation) != expected_signature:
+            raise RuntimeError(
+                "calculation state, module structure or mode changed; rebuild the compiler"
+            )
+        for execution in prepared_executions:
+            execution.validate_state()
+
     def run(batch: Mapping[str, torch.Tensor]) -> Any:
         """Validate, select or build a matching variant, and replay live state."""
         if not isinstance(batch, Mapping):
             raise TypeError("compiled calculation input must be a tensor mapping")
         _validate_batch(batch)
-        if _state_signature(calculation) != expected_signature:
+        current_replay_signature = (
+            _replay_state_signature(calculation, frozen_modules) if frozen_modules else None
+        )
+        metadata_matches = (
+            current_replay_signature == replay_signature
+            if current_replay_signature is not None and replay_signature is not None
+            else _state_signature(calculation) == expected_signature
+        )
+        if not metadata_matches:
             raise RuntimeError(
                 "calculation state, module structure or mode changed; rebuild the compiler"
             )
-        if any(
-            _state_signature(execution._call_model) != signature
-            for execution, signature in specialized_signatures
-        ):
-            raise RuntimeError("specialized prepared execution state changed; rebuild the compiler")
-        _validate_input_aliases(batch, state_owners)
+        for execution, signature in specialized_signatures:
+            if execution._report.mode == "optimized":
+                # Context restrictions remain live even though immutable state
+                # audits are confined to setup and explicit diagnostics.
+                execution._validate_call_state()
+            elif _state_signature(execution._call_model) != signature:
+                raise RuntimeError(
+                    "specialized prepared execution state changed; rebuild the compiler"
+                )
+        if current_replay_signature is not None and replay_signature is not None:
+            _validate_input_aliases(
+                batch,
+                state_storage=frozen_storage
+                | frozenset(_storage_identity(tensor) for tensor in live_alias_values),
+            )
+        else:
+            # Nonstandard enumeration may have names unrelated to attribute
+            # paths; retain its original traversal-based compatibility checks.
+            _validate_input_aliases(batch, state_owners)
         key = _variant_key(batch)
         variants = runners.setdefault(key, [])
         variant = next(
@@ -1062,7 +1606,18 @@ def compile_calculation(
         if set(batch) != set(keys):
             raise ValueError("compiled calculation input keys differ from the selected variant")
         values = tuple(batch[name] for name in keys)
-        _, live_state, _ = _state_names_and_values(calculation)
-        return runner(*values, *(live_state[index] for index in state_inputs))
+        if not state_inputs:
+            # Specialized optimized variants retain their private state constants.
+            return runner(*values)
+        if current_replay_signature is not None and replay_signature is not None:
+            # Replay guards preserve identity, so cached raw tensors stay live.
+            # Attribute getters may already have transformed them in the graph.
+            live_values = tuple(state_values[index] for index in state_inputs)
+        else:
+            # Custom enumeration names need not be attribute paths.
+            _, live_state, _ = _state_names_and_values(calculation)
+            live_values = tuple(live_state[index] for index in state_inputs)
+        return runner(*values, *live_values)
 
+    run.validate_state = validate_state
     return run

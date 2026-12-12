@@ -1543,7 +1543,9 @@ def test_default_specialized_execution_preserves_canonical_ownership_and_public_
         "state",
         "derivatives",
         "transforms",
+        "selected_implementations",
     }
+    assert execution.report.selected_implementations == ()
     assert model.weight is parameter is optimizer.param_groups[0]["params"][0]
     assert model.default_offset is buffer
     assert model.weight.requires_grad

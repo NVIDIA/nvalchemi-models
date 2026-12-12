@@ -205,9 +205,8 @@ class EdgeDegreeEmbedding(nn.Module):
         ``K = sum(2 * min(l, mmax) + 1 for l in range(lmax + 1))`` is the
         retained coefficient count after azimuthal truncation.
         """
-        radial = self.rad_func(edge_features).reshape(
-            edge_features.shape[0], self.lmax + 1, self.sphere_channels
-        )
+        radial_output = self.rad_func(edge_features)
+        radial = radial_output.reshape(edge_features.shape[0], self.lmax + 1, self.sphere_channels)
         # Only azimuthal-order m=0 coefficients are present at initialization.
         rotated = torch.bmm(wigner_inverse_envelope[:, :, : self.lmax + 1], radial).to(
             node_features.dtype
@@ -406,7 +405,8 @@ class SO2Convolution(nn.Module):
         if self.rad_func is not None:
             if edge_features is None:
                 raise ValueError("edge_features are required when the SO(2) layer has a radial MLP")
-            radial_by_m = self.rad_func(edge_features).split(self.edge_split_sizes, dim=1)
+            radial_output = self.rad_func(edge_features)
+            radial_by_m = radial_output.split(self.edge_split_sizes, dim=1)
         else:
             radial_by_m = None
 
@@ -672,6 +672,9 @@ class SpectralBlock(nn.Module):
         batch: torch.Tensor,
         coefficients: torch.Tensor,
         batch_ptr: torch.Tensor,
+        *,
+        fastf32_call=None,
+        fastf32_index: int = 0,
     ) -> torch.Tensor:
         """Apply the two normalized residual message-passing sublayers.
 
@@ -709,20 +712,25 @@ class SpectralBlock(nn.Module):
         retained coefficient count after azimuthal truncation.
         """
         residual = values
-        normalized = self.norm_1(values)
+        inverse_power = fastf32_call is not None
+        normalized = self.norm_1(values, inverse_power=inverse_power)
         scalar = normalized[:, :1] + system_embedding.index_select(0, batch)[:, None]
         normalized = torch.cat((scalar, normalized[:, 1:]), dim=1)
-        values = residual + self.edge_wise(
-            normalized,
-            edge_features,
-            edge_index,
-            wigner,
-            wigner_inverse_envelope,
-            coefficients,
-            batch_ptr,
-        )
+        if fastf32_call is None:
+            update = self.edge_wise(
+                normalized,
+                edge_features,
+                edge_index,
+                wigner,
+                wigner_inverse_envelope,
+                coefficients,
+                batch_ptr,
+            )
+        else:
+            update = fastf32_call.edgewise(fastf32_index, normalized)
+        values = residual + update
         residual = values
-        values = residual + self.atom_wise(self.norm_2(values))
+        values = residual + self.atom_wise(self.norm_2(values, inverse_power=inverse_power))
         return values
 
 
@@ -743,6 +751,7 @@ class DatasetEnergyMLP(nn.Module):
     def __init__(self, channels: int, num_readout_slots: int, *, dense: bool = False) -> None:
         super().__init__()
         self.dense = dense
+        self._fastf32_backend = None
         self.energy_block = nn.Sequential(
             (
                 nn.Linear(channels, channels)
@@ -774,6 +783,8 @@ class DatasetEnergyMLP(nn.Module):
         torch.Tensor, shape (N,)
             Per-node scalar energy contributions.
         """
+        if self._fastf32_backend is not None:
+            return self._fastf32_backend.readout(self, values, readout_slot)
         if self.dense:
             return self.energy_block(values).squeeze(-1)
         values = self.energy_block[0](values, readout_slot)

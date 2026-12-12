@@ -184,8 +184,8 @@ class UMAConfig(BaseModel):
         forming the per-structure composition route; unit: probability in
         ``[0, 1)``. It is not task-indexed.
     random_gamma : bool, default=True
-        Whether training samples a random angle around each edge direction
-        for the Wigner rotation. Evaluation uses a zero angle. It is not
+        Whether training samples a random angle around each edge direction for
+        the Wigner rotation. Evaluation uses a zero angle. It is not
         task-indexed, has no physical units, and is not inferred.
     task_names : tuple[str, ...], default=(``"default"``,)
         Unique non-empty public task names. Tuple order defines zero-based public task

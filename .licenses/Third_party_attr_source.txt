@@ -35,7 +35,8 @@ fairchem rotation
 Project: fairchem, https://github.com/facebookresearch/fairchem
 Related code:
   nvalchemi_models/models/uma/ (numerical implementation)
-  nvalchemi_models/nn/_o3/rotation.py (quaternion construction)
+  nvalchemi_models/nn/_o3/_fairchem_quaternion.py (quaternion construction)
+  nvalchemi_models/nn/_o3/rotation.py (edge-to-+Y rotation and explicit roll)
 
 MIT License
 

@@ -36,10 +36,13 @@ _UMA_S_MODEL = "uma-s-1p2p1-omat"
 _UMA_M_MODEL = "uma-m-1p1-omat"
 
 _MODE_TITLE = {"EFS": "Inference", "training": "Training"}
-_EXECUTION_PATHS = (
-    ("eager", "Eager", "-"),
-    ("compiled", "Compiled", "-."),
-)
+_EXECUTION_PATHS = {
+    ("upstream", "eager"): ("Upstream (eager)", ":"),
+    ("upstream", "compiled"): ("Upstream (compiled)", "--"),
+    ("native", "eager"): ("Eager", "-"),
+    ("native", "compiled"): ("Compiled", "-."),
+    ("fastf32", "compiled"): ("FastF32 (compiled)", "-"),
+}
 
 
 def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
@@ -115,14 +118,16 @@ def read_rows(path: Path) -> list[dict[str, object]]:
 
 
 def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, object]]:
-    """Group passing points by model, mode, execution, and representation.
+    """Group passing points by model, mode, execution, representation, and path.
 
     Supplied conditioning and provenance must agree within a series. A model
     cannot mix represented and unrepresented points.
     """
-    grouped: dict[tuple[str, str, str, str], list[dict[str, float]]] = defaultdict(list)
-    sizes: dict[tuple[str, str, str, str], set[float]] = defaultdict(set)
-    metadata: dict[tuple[str, str, str, str], dict[tuple[str, str], object]] = defaultdict(dict)
+    grouped: dict[tuple[str, str, str, str, str], list[dict[str, float]]] = defaultdict(list)
+    sizes: dict[tuple[str, str, str, str, str], set[float]] = defaultdict(set)
+    metadata: dict[tuple[str, str, str, str, str], dict[tuple[str, str], object]] = defaultdict(
+        dict
+    )
     model_representations: dict[str, str] = {}
     for row in rows:
         if row.get("status") != "PASS":
@@ -150,6 +155,10 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
         if previous_representation != representation:
             raise ValueError(f"conflicting representation metadata for model {model!r}")
         identity = (model, mode, execution, representation)
+        path = "upstream" if row.get("implementation") == "upstream" else "native"
+        if row.get("variant") == "fastf32":
+            path = "fastf32"
+        key = (*identity, path)
         observations: dict[tuple[str, str], object] = {
             ("row", name): row[name]
             for name in (
@@ -181,14 +190,14 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
                         }
                     }
                 )
-        known = metadata[identity]
+        known = metadata[key]
         for name, value in observations.items():
             if name in known and known[name] != value:
                 raise ValueError(f"conflicting {name[1]} metadata for capacity series {identity}")
             known[name] = value
-        if atom_count in sizes[identity]:
+        if atom_count in sizes[key]:
             raise ValueError(f"duplicate atom count {atom_count:g} for capacity series {identity}")
-        sizes[identity].add(atom_count)
+        sizes[key].add(atom_count)
         point = {
             "atom_count": atom_count,
             "time_us_per_atom": median_ms * 1000.0 / atom_count,
@@ -197,12 +206,17 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
         peak = _number(row.get("peak_allocated_bytes"))
         if peak is not None and peak >= 0:
             point["peak_memory_gib"] = peak / 1024**3
-        grouped[identity].append(point)
+        grouped[key].append(point)
 
     series = []
-    for identity, points in sorted(grouped.items()):
+    for key, points in sorted(grouped.items()):
         series.append(
-            {"identity": identity, "points": sorted(points, key=lambda point: point["atom_count"])}
+            {
+                "identity": key[:4],
+                "path": key[4],
+                "variant": metadata[key].get(("row", "variant"), ""),
+                "points": sorted(points, key=lambda point: point["atom_count"]),
+            }
         )
     return series
 
@@ -254,14 +268,25 @@ def _require_capacity_row(row: dict[str, object]) -> None:
         If the schema version, workload, mode, or execution is unsupported.
     """
     if (
-        row.get("schema_version") != 1
+        row.get("schema_version") not in (1, 2)
         or row.get("workload") != "alpha_quartz"
         or row.get("mode") not in {"EFS", "training"}
         or row.get("execution") not in {"eager", "compiled"}
+        or (
+            row.get("schema_version") == 2
+            and row.get("implementation") not in {"upstream", "native"}
+        )
     ):
         raise ValueError("plot input does not match the capacity contract")
     if row.get("model") == _UMA_M_MODEL and row.get("mode") != "EFS":
         raise ValueError("UMA-M plot rows support EFS inference only")
+    if row.get("variant") == "fastf32" and (
+        row.get("model") not in {_UMA_S_MODEL, _UMA_M_MODEL}
+        or row.get("implementation") != "native"
+        or row.get("execution") != "compiled"
+        or row.get("mode") != "EFS"
+    ):
+        raise ValueError("FastF32 plot rows require compiled native UMA EFS")
 
 
 def _model_styles(models: Iterable[str]) -> dict[str, tuple[str, str, str]]:
@@ -335,23 +360,25 @@ def _plot_metric(
     with plt.style.context("seaborn-v0_8-whitegrid"):
         figure, axis = plt.subplots(figsize=(12, 7.5))
         figure.subplots_adjust(left=0.11, right=0.72, bottom=0.14, top=0.88)
-        for item in selected:
+        for item in sorted(
+            selected,
+            key=lambda item: (
+                item["path"] != "upstream",
+                item["path"] == "fastf32",
+            ),
+        ):
             points = [point for point in item["points"] if _number(point.get(metric)) is not None]
             identity = item["identity"]
             model, _, execution, _ = identity
             _, marker, color = model_styles[model]
-            linestyle = next(
-                style
-                for path_execution, _, style in _EXECUTION_PATHS
-                if path_execution == execution
-            )
+            _, linestyle = _EXECUTION_PATHS[item["path"], execution]
             axis.plot(
                 [positions[point["atom_count"]] for point in points],
                 [point[metric] for point in points],
                 color=color,
                 marker=marker,
                 markersize=8,
-                markerfacecolor=color,
+                markerfacecolor="none" if item["path"] == "upstream" else color,
                 markeredgewidth=1.8,
                 linewidth=2.3,
                 linestyle=linestyle,
@@ -400,11 +427,21 @@ def _plot_metric(
         )
         axis.add_artist(model_legend)
 
-        observed_paths = {item["identity"][2] for item in selected}
+        has_fastf32 = any(item["path"] == "fastf32" for item in selected)
+        observed_paths = {(item["path"], item["identity"][2]) for item in selected}
         path_handles = [
-            Line2D([], [], color="#333333", linestyle=style, linewidth=2.3, label=label)
-            for execution, label, style in _EXECUTION_PATHS
-            if execution in observed_paths
+            Line2D(
+                [],
+                [],
+                color="#333333",
+                linestyle=style,
+                linewidth=2.3,
+                label="Native canonical (compiled)"
+                if has_fastf32 and path == ("native", "compiled")
+                else label,
+            )
+            for path, (label, style) in _EXECUTION_PATHS.items()
+            if path in observed_paths
         ]
         axis.legend(
             handles=path_handles,
@@ -416,6 +453,10 @@ def _plot_metric(
             borderaxespad=0,
         )
         caption = "Execution paths are shown in the legend."
+        if has_fastf32:
+            caption = (
+                "FastF32 uses the same native checkpoint and is qualified against canonical E/F/S."
+            )
         if mode == "training":
             caption += " Training includes E/F/S, loss, backward, gradient clearing, and optimizer updates."
         figure.text(0.5, 0.025, caption, ha="center", va="bottom", fontsize="small")
