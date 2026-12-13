@@ -415,7 +415,9 @@ def _permute_rows_op(
 
 
 @_permute_rows_op.register_fake
-def _(source: torch.Tensor, index: torch.Tensor, inverse: torch.Tensor) -> torch.Tensor:
+def _fake_permute_rows(
+    source: torch.Tensor, index: torch.Tensor, inverse: torch.Tensor
+) -> torch.Tensor:
     """Tell the compiler the output shape, dtype, and device."""
     return source.new_empty((index.shape[0], *source.shape[1:]))
 
@@ -929,7 +931,7 @@ def _optimization_hint(size: int | torch.SymInt, value: int) -> None:
 
 
 @_exact_adaptive_order.register_fake
-def _exact_adaptive_order_fake(keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _fake_exact_adaptive_order(keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Declare ``K'`` and ``E`` as data-dependent sizes.
 
     The optimization hints are set here, not by the caller: they live only in

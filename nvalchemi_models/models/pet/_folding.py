@@ -219,7 +219,9 @@ def _pair_norm_op(
 
 
 @_pair_norm_op.register_fake
-def _(pairs: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _fake_pair_norm(
+    pairs: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     half = pairs.new_empty((pairs.shape[0] // 2, pairs.shape[1]))
     return half, torch.empty_like(half), pairs.new_empty((half.shape[0], 1))
 
@@ -265,7 +267,7 @@ def _pair_silu_op(plus: torch.Tensor, minus: torch.Tensor) -> torch.Tensor:
 
 
 @_pair_silu_op.register_fake
-def _(plus: torch.Tensor, minus: torch.Tensor) -> torch.Tensor:
+def _fake_pair_silu(plus: torch.Tensor, minus: torch.Tensor) -> torch.Tensor:
     return plus.new_empty((2 * plus.shape[0], plus.shape[1]))
 
 
