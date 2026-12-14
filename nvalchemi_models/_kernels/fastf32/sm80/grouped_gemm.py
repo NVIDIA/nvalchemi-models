@@ -1318,8 +1318,11 @@ def run_direction(
     scheduler_policy: SchedulerPolicy | None = None,
     cta_cap_per_sm: int = 1,
     all_tiles_full: bool = False,
+    input_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run one 1..R-route BF16x6 direction on the current SM80 stream."""
+    if input_scales is not None:
+        raise ValueError("row scales require adaptive FP16x3 on SM90")
     _validate_tensor(source, name="source", dtype=torch.float32, ndim=2)
     _validate_tensor(
         weight_big_gnk,
