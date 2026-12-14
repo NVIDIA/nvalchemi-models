@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hopper grouped RS-WGMMA BF16x6 kernel for model-neutral FastF32.
+"""Hopper grouped RS-WGMMA for model-neutral FastF32.
 
 The one-stage BM64 Hopper mainloop decomposes each FP32 register-sourced
 A value into three unscaled RNE BF16 pieces. B arrives pre-split through three
@@ -12,6 +12,9 @@ A static reduction table assigns one CTA to each row tile and path-width destina
 and dX use the same operation with direction-specific packed weights and reversed
 tables. Route count one retains the original contiguous-row visitor; multiple
 routes use compact row ownership descriptors in the same operation.
+
+Adaptive FP16x3 reuses the routed visitor with two FP16 pieces per operand.
+It scales each live row independently and reverses the scale in the epilogue.
 """
 
 from __future__ import annotations
@@ -57,6 +60,7 @@ try:
     import cutlass.utils as cutlass_utils
     import cutlass.utils.hopper_helpers as sm90_utils
     from cuda.bindings.driver import CUstream
+    from cutlass.cute.nvgpu.warpgroup import mma as warpgroup_mma
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
     from cutlass.memory import SmemAllocator
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -67,6 +71,7 @@ try:
         accumulate_bf16x6_tile,
         make_bf16_tiled_mma,
     )
+    from nvalchemi_models._kernels.fastf32.sm90._grouped_row_scale import scale_rows
 except Exception as exc:  # pragma: no cover - optional GPU dependency
     CUTE_AVAILABLE = False
     _IMPORT_ERROR: Exception | None = exc
@@ -90,6 +95,7 @@ class _CompileKey:
     input_width: int
     output_width: int
     has_bias: bool
+    fp16x3: bool
     scheduler_policy: SchedulerPolicy | None
     max_active_clusters: int
     cta_cap_per_sm: int
@@ -118,8 +124,26 @@ def _validate_group_address_range(
 
 if CUTE_AVAILABLE:
 
+    @cutlass.dsl_user_op
+    def _make_fp16_tiled_mma(tile_m: int, tile_n: int, *, loc=None, ip=None):
+        major = cute.nvgpu.OperandMajorMode.K
+        op = warpgroup_mma.MmaF16BF16Op(
+            cutlass.Float16,
+            cutlass.Float32,
+            (64, tile_n, 16),
+            warpgroup_mma.OperandSource.RMEM,
+            major,
+            major,
+        )
+        return cute.make_tiled_mma(
+            cute.make_mma_atom(op, loc=loc, ip=ip),
+            (tile_m // 64, 1, 1),
+            loc=loc,
+            ip=ip,
+        )
+
     class _Sm90BF16x6GroupedRsGemm:
-        """Grouped BF16x6 RS-A/TMA-B operation."""
+        """Grouped RS-A/TMA-B with BF16x6 or adaptive two-plane FP16x3."""
 
         def __init__(
             self,
@@ -135,6 +159,7 @@ if CUTE_AVAILABLE:
             input_width: int,
             output_width: int,
             has_bias: bool,
+            fp16x3: bool,
             scheduler_policy: SchedulerPolicy | None,
             max_active_clusters: int,
             cta_cap_per_sm: int,
@@ -150,6 +175,7 @@ if CUTE_AVAILABLE:
             self.input_width = input_width
             self.output_width = output_width
             self.has_bias = has_bias
+            self.fp16x3 = fp16x3
             self.scheduler_policy = scheduler_policy
             self.max_active_clusters = max_active_clusters
             self.cta_cap_per_sm = cta_cap_per_sm
@@ -199,12 +225,13 @@ if CUTE_AVAILABLE:
             mA_root: cute.Tensor,
             mB0: cute.Tensor,
             mB1: cute.Tensor,
-            mB2: cute.Tensor,
+            mB2: cute.Tensor | None,
             mC_root: cute.Tensor,
             mWork: cute.Tensor,
             mRowTiles: cute.Tensor,
             mBias: cute.Tensor,
             stream: CUstream,
+            mRowScale: cute.Tensor | None,
         ) -> None:
             """Launch the routed ABI, which owns an explicit row table."""
             self._launch(
@@ -217,6 +244,7 @@ if CUTE_AVAILABLE:
                 mRowTiles,
                 mBias,
                 stream,
+                mRowScale,
             )
 
         @cute.jit
@@ -225,7 +253,7 @@ if CUTE_AVAILABLE:
             mA_root: cute.Tensor,
             mB0: cute.Tensor,
             mB1: cute.Tensor,
-            mB2: cute.Tensor,
+            mB2: cute.Tensor | None,
             mC_root: cute.Tensor,
             mWork: cute.Tensor,
             mBias: cute.Tensor,
@@ -242,6 +270,7 @@ if CUTE_AVAILABLE:
                 None,
                 mBias,
                 stream,
+                None,
             )
 
         @cute.jit
@@ -250,23 +279,33 @@ if CUTE_AVAILABLE:
             mA_root: cute.Tensor,
             mB0: cute.Tensor,
             mB1: cute.Tensor,
-            mB2: cute.Tensor,
+            mB2: cute.Tensor | None,
             mC_root: cute.Tensor,
             mWork: cute.Tensor,
             mRowTiles: cute.Tensor | None,
             mBias: cute.Tensor,
             stream: CUstream,
+            mRowScale: cute.Tensor | None,
         ) -> None:
-            tiled_mma = make_bf16_tiled_mma(_TILE_M, self.path_width)
+            if cutlass.const_expr(self.fp16x3):
+                tiled_mma = _make_fp16_tiled_mma(_TILE_M, self.path_width)
+                weight_dtype = cutlass.Float16
+            else:
+                tiled_mma = make_bf16_tiled_mma(_TILE_M, self.path_width)
+                weight_dtype = cutlass.BFloat16
             b_layout = sm90_utils.make_smem_layout_b(
                 LayoutEnum.ROW_MAJOR,
                 self.cta_tiler,
-                cutlass.BFloat16,
+                weight_dtype,
                 _STAGES,
             )
             tma_b0, tma_tensor_b0 = self._make_tma_atom(mB0, b_layout)
             tma_b1, tma_tensor_b1 = self._make_tma_atom(mB1, b_layout)
-            tma_b2, tma_tensor_b2 = self._make_tma_atom(mB2, b_layout)
+            tma_b2, tma_tensor_b2 = None, None
+            b2_size = 0
+            if cutlass.const_expr(not self.fp16x3):
+                tma_b2, tma_tensor_b2 = self._make_tma_atom(mB2, b_layout)
+                b2_size = cute.cosize(b_layout)
 
             @cute.struct
             class SharedStorage:
@@ -276,22 +315,22 @@ if CUTE_AVAILABLE:
                 ]
                 b0: cute.struct.Align[
                     cute.struct.MemRange[
-                        cutlass.BFloat16,
+                        weight_dtype,
                         cute.cosize(b_layout),
                     ],
                     1024,
                 ]
                 b1: cute.struct.Align[
                     cute.struct.MemRange[
-                        cutlass.BFloat16,
+                        weight_dtype,
                         cute.cosize(b_layout),
                     ],
                     1024,
                 ]
                 b2: cute.struct.Align[
                     cute.struct.MemRange[
-                        cutlass.BFloat16,
-                        cute.cosize(b_layout),
+                        weight_dtype,
+                        b2_size,
                     ],
                     1024,
                 ]
@@ -339,6 +378,7 @@ if CUTE_AVAILABLE:
                     tiled_mma,
                     b_layout,
                     tile_sched_params,
+                    mRowScale,
                 )
             if cutlass.const_expr(self.scheduler_policy is None):
                 kernel.launch(
@@ -364,8 +404,8 @@ if CUTE_AVAILABLE:
             mB0: cute.Tensor,
             tma_b1: cute.CopyAtom,
             mB1: cute.Tensor,
-            tma_b2: cute.CopyAtom,
-            mB2: cute.Tensor,
+            tma_b2: cute.CopyAtom | None,
+            mB2: cute.Tensor | None,
             mC_root: cute.Tensor,
             mWork: cute.Tensor,
             mBias: cute.Tensor,
@@ -388,6 +428,7 @@ if CUTE_AVAILABLE:
                 tiled_mma,
                 b_layout,
                 tile_sched_params,
+                None,
             )
 
         @cute.kernel
@@ -398,8 +439,8 @@ if CUTE_AVAILABLE:
             mB0: cute.Tensor,
             tma_b1: cute.CopyAtom,
             mB1: cute.Tensor,
-            tma_b2: cute.CopyAtom,
-            mB2: cute.Tensor,
+            tma_b2: cute.CopyAtom | None,
+            mB2: cute.Tensor | None,
             mC_root: cute.Tensor,
             mWork: cute.Tensor,
             mRowTiles: cute.Tensor,
@@ -407,6 +448,7 @@ if CUTE_AVAILABLE:
             tiled_mma: cute.TiledMma,
             b_layout: cute.ComposedLayout,
             tile_sched_params: cutlass_utils.PersistentTileSchedulerParams,
+            mRowScale: cute.Tensor | None,
         ) -> None:
             self._kernel_body(
                 mA_root,
@@ -423,6 +465,7 @@ if CUTE_AVAILABLE:
                 tiled_mma,
                 b_layout,
                 tile_sched_params,
+                mRowScale,
             )
 
         @cute.jit
@@ -433,8 +476,8 @@ if CUTE_AVAILABLE:
             mB0: cute.Tensor,
             tma_b1: cute.CopyAtom,
             mB1: cute.Tensor,
-            tma_b2: cute.CopyAtom,
-            mB2: cute.Tensor,
+            tma_b2: cute.CopyAtom | None,
+            mB2: cute.Tensor | None,
             mC_root: cute.Tensor,
             mWork: cute.Tensor,
             mRowTiles: cute.Tensor | None,
@@ -442,13 +485,15 @@ if CUTE_AVAILABLE:
             tiled_mma: cute.TiledMma,
             b_layout: cute.ComposedLayout,
             tile_sched_params: cutlass_utils.PersistentTileSchedulerParams,
+            mRowScale: cute.Tensor | None,
         ) -> None:
             tidx, _, _ = cute.arch.thread_idx()
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
             if warp_idx == 0:
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_b0)
                 cute.nvgpu.cpasync.prefetch_descriptor(tma_b1)
-                cute.nvgpu.cpasync.prefetch_descriptor(tma_b2)
+                if cutlass.const_expr(not self.fp16x3):
+                    cute.nvgpu.cpasync.prefetch_descriptor(tma_b2)
 
             allocator = SmemAllocator()
             storage = allocator.allocate(self.shared_storage)
@@ -460,10 +505,11 @@ if CUTE_AVAILABLE:
                 b_layout.outer,
                 swizzle=b_layout.inner,
             )
-            sB2 = storage.b2.get_tensor(
-                b_layout.outer,
-                swizzle=b_layout.inner,
-            )
+            if cutlass.const_expr(not self.fp16x3):
+                sB2 = storage.b2.get_tensor(
+                    b_layout.outer,
+                    swizzle=b_layout.inner,
+                )
 
             mainloop_pipeline = pipeline.PipelineTmaAsync.create(
                 barrier_storage=storage.pipeline_barriers.data_ptr(),
@@ -475,10 +521,10 @@ if CUTE_AVAILABLE:
                 ),
                 tx_count=(
                     cute.size_in_bytes(
-                        cutlass.BFloat16,
+                        cutlass.Float16 if cutlass.const_expr(self.fp16x3) else cutlass.BFloat16,
                         cute.slice_(b_layout, (None, None, 0)),
                     )
-                    * 3
+                    * (2 if cutlass.const_expr(self.fp16x3) else 3)
                 ),
                 cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
                 defer_sync=True,
@@ -488,7 +534,8 @@ if CUTE_AVAILABLE:
             thr_mma = tiled_mma.get_slice(tidx)
             tBsB0 = tiled_mma.make_fragment_B(thr_mma.partition_B(sB0))
             tBsB1 = tiled_mma.make_fragment_B(thr_mma.partition_B(sB1))
-            tBsB2 = tiled_mma.make_fragment_B(thr_mma.partition_B(sB2))
+            if cutlass.const_expr(not self.fp16x3):
+                tBsB2 = tiled_mma.make_fragment_B(thr_mma.partition_B(sB2))
             gB0_all = cute.local_tile(
                 mB0,
                 cute.slice_(self.cta_tiler, (0, None, None)),
@@ -499,11 +546,12 @@ if CUTE_AVAILABLE:
                 cute.slice_(self.cta_tiler, (0, None, None)),
                 (None, None, None),
             )
-            gB2_all = cute.local_tile(
-                mB2,
-                cute.slice_(self.cta_tiler, (0, None, None)),
-                (None, None, None),
-            )
+            if cutlass.const_expr(not self.fp16x3):
+                gB2_all = cute.local_tile(
+                    mB2,
+                    cute.slice_(self.cta_tiler, (0, None, None)),
+                    (None, None, None),
+                )
             tBsB0_tma, tBgB0_all = cute.nvgpu.cpasync.tma_partition(
                 tma_b0,
                 0,
@@ -518,13 +566,14 @@ if CUTE_AVAILABLE:
                 cute.group_modes(sB1, 0, 2),
                 cute.group_modes(gB1_all, 0, 2),
             )
-            tBsB2_tma, tBgB2_all = cute.nvgpu.cpasync.tma_partition(
-                tma_b2,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(sB2, 0, 2),
-                cute.group_modes(gB2_all, 0, 2),
-            )
+            if cutlass.const_expr(not self.fp16x3):
+                tBsB2_tma, tBgB2_all = cute.nvgpu.cpasync.tma_partition(
+                    tma_b2,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sB2, 0, 2),
+                    cute.group_modes(gB2_all, 0, 2),
+                )
 
             a_template = cute.make_tensor(
                 mA_root.iterator,
@@ -543,7 +592,8 @@ if CUTE_AVAILABLE:
             first_a_tile = tAgA_template[(None, None, None, 0)]
             tArA0 = tiled_mma.make_fragment_A(first_a_tile)
             tArA1 = tiled_mma.make_fragment_A(first_a_tile)
-            tArA2 = tiled_mma.make_fragment_A(first_a_tile)
+            if cutlass.const_expr(not self.fp16x3):
+                tArA2 = tiled_mma.make_fragment_A(first_a_tile)
             tArA_raw = cute.make_rmem_tensor_like(
                 tArA0,
                 cutlass.Float32,
@@ -627,7 +677,7 @@ if CUTE_AVAILABLE:
                     proj=(1, 1, None),
                 )
                 tCgC = thr_mma.partition_C(gC)
-                if cutlass.const_expr(self.predicated_rows or self.has_bias):
+                if cutlass.const_expr(self.predicated_rows or self.has_bias or self.fp16x3):
                     c_coords = cute.make_identity_tensor(c_view.shape)
                     gC_coords = cute.local_tile(
                         c_coords,
@@ -645,6 +695,16 @@ if CUTE_AVAILABLE:
                         proj=(1, None, 1),
                     )
                     tApA = thr_mma.partition_A(gA_coords)
+
+                if cutlass.const_expr(self.fp16x3):
+                    a_scales = cute.make_rmem_tensor_like(tArA_raw, cutlass.Float32)
+                    a_coordinates = tApA[(None, None, None, 0)]
+                    for index in cutlass.range_constexpr(cute.size(a_scales)):
+                        coordinate = cute.idx2crd(index, a_scales.shape)
+                        row = cutlass.min(
+                            row_begin + a_coordinates[coordinate][0], mA_root.shape[0] - 1
+                        )
+                        a_scales[coordinate] = mRowScale[row]
 
                 accumulators.fill(0.0)
                 for contribution in cutlass.range_constexpr(self.max_contributions):
@@ -689,7 +749,8 @@ if CUTE_AVAILABLE:
 
                         tBgB0 = tBgB0_all[(None, 0, None, group_idx)]
                         tBgB1 = tBgB1_all[(None, 0, None, group_idx)]
-                        tBgB2 = tBgB2_all[(None, 0, None, group_idx)]
+                        if cutlass.const_expr(not self.fp16x3):
+                            tBgB2 = tBgB2_all[(None, 0, None, group_idx)]
 
                         for k_tile in cutlass.range_constexpr(self.path_width // self.block_k):
                             partial.fill(0.0)
@@ -708,12 +769,13 @@ if CUTE_AVAILABLE:
                                     tBsB1_tma[(None, producer_state.index)],
                                     tma_bar_ptr=barrier,
                                 )
-                                cute.copy(
-                                    tma_b2,
-                                    tBgB2[(None, k_tile)],
-                                    tBsB2_tma[(None, producer_state.index)],
-                                    tma_bar_ptr=barrier,
-                                )
+                                if cutlass.const_expr(not self.fp16x3):
+                                    cute.copy(
+                                        tma_b2,
+                                        tBgB2[(None, k_tile)],
+                                        tBsB2_tma[(None, producer_state.index)],
+                                        tma_bar_ptr=barrier,
+                                    )
                                 mainloop_pipeline.producer_commit(producer_state)
                                 producer_state.advance()
 
@@ -770,52 +832,74 @@ if CUTE_AVAILABLE:
                                 a_raw_slice = tArA_raw[a_coord]
                                 a0_slice = tArA0[a_coord]
                                 a1_slice = tArA1[a_coord]
-                                a2_slice = tArA2[a_coord]
-                                # Pack each BF16 residual band in value pairs.
-                                for pair_idx in cutlass.range_constexpr(cute.size(a0_slice) // 2):
-                                    value_idx0 = pair_idx * 2
-                                    value_idx1 = value_idx0 + 1
-                                    fragment_coord0 = cute.idx2crd(
-                                        value_idx0,
-                                        a0_slice.shape,
+                                if cutlass.const_expr(self.fp16x3):
+                                    values = a_raw_slice.load() * a_scales[a_coord].load()
+                                    leading = values.to(cutlass.Float16)
+                                    a0_slice.store(leading)
+                                    residual = (values - leading.to(cutlass.Float32)).to(
+                                        cutlass.Float16
                                     )
-                                    fragment_coord1 = cute.idx2crd(
-                                        value_idx1,
-                                        a0_slice.shape,
-                                    )
-                                    (
-                                        p00,
-                                        p01,
-                                        p10,
-                                        p11,
-                                        p20,
-                                        p21,
-                                    ) = split_fp32_pair(
-                                        a_raw_slice[fragment_coord0],
-                                        a_raw_slice[fragment_coord1],
-                                    )
-                                    a0_slice[fragment_coord0] = p00
-                                    a0_slice[fragment_coord1] = p01
-                                    a1_slice[fragment_coord0] = p10
-                                    a1_slice[fragment_coord1] = p11
-                                    a2_slice[fragment_coord0] = p20
-                                    a2_slice[fragment_coord1] = p21
+                                    a1_slice.store(residual)
+                                else:
+                                    a2_slice = tArA2[a_coord]
+                                    # Pack each BF16 residual band in value pairs.
+                                    for pair_idx in cutlass.range_constexpr(
+                                        cute.size(a0_slice) // 2
+                                    ):
+                                        value_idx0 = pair_idx * 2
+                                        value_idx1 = value_idx0 + 1
+                                        fragment_coord0 = cute.idx2crd(
+                                            value_idx0,
+                                            a0_slice.shape,
+                                        )
+                                        fragment_coord1 = cute.idx2crd(
+                                            value_idx1,
+                                            a0_slice.shape,
+                                        )
+                                        (
+                                            p00,
+                                            p01,
+                                            p10,
+                                            p11,
+                                            p20,
+                                            p21,
+                                        ) = split_fp32_pair(
+                                            a_raw_slice[fragment_coord0],
+                                            a_raw_slice[fragment_coord1],
+                                        )
+                                        a0_slice[fragment_coord0] = p00
+                                        a0_slice[fragment_coord1] = p01
+                                        a1_slice[fragment_coord0] = p10
+                                        a1_slice[fragment_coord1] = p11
+                                        a2_slice[fragment_coord0] = p20
+                                        a2_slice[fragment_coord1] = p21
                                 if cutlass.const_expr(k_block == 0):
                                     mainloop_pipeline.consumer_wait(
                                         consumer_state,
                                         ready,
                                     )
                                 cute.nvgpu.warpgroup.fence()
-                                accumulate_bf16x6_tile(
-                                    tiled_mma,
-                                    partial,
-                                    tArA0[a_coord],
-                                    tArA1[a_coord],
-                                    tArA2[a_coord],
-                                    tBsB0[b_coord],
-                                    tBsB1[b_coord],
-                                    tBsB2[b_coord],
-                                )
+                                if cutlass.const_expr(self.fp16x3):
+                                    cute.gemm(
+                                        tiled_mma, partial, tArA1[a_coord], tBsB0[b_coord], partial
+                                    )
+                                    cute.gemm(
+                                        tiled_mma, partial, tArA0[a_coord], tBsB1[b_coord], partial
+                                    )
+                                    cute.gemm(
+                                        tiled_mma, partial, tArA0[a_coord], tBsB0[b_coord], partial
+                                    )
+                                else:
+                                    accumulate_bf16x6_tile(
+                                        tiled_mma,
+                                        partial,
+                                        tArA0[a_coord],
+                                        tArA1[a_coord],
+                                        tArA2[a_coord],
+                                        tBsB0[b_coord],
+                                        tBsB1[b_coord],
+                                        tBsB2[b_coord],
+                                    )
                                 cute.nvgpu.warpgroup.commit_group()
                                 # BK32 transport folds each K16; BK64 folds each K32.
                                 if cutlass.const_expr(
@@ -843,7 +927,16 @@ if CUTE_AVAILABLE:
                             mainloop_pipeline.consumer_release(consumer_state)
                             consumer_state.advance()
 
-                accumulators.store(accumulators.load())
+                if cutlass.const_expr(self.fp16x3):
+                    for index in cutlass.range_constexpr(cute.size(accumulators)):
+                        coordinate = cute.idx2crd(index, accumulators.shape)
+                        row = cutlass.min(row_begin + tCpC[coordinate][0], mC_root.shape[0] - 1)
+                        scale_bits = mRowScale[row].bitcast(cutlass.Uint32)
+                        # Frozen weights use x256. Undo both powers of two together.
+                        inverse = (cutlass.Uint32(0x7B000000) - scale_bits).bitcast(cutlass.Float32)
+                        accumulators[coordinate] *= inverse
+                else:
+                    accumulators.store(accumulators.load())
                 if cutlass.const_expr(self.has_bias):
                     for bias_value_idx in cutlass.range_constexpr(cute.size(accumulators)):
                         bias_fragment_coord = cute.idx2crd(
@@ -936,7 +1029,7 @@ def _compile_key(
     source3: torch.Tensor,
     b0_nkg: torch.Tensor,
     b1_nkg: torch.Tensor,
-    b2_nkg: torch.Tensor,
+    b2_nkg: torch.Tensor | None,
     output3: torch.Tensor,
     work_table: torch.Tensor,
     row_tiles: torch.Tensor | None,
@@ -963,7 +1056,7 @@ def _compile_key(
         source3,
         b0_nkg,
         b1_nkg,
-        b2_nkg,
+        b1_nkg if b2_nkg is None else b2_nkg,
         output3,
         work_table,
         *((row_tiles,) if row_tiles is not None else ()),
@@ -985,6 +1078,7 @@ def _compile_key(
         input_width=input_width,
         output_width=output_width,
         has_bias=has_bias,
+        fp16x3=b2_nkg is None,
         scheduler_policy=scheduler_policy,
         max_active_clusters=(
             _sm_count(source3.device) * cta_cap_per_sm if scheduler_policy is not None else 0
@@ -1003,24 +1097,27 @@ def _get_compiled(key: _CompileKey) -> Any:
         key.layouts[0],
         assumed_align=_ALIGNMENT,
     )
+    weight_dtype = cutlass.Float16 if key.fp16x3 else cutlass.BFloat16
     fake_b0 = make_fake_tensor(
-        cutlass.BFloat16,
+        weight_dtype,
         (key.path_width, key.path_width, key.group_count),
         key.layouts[1],
         assumed_align=_ALIGNMENT,
     )
     fake_b1 = make_fake_tensor(
-        cutlass.BFloat16,
+        weight_dtype,
         (key.path_width, key.path_width, key.group_count),
         key.layouts[2],
         assumed_align=_ALIGNMENT,
     )
-    fake_b2 = make_fake_tensor(
-        cutlass.BFloat16,
-        (key.path_width, key.path_width, key.group_count),
-        key.layouts[3],
-        assumed_align=_ALIGNMENT,
-    )
+    fake_b2 = None
+    if not key.fp16x3:
+        fake_b2 = make_fake_tensor(
+            cutlass.BFloat16,
+            (key.path_width, key.path_width, key.group_count),
+            key.layouts[3],
+            assumed_align=_ALIGNMENT,
+        )
     fake_c = make_fake_tensor(
         cutlass.Float32,
         (dynamic_rows, key.output_width, 1),
@@ -1053,6 +1150,7 @@ def _get_compiled(key: _CompileKey) -> Any:
         input_width=key.input_width,
         output_width=key.output_width,
         has_bias=key.has_bias,
+        fp16x3=key.fp16x3,
         scheduler_policy=key.scheduler_policy,
         max_active_clusters=key.max_active_clusters,
         cta_cap_per_sm=key.cta_cap_per_sm,
@@ -1065,6 +1163,11 @@ def _get_compiled(key: _CompileKey) -> Any:
             key.layouts[6],
             assumed_align=_ALIGNMENT,
         )
+        fake_scale = (
+            make_fake_tensor(cutlass.Float32, (dynamic_rows,), (1,), assumed_align=_ALIGNMENT)
+            if key.fp16x3
+            else None
+        )
         return compile_kernel(
             cute.compile,
             operation,
@@ -1076,6 +1179,7 @@ def _get_compiled(key: _CompileKey) -> Any:
             fake_work,
             fake_row_tiles,
             fake_bias,
+            mRowScale=fake_scale,
             stream=make_fake_stream(use_tvm_ffi_env_stream=False),
             options="--enable-tvm-ffi",
         )
@@ -1112,26 +1216,34 @@ def run_direction(
     scheduler_policy: SchedulerPolicy | None = None,
     cta_cap_per_sm: int = 1,
     all_tiles_full: bool = False,
+    input_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run one grouped BF16x6 direction on PyTorch's current CUDA stream.
+    """Run a prepared direction on PyTorch's current CUDA stream.
 
-    ``weight_big_gnk`` stores BF16 component p0 as ``[R*G, W, W]``.
-    ``weight_small_gnk`` preserves the public two-tensor interface and stores
-    ``cat(p1, p2)`` as ``[2*R*G, W, W]``, where ``W`` is ``path_width``.
-    Route count one ignores
-    ``row_tiles`` and keeps the original contiguous-row schedule.
+    Adaptive FP16x3 accepts scales from a fused operand producer or computes
+    them on the current stream. BF16x6 never consumes row scales.
     """
     _validate_tensor(source, name="source", dtype=torch.float32, ndim=2)
+    fp16x3 = weight_big_gnk.dtype == torch.float16
+    weight_dtype = torch.float16 if fp16x3 else torch.bfloat16
+    if input_scales is not None:
+        if not fp16x3:
+            raise ValueError("row scales require adaptive FP16x3")
+        _validate_tensor(input_scales, name="input_scales", dtype=torch.float32, ndim=1)
+        if input_scales.shape[0] != source.shape[0] or input_scales.device != source.device:
+            raise ValueError("input_scales must supply one scale per source row on the same device")
+        if input_scales.requires_grad or input_scales.data_ptr() % _ALIGNMENT:
+            raise ValueError("input_scales must be detached and aligned")
     _validate_tensor(
         weight_big_gnk,
         name="weight_big_gnk",
-        dtype=torch.bfloat16,
+        dtype=weight_dtype,
         ndim=3,
     )
     _validate_tensor(
         weight_small_gnk,
         name="weight_small_gnk",
-        dtype=torch.bfloat16,
+        dtype=weight_dtype,
         ndim=3,
     )
     _validate_tensor(
@@ -1150,7 +1262,7 @@ def run_direction(
     if source.requires_grad:
         raise ValueError("the CuTe direction input must be detached from autograd")
     if weight_big_gnk.requires_grad or weight_small_gnk.requires_grad:
-        raise ValueError("BF16x6 packed weights must be frozen")
+        raise ValueError("grouped packed weights must be frozen")
     if isinstance(max_contributions, bool) or not isinstance(
         max_contributions,
         int,
@@ -1212,11 +1324,11 @@ def run_direction(
     _validate_group_address_range(route_count, route_group_stride, path_width)
     if groups != route_count * route_group_stride:
         raise ValueError("packed weights must contain route_count * route_group_stride groups")
-    expected_small_shape = (2 * groups, path_width, path_width)
+    if fp16x3 and (route_count < 2 or path_width != 128):
+        raise ValueError("adaptive grouped FP16x3 requires routed 128-wide paths")
+    expected_small_shape = (groups if fp16x3 else 2 * groups, path_width, path_width)
     if tuple(weight_small_gnk.shape) != expected_small_shape:
-        raise ValueError(
-            f"weight_small_gnk must contain cat(p1, p2) with shape {list(expected_small_shape)}"
-        )
+        raise ValueError(f"weight_small_gnk must have shape {list(expected_small_shape)}")
     expected_work_shape = (
         output_width // path_width,
         2 + 2 * max_contributions,
@@ -1290,15 +1402,13 @@ def run_direction(
         weight_nkg_shape,
         weight_nkg_stride,
     )
-    weight_p1_gnk, weight_p2_gnk = weight_small_gnk.split(groups, dim=0)
-    b1_nkg = weight_p1_gnk.as_strided(
-        weight_nkg_shape,
-        weight_nkg_stride,
-    )
-    b2_nkg = weight_p2_gnk.as_strided(
-        weight_nkg_shape,
-        weight_nkg_stride,
-    )
+    if fp16x3:
+        b1_nkg = weight_small_gnk.as_strided(weight_nkg_shape, weight_nkg_stride)
+        b2_nkg = None
+    else:
+        weight_p1_gnk, weight_p2_gnk = weight_small_gnk.split(groups, dim=0)
+        b1_nkg = weight_p1_gnk.as_strided(weight_nkg_shape, weight_nkg_stride)
+        b2_nkg = weight_p2_gnk.as_strided(weight_nkg_shape, weight_nkg_stride)
     source3 = source.detach().as_strided(
         (rows, input_width, 1),
         (*source.stride(), 0),
@@ -1335,7 +1445,7 @@ def run_direction(
 
     with torch.cuda.device(source.device):
         compiled = _get_compiled(key)
-        stream = _current_cuda_stream_handle(source.device)
+        stream = CUstream(_current_cuda_stream_handle(source.device))
         if row_tiles is None:
             compiled(
                 source3,
@@ -1345,9 +1455,12 @@ def run_direction(
                 output3,
                 work_table,
                 bias_arg,
-                CUstream(stream),
+                stream,
             )
         else:
+            scales = input_scales
+            if fp16x3 and scales is None:
+                scales = scale_rows(source, stream)
             compiled(
                 source3,
                 b0_nkg,
@@ -1357,6 +1470,7 @@ def run_direction(
                 work_table,
                 row_tiles,
                 bias_arg,
-                CUstream(stream),
+                stream,
+                scales,
             )
     return output

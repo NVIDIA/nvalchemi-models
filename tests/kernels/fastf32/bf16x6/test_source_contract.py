@@ -239,7 +239,16 @@ def test_complete_linear_kernels_expand_the_shared_bf16x6_ops() -> None:
             assert "accumulate_bf16x6_tile" not in calls
         else:
             assert calls.count("accumulate_bf16x6_tile") == 1
-            assert "cute.gemm" not in calls
+            fp16_gemms = [
+                node
+                for branch in ast.walk(tree)
+                if isinstance(branch, ast.If)
+                and ast.unparse(branch.test) == "cutlass.const_expr(self.fp16x3)"
+                for statement in branch.body
+                for node in ast.walk(statement)
+                if isinstance(node, ast.Call) and _name(node.func) == "cute.gemm"
+            ]
+            assert len(fp16_gemms) == calls.count("cute.gemm") == 3
 
 
 def test_grouped_linear_compile_keys_specialize_the_static_path_width() -> None:

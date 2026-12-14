@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Static planning for architecture-native grouped BF16x6 forward and input dX.
+Static planning for architecture-native grouped forward and input dX.
 
-Preparation folds path coefficients into frozen square path matrices, creates
-their three-term BF16 residual representations, and builds the forward and
-reversed reduction tables.  Those operations happen once; each direction then
-needs a single CuTe DSL kernel launch.
+Preparation folds path coefficients into frozen square matrices, packs their
+residual representations, and builds the forward and reverse reduction tables.
+Adaptive FP16x3 computes row scales for each call before launching the GEMM.
 """
 
 from __future__ import annotations
@@ -68,6 +67,7 @@ BACKEND = GROUPED_SM90_BACKEND
 
 SchedulerPolicy = Literal["nvidia", "balanced"]
 CTACapPerSM = Literal[1, 2, 3, 4]
+GroupedArithmetic = Literal["bf16x6", "fp16x3"]
 
 
 def _validate_path_width(value: object, *, name: str = "path_width") -> int:
@@ -353,6 +353,7 @@ def _pack_weights(
     paths: tuple[GroupedLinearPath, ...],
     *,
     path_width: int = PATH_WIDTH,
+    arithmetic: GroupedArithmetic = "bf16x6",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # Canonical matrices are [input, output].  A direction kernel consumes
     # [destination, source], hence forward transposes and dX does not.
@@ -369,6 +370,18 @@ def _pack_weights(
             path_width,
             path_width,
         )
+        if arithmetic == "fp16x3":
+            scaled = canonical * 256.0
+            leading = scaled.to(torch.float16)
+            if not bool(torch.isfinite(leading).all().item()):
+                raise ValueError("scaled grouped FP16x3 weights must be finite and fit FP16")
+            residual = (scaled - leading.float()).to(torch.float16)
+            return (
+                leading.transpose(-2, -1).contiguous(),
+                residual.transpose(-2, -1).contiguous(),
+                leading,
+                residual,
+            )
         backward = pack_bf16x6_weights(
             canonical,
             name="coefficient-scaled weights",
@@ -384,7 +397,7 @@ def _pack_weights(
 
 @dataclass(frozen=True, slots=True)
 class _PreparedWeightPack:
-    """Immutable BF16x6 forward/dX weights with stale-state guards."""
+    """Immutable forward/dX weights with stale-state guards."""
 
     forward_big: torch.Tensor = field(repr=False)
     forward_small: torch.Tensor = field(repr=False)
@@ -410,9 +423,14 @@ def _prepare_weight_pack(
     path_width: int,
     guard_sources: Sequence[torch.Tensor] | None = None,
     retain_source_guards: bool = True,
+    arithmetic: GroupedArithmetic = "bf16x6",
 ) -> tuple[_PreparedWeightPack, Callable[..., torch.Tensor]]:
     """Split canonical frozen weights once for matched forward and dX."""
     tensors, route_count, block_guards = _validate_weights(weights, path_width=path_width)
+    if arithmetic == "fp16x3" and (
+        route_count < 2 or _runtime_backend(tensors[0].device) != GROUPED_SM90_BACKEND
+    ):
+        raise ValueError("adaptive grouped FP16x3 requires a multi-route SM90 plan")
     run_direction = _load_grouped_backend(tensors[0].device)
     if len(tensors) != len(paths):
         raise ValueError("weights and paths must have the same non-zero length")
@@ -427,6 +445,7 @@ def _prepare_weight_pack(
         tensors,
         paths,
         path_width=path_width,
+        arithmetic=arithmetic,
     )
     # Recheck every block once to catch mutation during preparation. Runtime
     # can retain fewer root-equivalent guards for specialized dense matrices.
@@ -546,7 +565,7 @@ class GroupedLinearOperands:
 
 @dataclass(frozen=True, slots=True)
 class PreparedGroupedLinear:
-    """Prepared one-forward-launch/one-input-adjoint-launch grouped plan.
+    """Prepared grouped linear and input adjoint.
 
     Weights are frozen and autograd is provided only for ``source``.  The
     source row count may vary between calls and must remain positive.  Complete
@@ -614,8 +633,15 @@ class PreparedGroupedLinear:
         return self._operands
 
     @property
+    def arithmetic(self) -> GroupedArithmetic:
+        """Return the arithmetic used by the frozen weight pack."""
+        return "fp16x3" if self._weights.forward_big.dtype == torch.float16 else "bf16x6"
+
+    @property
     def backend(self) -> str:
-        """Return the runtime implementation selected for the plan's device."""
+        """Return the runtime implementation selected for the prepared operands."""
+        if self.arithmetic == "fp16x3":
+            return "fp16x3_grouped_rs_bn128"
         return _runtime_backend(self._weights.device)
 
     @property
@@ -742,6 +768,8 @@ class PreparedGroupedLinear:
         self,
         source: torch.Tensor,
         row_tiles: torch.Tensor | None = None,
+        *,
+        input_scales: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self._check_prepared()
         self._validate_source(source, width=self.input_width, name="source")
@@ -758,6 +786,7 @@ class PreparedGroupedLinear:
             scheduler_policy=self.scheduler_policy,
             cta_cap_per_sm=self.forward_cta_cap_per_sm,
             row_tiles=row_tiles,
+            input_scales=input_scales,
             route_count=self.route_count,
             groups_per_route=self.groups_per_route,
             path_width=self.path_width,
@@ -769,6 +798,8 @@ class PreparedGroupedLinear:
         self,
         grad_output: torch.Tensor,
         row_tiles: torch.Tensor | None = None,
+        *,
+        input_scales: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self._check_prepared()
         self._validate_source(
@@ -788,6 +819,7 @@ class PreparedGroupedLinear:
             scheduler_policy=self.scheduler_policy,
             cta_cap_per_sm=self.backward_cta_cap_per_sm,
             row_tiles=row_tiles,
+            input_scales=input_scales,
             route_count=self.route_count,
             groups_per_route=self.groups_per_route,
             path_width=self.path_width,
@@ -932,6 +964,7 @@ def _finish_grouped_linear_preparation(
     guard_sources: Sequence[torch.Tensor] | None = None,
     retain_source_guards: bool = True,
     bias: torch.Tensor | None = None,
+    arithmetic: GroupedArithmetic = "bf16x6",
 ) -> PreparedGroupedLinear:
     """Build tables and packs after public argument validation."""
     if not isinstance(retain_source_guards, bool):
@@ -962,6 +995,7 @@ def _finish_grouped_linear_preparation(
         path_width=path_width,
         guard_sources=guard_sources,
         retain_source_guards=retain_source_guards,
+        arithmetic=arithmetic,
     )
     _validate_backend_tuning(
         packed_weights.device,
@@ -1074,6 +1108,7 @@ def prepare_dense_linear(
     backward_cta_cap_per_sm: CTACapPerSM = 1,
     scheduler_policy: SchedulerPolicy | None = None,
     retain_source_guards: bool = True,
+    arithmetic: GroupedArithmetic = "bf16x6",
 ) -> PreparedGroupedLinear:
     """Prepare one frozen dense FP32 linear and its source adjoint.
 
@@ -1090,13 +1125,18 @@ def prepare_dense_linear(
         retain_source_guards: Keep references to the canonical source weight
             and bias for runtime mutation checks. Set this false only when the
             caller intentionally discards one-time route banks after packing.
+        arithmetic: Opt into adaptive FP16x3 for multi-route SM90 plans. Live
+            inputs and adjoints use per-row scales. Frozen weights must fit
+            in FP16 after multiplication by 256.
 
     Returns
     -------
-        A matched architecture-native BF16x6 forward and dX plan.
+        A matched architecture-native forward and dX plan.
     """
     if not isinstance(weight, torch.Tensor):
         raise TypeError("weight must be a torch.Tensor")
+    if arithmetic not in ("bf16x6", "fp16x3"):
+        raise ValueError("arithmetic must be 'bf16x6' or 'fp16x3'")
     block_k = _validate_block_k(block_k)
     backward_block_k = _resolve_backward_block_k(block_k, backward_block_k)
     forward_cta_cap_per_sm = _validate_cta_cap_per_sm(
@@ -1150,6 +1190,7 @@ def prepare_dense_linear(
         guard_sources=(weight,),
         retain_source_guards=retain_source_guards,
         bias=bias,
+        arithmetic=arithmetic,
     )
 
 
