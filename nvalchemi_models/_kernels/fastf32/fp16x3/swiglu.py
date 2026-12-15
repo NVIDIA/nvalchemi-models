@@ -38,12 +38,12 @@ from nvalchemi_models._kernels.fastf32.fp16x3._backends import (
     backend_for,
     fp16x3_unsupported_reason,
 )
-from nvalchemi_models._kernels.fastf32.fp16x3.linear import (
+from nvalchemi_models._kernels.fastf32.fp16x3.packed_weights import pack_fp16x3_weights
+from nvalchemi_models._kernels.fastf32.linear.fp16x3 import (
     _check_extras,
     extras_grad,
     gemm_with_prefix,
 )
-from nvalchemi_models._kernels.fastf32.fp16x3.packed_weights import pack_fp16x3_weights
 from nvalchemi_models._kernels.fastf32.validation import (
     ParameterBinding,
     is_compiler_visible_tracing,
