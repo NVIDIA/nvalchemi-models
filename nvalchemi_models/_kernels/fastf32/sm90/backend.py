@@ -5,11 +5,10 @@
 
 from __future__ import annotations
 
-from nvalchemi_models._kernels.fastf32._backend_contract import GemmBackendSpec
-from nvalchemi_models._kernels.fastf32.linear._backend_contract import BackendSpec
+from nvalchemi_models._kernels.fastf32._backend_contract import GemmBackendSpec, GroupedGemmBackendSpec
 from nvalchemi_models._kernels.fastf32.registry import SM90
 
-GROUPED_GEMM = BackendSpec(
+GROUPED_GEMM = GroupedGemmBackendSpec(
     name="sm90",
     capability=SM90,
     grouped_gemm_module=("nvalchemi_models._kernels.fastf32.sm90.grouped_gemm"),

@@ -9,9 +9,8 @@ import sys
 import pytest
 
 from nvalchemi_models._kernels.fastf32 import registry
-from nvalchemi_models._kernels.fastf32._backend_contract import GemmBackendSpec
+from nvalchemi_models._kernels.fastf32._backend_contract import GemmBackendSpec, GroupedGemmBackendSpec
 from nvalchemi_models._kernels.fastf32.linear import _registry as linear
-from nvalchemi_models._kernels.fastf32.linear._backend_contract import BackendSpec
 
 
 def test_shared_linear_backends_use_named_exact_capabilities():
@@ -64,7 +63,7 @@ def test_gemm_declarations_use_the_shared_architecture_mapping(capability):
     assert spec.capability == capability
     if capability != registry.SM120:
         grouped = registry.load_backend_spec(
-            capability, registry.BACKEND_MODULES, BackendSpec, export="GROUPED_GEMM"
+            capability, registry.BACKEND_MODULES, GroupedGemmBackendSpec, export="GROUPED_GEMM"
         )
         assert grouped is linear.get_backend_for_capability(capability)
 
@@ -75,12 +74,12 @@ def test_sm120_does_not_advertise_grouped_gemm():
         linear.get_backend_for_capability(registry.SM120)
     with pytest.raises(RuntimeError, match="does not export a valid GROUPED_GEMM spec"):
         registry.load_backend_spec(
-            registry.SM120, registry.BACKEND_MODULES, BackendSpec, export="GROUPED_GEMM"
+            registry.SM120, registry.BACKEND_MODULES, GroupedGemmBackendSpec, export="GROUPED_GEMM"
         )
 
 
 def test_named_declaration_must_match_the_requested_type():
     with pytest.raises(RuntimeError, match="does not export a valid FP16X3_GEMM spec"):
         registry.load_backend_spec(
-            registry.SM80, registry.BACKEND_MODULES, BackendSpec, export="FP16X3_GEMM"
+            registry.SM80, registry.BACKEND_MODULES, GroupedGemmBackendSpec, export="FP16X3_GEMM"
         )
