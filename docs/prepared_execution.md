@@ -107,6 +107,19 @@ compatible changes. Build a new predictor if you change whether charge or spin
 is supplied. For a merged checkpoint, every system must match the checkpoint's
 stored composition and conditioning. See [UMA model families](model_families.md#uma).
 
+## Use optimized MACE execution
+
+Bind an eligible float32 MACE-MPA-0 checkpoint in evaluation mode on a CUDA
+GPU with compute capability 8.0 or 9.0. Supply positions and a full reciprocal
+COO neighbor list with at least one edge pair. Use `make_predictor` to bind the
+optimized execution to the example system.
+
+```python
+optimized = prepare_execution(mace_model, mode="optimized", state="specialized")
+predict_optimized = make_predictor(optimized, mace_batch, request)
+optimized_outputs = predict_optimized(mace_batch)
+```
+
 ## State ownership and updates
 
 A live execution observes compatible in-place parameter and buffer updates. It

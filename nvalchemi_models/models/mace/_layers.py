@@ -38,6 +38,7 @@ from torch import nn
 
 from nvalchemi_models.nn._cueq.config import CueqConfig
 from nvalchemi_models.nn._cueq.ops import (
+    BucketedSegmentedPolynomial,
     ReshapeIrreps,
     make_edge_tensor_product_convolution,
     make_equivariant_linear,
@@ -47,6 +48,83 @@ from nvalchemi_models.nn._graph import scatter_sum
 from nvalchemi_models.nn._o3.irreps import Irrep, Irreps
 from nvalchemi_models.nn._o3.linear import SpeciesEquivariantLinear
 from nvalchemi_models.nn._o3.nonlinear import FullyConnectedNet
+
+
+def _apply_indexed_skip(
+    skip: nn.Module,
+    features: torch.Tensor,
+    species_index: torch.Tensor,
+    plan: object | None,
+) -> torch.Tensor:
+    """Pass a predictor-owned schedule only to an installed indexed skip."""
+    if plan is None:
+        return skip(features, species_index)
+    return skip(features, species_index, _fastf32_plan=plan)
+
+
+def _apply_edge_tensor_product(
+    operation: nn.Module,
+    node_feats: torch.Tensor,
+    edge_attrs: torch.Tensor,
+    tp_weights: torch.Tensor,
+    edge_index: torch.Tensor,
+    exact_rows: int | None,
+    pair_features: bool = False,
+) -> torch.Tensor:
+    """Use exact rows only inside the authenticated MACE optimized route.
+
+    Native calls remain unchanged. Optimized calls reproduce the existing
+    convolution's layout wiring and bypass its native atom-capacity wrapper;
+    the pair-feature ABI never escapes into shared cuEquivariance wrappers.
+    """
+    if exact_rows is None and not pair_features:
+        return operation(node_feats, edge_attrs, tp_weights, edge_index)
+    if exact_rows is None or node_feats.shape[0] != exact_rows:
+        raise RuntimeError("the optimized convolution extent does not match its system plan")
+    if operation.transpose_in1 is not None:
+        node_feats = operation.transpose_in1(node_feats)
+    if operation.transpose_in2 is not None:
+        edge_attrs = operation.transpose_in2(edge_attrs)
+    polynomial = operation.segmented_polynomial
+    # Installed MACE TP adapters subclass this wrapper but supply their own
+    # optimized forward. Only the unmodified native wrapper may be unwrapped.
+    native_bucket = type(polynomial) is BucketedSegmentedPolynomial
+    if native_bucket:
+        polynomial = polynomial.segmented_polynomial
+    arguments = (
+        [tp_weights, node_feats, edge_attrs],
+        {1: edge_index[0]},
+        {0: node_feats},
+        {0: edge_index[1]},
+    )
+    if native_bucket:
+        if pair_features:
+            raise RuntimeError("native tensor products do not accept pair-major features")
+        output = polynomial(*arguments)[0]
+    else:
+        options = {"_exact_rows": exact_rows}
+        if pair_features:
+            options["_fastf32_pair_features"] = True
+        output = polynomial(*arguments, **options)[0]
+    if operation.transpose_out is not None:
+        output = operation.transpose_out(output)
+    return output
+
+
+def _scatter_density(
+    edge_density: torch.Tensor,
+    receiver: torch.Tensor,
+    num_nodes: int,
+    *,
+    pair_features: bool,
+) -> torch.Tensor:
+    """Reuse each pair density at both endpoints without expanding features."""
+    if not pair_features:
+        return scatter_sum(edge_density, receiver, num_nodes)
+    pairs = edge_density.shape[0]
+    return scatter_sum(edge_density, receiver[:pairs], num_nodes) + scatter_sum(
+        edge_density, receiver[pairs:], num_nodes
+    )
 
 
 def _selected_operation(
@@ -411,6 +489,9 @@ class RealAgnosticDensityInteractionBlock(InteractionBlock):
         *,
         operation_table: Mapping[str, Callable[..., Any]] | None = None,
         operation_path: str | None = None,
+        _fastf32_skip_plan: object | None = None,
+        _fastf32_exact_rows: int | None = None,
+        _fastf32_pair_features: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute the density-normalized message with the species skip folded in.
 
@@ -447,12 +528,20 @@ class RealAgnosticDensityInteractionBlock(InteractionBlock):
         if cutoff is not None:
             tp_weights = tp_weights * cutoff
             edge_density = edge_density * cutoff
-        density = scatter_sum(edge_density, receiver, num_nodes)
-        message = _selected_operation(operation_table, operation_path, self.conv_tp)(
-            node_feats, edge_attrs, tp_weights, edge_index
+        density = _scatter_density(
+            edge_density, receiver, num_nodes, pair_features=_fastf32_pair_features
+        )
+        message = _apply_edge_tensor_product(
+            _selected_operation(operation_table, operation_path, self.conv_tp),
+            node_feats,
+            edge_attrs,
+            tp_weights,
+            edge_index,
+            _fastf32_exact_rows,
+            _fastf32_pair_features,
         )
         message = self.linear(message) / (density + 1)
-        message = self.skip_tp(message, species_index)
+        message = _apply_indexed_skip(self.skip_tp, message, species_index, _fastf32_skip_plan)
         return self.reshape(message), None
 
 
@@ -523,6 +612,9 @@ class RealAgnosticDensityResidualInteractionBlock(InteractionBlock):
         *,
         operation_table: Mapping[str, Callable[..., Any]] | None = None,
         operation_path: str | None = None,
+        _fastf32_skip_plan: object | None = None,
+        _fastf32_exact_rows: int | None = None,
+        _fastf32_pair_features: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute the density-normalized message and input-derived residual ``sc``.
 
@@ -552,16 +644,24 @@ class RealAgnosticDensityResidualInteractionBlock(InteractionBlock):
         """
         receiver = edge_index[1]
         num_nodes = node_feats.shape[0]
-        sc = self.skip_tp(node_feats, species_index)
+        sc = _apply_indexed_skip(self.skip_tp, node_feats, species_index, _fastf32_skip_plan)
         node_feats = self.linear_up(node_feats)
         tp_weights = self.conv_tp_weights(edge_feats)
         edge_density = torch.tanh(self.density_fn(edge_feats) ** 2)
         if cutoff is not None:
             tp_weights = tp_weights * cutoff
             edge_density = edge_density * cutoff
-        density = scatter_sum(edge_density, receiver, num_nodes)
-        message = _selected_operation(operation_table, operation_path, self.conv_tp)(
-            node_feats, edge_attrs, tp_weights, edge_index
+        density = _scatter_density(
+            edge_density, receiver, num_nodes, pair_features=_fastf32_pair_features
+        )
+        message = _apply_edge_tensor_product(
+            _selected_operation(operation_table, operation_path, self.conv_tp),
+            node_feats,
+            edge_attrs,
+            tp_weights,
+            edge_index,
+            _fastf32_exact_rows,
+            _fastf32_pair_features,
         )
         message = self.linear(message) / (density + 1)
         return self.reshape(message), sc

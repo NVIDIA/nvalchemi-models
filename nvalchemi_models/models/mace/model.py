@@ -337,6 +337,28 @@ class MACEModel(NativeModelBase):
             )
         return tuple(bindings)
 
+    def _prepare_optimized_execution(
+        self, *, example_inputs: Mapping[str, torch.Tensor] | None
+    ) -> nn.Module:
+        """Prepare MACE packs on the runtime-owned captured snapshot only.
+
+        Parameters
+        ----------
+        example_inputs : mapping of str to torch.Tensor or None
+            Optional model-shape evidence. Atom-specific schedules are prepared
+            later by each predictor, never installed globally on this snapshot.
+
+        Returns
+        -------
+        torch.nn.Module
+            Private owner of immutable MACE numerical packs.
+        """
+        from nvalchemi_models.models.mace._backends.fastf32.execution import (
+            prepare_optimized_mace,
+        )
+
+        return prepare_optimized_mace(self, example_inputs=example_inputs)
+
     def make_predictor(
         self,
         example_batch: Mapping[str, torch.Tensor | int],
@@ -736,6 +758,10 @@ class MACEModel(NativeModelBase):
         edge_vectors: torch.Tensor,
         edge_distances: torch.Tensor | None = None,
         operation_table: Mapping[str, Callable[..., torch.Tensor]] | None = None,
+        *,
+        _fastf32_system_plan: object | None = None,
+        _fastf32_exact_rows: int | None = None,
+        _fastf32_pair_features: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the full message-passing forward pass and energy assembly.
 
@@ -752,6 +778,13 @@ class MACEModel(NativeModelBase):
         operation_table : mapping of str to callable or None, optional
             Invocation-local replacements keyed by private MACE operation path.
             Missing paths preserve the original fused operation.
+        _fastf32_system_plan : object or None, optional
+            Private indexed-skip schedules owned by the calling predictor.
+        _fastf32_exact_rows : int or None, optional
+            Fixed atom extent authenticated by that system plan.
+        _fastf32_pair_features : bool, default False
+            Compute features only on the representative half of authenticated
+            reciprocal edges. Canonical callers never set this private option.
 
         Returns
         -------
@@ -766,18 +799,44 @@ class MACEModel(NativeModelBase):
         is never assigned to model state, and all canonical layouts and
         checkpoint keys remain unchanged.
         """
-        if edge_distances is None:
-            edge_distances = torch.linalg.vector_norm(edge_vectors, dim=1)
-        lengths = edge_distances.unsqueeze(-1).to(dtype=self.model_dtype)
-        edge_attrs = self.spherical_harmonics(edge_vectors)
-        edge_feats, cutoff = self.radial_embedding(lengths, prepared.atomic_numbers, edge_index)
+        if _fastf32_system_plan is None:
+            if _fastf32_exact_rows is not None or _fastf32_pair_features:
+                raise RuntimeError("optimized features require an authenticated system plan")
+            skip_plans = (None,) * len(self.interactions)
+        else:
+            if _fastf32_exact_rows != _fastf32_system_plan.rows:
+                raise RuntimeError("optimized row extent does not match the system plan")
+            skip_plans = _fastf32_system_plan.bound_skips
+            if len(skip_plans) != len(self.interactions):
+                raise RuntimeError("the optimized predictor has an incomplete indexed-skip plan")
+        feature_edges = edge_index
+        feature_vectors = edge_vectors
+        feature_distances = edge_distances
+        if _fastf32_pair_features:
+            pairs = edge_index.shape[1] // 2
+            feature_edges = edge_index[:, :pairs]
+            feature_vectors = edge_vectors[:pairs]
+            if edge_distances is not None:
+                feature_distances = edge_distances[:pairs]
+        if feature_distances is None:
+            feature_distances = torch.linalg.vector_norm(feature_vectors, dim=1)
+        lengths = feature_distances.unsqueeze(-1).to(dtype=self.model_dtype)
+        edge_attrs = self.spherical_harmonics(feature_vectors)
+        edge_feats, cutoff = self.radial_embedding(lengths, prepared.atomic_numbers, feature_edges)
         node_feats = self.node_embedding(prepared.species_index)
 
         node_es_list: list[torch.Tensor] = []
         node_feats_list: list[torch.Tensor] = []
-        for index, (interaction, product) in enumerate(
-            zip(self.interactions, self.products, strict=True)
+        for index, (interaction, product, skip_plan) in enumerate(
+            zip(self.interactions, self.products, skip_plans, strict=True)
         ):
+            optimized_options = {}
+            if _fastf32_system_plan is not None:
+                optimized_options = {
+                    "_fastf32_skip_plan": skip_plan,
+                    "_fastf32_exact_rows": _fastf32_exact_rows,
+                    "_fastf32_pair_features": _fastf32_pair_features,
+                }
             node_feats, sc = interaction(
                 species_index=prepared.species_index,
                 node_feats=node_feats,
@@ -787,6 +846,7 @@ class MACEModel(NativeModelBase):
                 cutoff=cutoff,
                 operation_table=operation_table,
                 operation_path=f"interactions.{index}.conv_tp",
+                **optimized_options,
             )
             node_feats = product(
                 node_feats=node_feats,
@@ -805,8 +865,13 @@ class MACEModel(NativeModelBase):
             node_es_list.append(node_es.squeeze(-1))
 
         network_node_energy = torch.sum(torch.stack(node_es_list, dim=0), dim=0)
+        pair_lengths = (
+            torch.cat((lengths, lengths), dim=0)
+            if _fastf32_pair_features and self.config.pair_repulsion
+            else lengths
+        )
         pair_node_energy = (
-            self.pair_repulsion_fn(lengths.squeeze(-1), prepared.atomic_numbers, edge_index)
+            self.pair_repulsion_fn(pair_lengths.squeeze(-1), prepared.atomic_numbers, edge_index)
             if self.config.pair_repulsion
             else None
         )

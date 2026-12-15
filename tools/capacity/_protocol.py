@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 MODES = ("EFS", "training")
+FASTF32_MODELS = frozenset({"mace-mpa-0", "uma-s-1p2p1-omat", "uma-m-1p1-omat"})
 
 
 @dataclass(frozen=True)
@@ -40,7 +41,7 @@ def execution_for(
     mode : str
         ``"EFS"`` inference or ``"training"`` workload.
     variant : str or None, optional
-        Opt into ``"fastf32"`` for native UMA EFS; defaults preserve existing curves.
+        Opt into ``"fastf32"`` for native UMA or MACE EFS.
 
     Returns
     -------
@@ -62,8 +63,8 @@ def execution_for(
     if variant is not None:
         if variant != "fastf32":
             raise ValueError(f"unsupported capacity variant: {variant}")
-        if (family, implementation, mode) != ("uma", "native", "EFS"):
-            raise ValueError("FastF32 capacity supports native UMA EFS inference only")
+        if family not in {"uma", "mace"} or (implementation, mode) != ("native", "EFS"):
+            raise ValueError("FastF32 capacity supports native UMA and MACE EFS inference only")
         return Execution(implementation, mode, "compiled", variant)
     if family == "uma":
         if implementation == "upstream":
