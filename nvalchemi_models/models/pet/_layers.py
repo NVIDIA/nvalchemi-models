@@ -360,6 +360,9 @@ class PETTransformerLayer(nn.Module):
         double_backward: bool,
         operation_table: OperationTable | None = None,
         operation_path: str | None = None,
+        tokens: torch.Tensor | None = None,
+        fuse_residuals: bool = False,
+        next_layer: PETTransformerLayer | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Update the node features and edge tokens.
 
@@ -377,11 +380,19 @@ class PETTransformerLayer(nn.Module):
             Optional per-call operation replacements.
         operation_path : str or None, optional
             This layer's path prefix in ``operation_table``.
+        tokens : torch.Tensor or None, optional
+            Packed center and edge rows supplied by the previous projection.
+        fuse_residuals : bool, optional
+            Enable the fused Pre-LN update and run the node update before the edge MLP.
+        next_layer : PETTransformerLayer or None, optional
+            In the fused schedule, supplies the center projection for the next input buffer.
 
         Returns
         -------
         tuple of torch.Tensor
             Updated node features ``(N, d_node)`` and edge tokens ``(E, d_model)``.
+            With ``next_layer`` in the fused schedule, the second tensor is the
+            next layer's packed input, with center rows before the updated edges.
 
         Notes
         -----
@@ -391,35 +402,62 @@ class PETTransformerLayer(nn.Module):
         reference PET.
         """
         num_atoms = node.shape[0]
-        center_contraction = self.center_contraction
-        tokens = _concat_rows(
-            node if center_contraction is None else center_contraction(node),
-            edges,
-            exact_rows=layout.exact_rows,
-        )
+        if tokens is None:
+            center_contraction = self.center_contraction
+            tokens = _concat_rows(
+                node if center_contraction is None else center_contraction(node),
+                edges,
+                exact_rows=layout.exact_rows,
+            )
         attention_path = None if operation_path is None else f"{operation_path}.attention"
         pre_ln = self.transformer_type == "pre_ln"
-        attended = self.attention(
-            self.norm_attention(tokens) if pre_ln else tokens,
-            layout,
-            double_backward=double_backward,
-            operation_table=operation_table,
-            operation_path=attention_path,
-        )
-        if pre_ln:
-            new_center = attended[:num_atoms]
-            edges = edges + attended[num_atoms:]
-            edges = edges + self.mlp(self.norm_mlp(edges))
-        else:
-            tokens = self.norm_attention(tokens + attended)
-            tokens = self.norm_mlp(tokens + self.mlp(tokens))
-            new_center, edges = tokens[:num_atoms], tokens[num_atoms:]
+        if fuse_residuals and not pre_ln:
+            raise ValueError("fused residuals require a Pre-LN transformer layer")
 
-        if self.expanded_node_features:
+        if fuse_residuals and getattr(self.attention, "adds_edge_residual", False):
+            # Use the edge view so the residual gradient accumulates into the packed buffer.
+            new_center, edges = self.attention.forward_residual(
+                self.norm_attention(tokens),
+                layout,
+                tokens[num_atoms:],
+                double_backward=double_backward,
+                operation_table=operation_table,
+                operation_path=attention_path,
+            )
+        else:
+            attended = self.attention(
+                self.norm_attention(tokens) if pre_ln else tokens,
+                layout,
+                double_backward=double_backward,
+                operation_table=operation_table,
+                operation_path=attention_path,
+            )
+            if pre_ln:
+                new_center = attended[:num_atoms]
+                edges = edges + attended[num_atoms:]
+            else:
+                tokens = self.norm_attention(tokens + attended)
+                tokens = self.norm_mlp(tokens + self.mlp(tokens))
+                new_center, edges = tokens[:num_atoms], tokens[num_atoms:]
+
+        if pre_ln and not fuse_residuals:
+            edges = edges + self.mlp(self.norm_mlp(edges))
+
+        if not self.expanded_node_features:
+            node = new_center
+        elif fuse_residuals:
+            node = _add_residual(self.center_expansion, new_center, node)
+            node = _add_residual(self.center_mlp, self.norm_center_features(node), node)
+        else:
             node = node + self.center_expansion(new_center)
             node = node + self.center_mlp(self.norm_center_features(node))
-        else:
-            node = new_center
+
+        if fuse_residuals:
+            prefix = None
+            if next_layer is not None:
+                center_contraction = next_layer.center_contraction
+                prefix = node if center_contraction is None else center_contraction(node)
+            edges = _add_residual(self.mlp, self.norm_mlp(edges), edges, prefix)
         return node, edges
 
 
@@ -436,6 +474,7 @@ class PETTransformer(nn.Module):
 
     def __init__(self, num_layers: int, **layer_options: Any) -> None:
         super().__init__()
+        self.fuse_residuals = False
         self.layers = nn.ModuleList(PETTransformerLayer(**layer_options) for _ in range(num_layers))
 
     def forward(
@@ -447,6 +486,7 @@ class PETTransformer(nn.Module):
         double_backward: bool,
         operation_table: OperationTable | None = None,
         operation_path: str | None = None,
+        tokens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run every transformer layer in order.
 
@@ -464,15 +504,27 @@ class PETTransformer(nn.Module):
             Optional per-call operation replacements.
         operation_path : str or None, optional
             This module's path prefix in ``operation_table``.
+        tokens : torch.Tensor or None, optional
+            First-layer token buffer, already filled by the folded edge projection.
 
         Returns
         -------
         tuple of torch.Tensor
             Updated node features ``(N, d_node)`` and edge tokens
             ``(E, d_model)``.
+
+        Notes
+        -----
+        With fused residuals, each intermediate layer returns the next
+        attention buffer. Its trailing rows are the updated edge tokens.
         """
+        if not self.fuse_residuals:
+            tokens = None
         for index, layer in enumerate(self.layers):
-            node, edges = layer(
+            next_layer = None
+            if self.fuse_residuals and index + 1 < len(self.layers):
+                next_layer = self.layers[index + 1]
+            node, output = layer(
                 node,
                 edges,
                 layout,
@@ -481,7 +533,15 @@ class PETTransformer(nn.Module):
                 operation_path=(
                     None if operation_path is None else f"{operation_path}.layers.{index}"
                 ),
+                tokens=tokens,
+                fuse_residuals=self.fuse_residuals,
+                next_layer=next_layer,
             )
+            if next_layer is None:
+                edges = output
+            else:
+                tokens = output
+                edges = tokens[node.shape[0] :]
         return node, edges
 
 
@@ -500,6 +560,19 @@ def _concat_rows(
     if exact_rows and torch.compiler.is_compiling():
         return F.pad(head, (0, 0, 0, tail.shape[0])) + F.pad(tail, (0, 0, head.shape[0], 0))
     return torch.cat((head, tail), dim=0)
+
+
+def _add_residual(
+    module: nn.Module,
+    features: torch.Tensor,
+    residual: torch.Tensor,
+    prefix: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``cat(prefix, residual + module(features))`` (no ``cat`` without a prefix)."""
+    if getattr(module, "supports_fused_output", False):
+        return module(features, residual, prefix=prefix)
+    out = residual + module(features)
+    return out if prefix is None else torch.cat((prefix, out), dim=0)
 
 
 class PETGNNLayer(nn.Module):
@@ -576,9 +649,19 @@ class PETGNNLayer(nn.Module):
         Notes
         -----
         The node enters the transformer as the central token with zero
-        attention bias.
+        attention bias. With folded edge tokens and residual fusion, the edge
+        projection appends its output directly to the central rows.
         """
-        edges = self.edge_tokens(neighbors.geometry_features, neighbors.neighbor_species, messages)
+        inputs = (neighbors.geometry_features, neighbors.neighbor_species, messages)
+        tokens = None
+        if self.trans.fuse_residuals and self.folded_edge_tokens is not None:
+            center_contraction = self.trans.layers[0].center_contraction
+            tokens = self.folded_edge_tokens(
+                *inputs, prefix=node if center_contraction is None else center_contraction(node)
+            )
+            edges = tokens[node.shape[0] :]
+        else:
+            edges = self.edge_tokens(*inputs)
         return self.trans(
             node,
             edges,
@@ -586,6 +669,7 @@ class PETGNNLayer(nn.Module):
             double_backward=double_backward,
             operation_table=operation_table,
             operation_path=None if operation_path is None else f"{operation_path}.trans",
+            tokens=tokens,
         )
 
     def edge_tokens(

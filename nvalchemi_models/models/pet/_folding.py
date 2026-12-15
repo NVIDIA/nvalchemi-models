@@ -3,6 +3,9 @@
 
 """Exact algebraic weight folding for frozen PET inference.
 
+``prepare_execution(model, mode="optimized")`` folds before installing the
+fused attention and FP16x3 kernels. ``apply_inference_folding`` returns a
+standalone frozen :class:`PETModel` copy.
 The rewrites preserve energies and forces up to FP32 rounding. Tables and
 weights are computed in float64 and stored in float32.
 
@@ -13,6 +16,8 @@ State dict
 ----------
 Folding replaces the edge token and combination modules on the copy.
 Save canonical checkpoints and fold after loading.
+``apply_matmul_precision(..., fold=True)`` folds before swapping Linears or
+fusing blocks.
 """
 
 from __future__ import annotations
@@ -128,12 +133,14 @@ class FoldedEdgeTokens(nn.Module):
         geometry_features: torch.Tensor,
         neighbor_species: torch.Tensor,
         messages: torch.Tensor,
+        prefix: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Build edge tokens from the species lookup and folded projections.
 
         The geometry projection uses four multiply-adds per output feature,
         which Inductor can fuse with the species lookup. Add the message
         projection when present, then apply SiLU and the final Linear.
+        With a prefix, append the final Linear's output to the existing rows.
         """
         w = self.geometry_weight
         g = geometry_features
@@ -141,15 +148,20 @@ class FoldedEdgeTokens(nn.Module):
         if self.message_linear is not None:
             hidden = hidden + self.message_linear(messages)
         hidden = hidden + g[:, 0:1] * w[0] + g[:, 1:2] * w[1] + g[:, 2:3] * w[2] + g[:, 3:4] * w[3]
-        return self.output_linear(F.silu(hidden))
+        if prefix is None:
+            return self.output_linear(F.silu(hidden))
+        if getattr(self.output_linear, "supports_fused_output", False):
+            return self.output_linear(F.silu(hidden), prefix=prefix)
+        return torch.cat((prefix, self.output_linear(F.silu(hidden))), dim=0)
 
 
 # --------------------------------
 # Reverse-edge combination folding
 # --------------------------------
-# Each edge and its reverse produce rows [x | y] and [y | x]. Folding shares
-# their LayerNorm statistics and reduces the first Linear's work.
-# See ``FoldedCombination`` for the derivation.
+# Each edge and its reverse produce two rows with swapped feature halves,
+# [x | y] and [y | x]. Folding computes their shared LayerNorm statistics
+# once and uses two narrower projections to halve the first Linear's work.
+# The MLP runs with each pair's rows adjacent before returning to edge order.
 
 
 def _pair_plan(reverse_index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -171,7 +183,7 @@ def _pair_plan(reverse_index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     ``row_pairs`` map between edge order and adjacent pair order.
     """
     num_rows = reverse_index.shape[0]
-    # Keep space for every edge row, including unused rows.
+    # Room for every edge row (see _slot_rows), not only the pairs.
     num_pairs = (num_rows + 1) // 2
     reverse = reverse_index.long()
     rows = torch.arange(num_rows, device=reverse.device)
@@ -191,9 +203,23 @@ def _pair_plan(reverse_index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return torch.stack((lower, upper), dim=1).flatten(), row_pairs
 
 
+def _slot_rows(row_pairs: torch.Tensor, num_slots: int) -> torch.Tensor:
+    """Map each MLP output row to the edge row where its result belongs.
+
+    Paired rows use their pair-buffer positions. Unpaired rows fill the
+    remaining slots in edge order. Any unused slot is ``-1``.
+    """
+    dead = row_pairs < 0
+    num_paired = row_pairs.shape[0] - dead.sum()
+    slots = torch.where(dead, num_paired + torch.cumsum(dead, dim=0) - 1, row_pairs)
+    rows = torch.arange(row_pairs.shape[0], dtype=torch.int32, device=row_pairs.device)
+    empty = torch.full((num_slots,), -1, dtype=torch.int32, device=row_pairs.device)
+    return empty.scatter(0, slots, rows)
+
+
 # These custom ops replace LayerNorm and SiLU on both rows of each reverse
-# pair. Their setup contexts save the tensors the custom backwards need to
-# compute gradients. Inductor decomposes them so they still fuse with neighboring work.
+# pair. Their custom backwards save only the outputs needed for those gradients.
+# Inductor decomposes them so they still fuse with neighboring work.
 
 
 def _pair_norm(pairs: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -231,19 +257,18 @@ def _pair_norm_setup_context(ctx, inputs, output) -> None:
 
 
 def _pair_norm_backward(ctx, grad_sum, grad_difference, grad_rstd):
-    # ``total`` and ``difference`` are t = a + b and q = a - b, where a and b
-    # are the normalized input halves. Their gradients give gradients
-    # grad_sum + grad_difference and grad_sum - grad_difference for a and b.
-    # In LayerNorm's backward over 2d features, mean(g) is sum(grad_sum) / d
-    # and mean(g * xhat) is sum(grad_sum * t + grad_difference * q) / (2d).
-    # The returned rstd also contributes through grad_rstd.
+    # With a = (s + t) / 2 and b = (s - t) / 2 the normalized halves and
+    # g_a = g_s + g_t, g_b = g_s - g_t their gradients, the LayerNorm backward
+    # rstd * (g - mean(g) - xhat * mean(g * xhat)) over the 2d row has
+    # mean(g) = sum(g_s) / d and g_a a + g_b b = g_s s + g_t t.
+    # rstd also contributes when differentiating this backward.
     total, difference, rstd = ctx.saved_tensors
     d_model = total.shape[1]
     mean_grad = grad_sum.sum(-1, keepdim=True) / d_model
     mean_projection = (grad_sum * total + grad_difference * difference).sum(-1, keepdim=True) / (
         2 * d_model
     )
-    # d(rstd)/dx is -rstd² * xhat / (2d), with xhat = (t ± q) / 2.
+    # d(rstd)/dx is -rstd² * xhat / (2d), with xhat = (s ± t) / 2.
     projection = 0.5 * rstd * (mean_projection + grad_rstd * rstd / (2 * d_model))
     grad_x = rstd * (grad_sum + grad_difference - mean_grad) - (total + difference) * projection
     grad_y = rstd * (grad_sum - grad_difference - mean_grad) - (total - difference) * projection
@@ -295,13 +320,7 @@ _inductor_decomposition.register_decomposition(torch.ops.nvalchemi_pet.pair_silu
 
 
 class FoldedCombination(nn.Module):
-    """Replace reverse concatenation, LayerNorm, first Linear, and SiLU.
-
-    In ``PETModel._combine``, each directed edge's feature vector is
-    concatenated with the feature vector of its reverse edge. The result is
-    passed through LayerNorm, the first Linear, and SiLU. This computes the
-    same activated rows for a reverse pair with less work. The second Linear
-    still runs afterward to produce the final edge features.
+    """``PETModel._combine`` computing each reverse pair once.
 
     Parameters
     ----------
@@ -360,6 +379,9 @@ class FoldedCombination(nn.Module):
     The pair rows are restored to edge order afterward.
     """
 
+    #: Whether ``output_linear`` adds the residual and scatters to edge order.
+    fused_residual = False
+
     def __init__(self, norm: nn.LayerNorm, mlp: nn.Sequential) -> None:
         super().__init__()
         first, activation, second = mlp
@@ -385,11 +407,20 @@ class FoldedCombination(nn.Module):
     ) -> torch.Tensor:
         """Return ``messages + edges + mlp(norm(cat(edges, edges[reverse])))``."""
         pair_rows, row_pairs = _pair_plan(reverse_index)
+        if self.fused_residual:
+            rows = _slot_rows(row_pairs, pair_rows.shape[0])
+            # The same map as pair_rows (the pairs fill the first buffer rows),
+            # read from ``rows``, which the GEMM needs anyway: Inductor then
+            # gathers inside the norm kernel instead of writing the pair buffer.
+            positions = torch.arange(rows.shape[0], device=rows.device)
+            pair_rows = torch.where(positions < (row_pairs >= 0).sum(), rows, -1).long()
         pairs = permute_rows(edges, pair_rows, row_pairs)
         total, difference, _ = torch.ops.nvalchemi_pet.pair_norm(pairs, self.eps)
         hidden = torch.ops.nvalchemi_pet.pair_silu(
             self.plus_linear(total), self.minus_linear(difference)
         )
+        if self.fused_residual:
+            return self.output_linear._forward_mapped(hidden, rows, (messages, edges))
         mixed = self.output_linear(hidden)
         return messages + edges + permute_rows(mixed, row_pairs, pair_rows)
 
@@ -407,7 +438,8 @@ def fold_inference_weights_(
     Parameters
     ----------
     model : PETModel
-        Canonical FP32 model in eval mode with frozen parameters.
+        Canonical FP32 model in eval mode, with frozen parameters and no
+        fused or swapped blocks yet.
     rewrites : tuple of {"edge_tokens", "combination"}, optional
         Rewrites to apply; all by default.
     """
@@ -459,6 +491,11 @@ def apply_inference_folding(
     PETModel
         Folded copy (energies and first derivatives only). Its
         state dict differs from the canonical one (see the module notes).
+
+    Notes
+    -----
+    To combine with tensor-core precision or fused blocks, use
+    ``apply_matmul_precision(model, scheme, fold=True)``, which folds first.
     """
     if getattr(model, "_inference_folding", None) is not None:
         raise ValueError("model is already folded; fold the canonical model instead")

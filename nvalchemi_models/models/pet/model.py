@@ -550,6 +550,26 @@ class PETModel(NativeModelBase):
             expected_model_type=cls,
         )
 
+    def _prepare_optimized_execution(
+        self, *, example_inputs: Mapping[str, torch.Tensor] | None
+    ) -> nn.Module:
+        """Prepare the optimized owner from the runtime's private snapshot.
+
+        Parameters
+        ----------
+        example_inputs : mapping of str to torch.Tensor or None
+            Unused; the owner does not depend on the system.
+
+        Returns
+        -------
+        torch.nn.Module
+            Private owner of the folded model running the fused attention and
+            FP16x3 kernels (see ``nvalchemi_models.models.pet._backends.fastf32.execution``).
+        """
+        from nvalchemi_models.models.pet._backends.fastf32.execution import prepare_optimized_pet
+
+        return prepare_optimized_pet(self, example_inputs=example_inputs)
+
     def make_predictor(
         self,
         example_batch: Mapping[str, torch.Tensor | int | None],
