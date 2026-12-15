@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from nvalchemi_models._kernels.fastf32.linear._backend_contract import BackendSpec
-from nvalchemi_models._kernels.fastf32.registry import SM80, SM90, load_backend_spec
+from nvalchemi_models._kernels.fastf32.registry import (
+    BACKEND_MODULES,
+    SM80,
+    SM90,
+    load_backend_spec,
+)
 from nvalchemi_models._kernels.fastf32.registry import (
     import_backend_component as _import_backend_component,
 )
@@ -20,10 +25,7 @@ from nvalchemi_models._kernels.fastf32.runtime import device_capability
 if TYPE_CHECKING:
     from types import ModuleType
 
-_BACKEND_MODULES = {
-    SM80: "nvalchemi_models._kernels.fastf32.sm80.backend",
-    SM90: "nvalchemi_models._kernels.fastf32.sm90.backend",
-}
+_BACKEND_MODULES = {capability: BACKEND_MODULES[capability] for capability in (SM80, SM90)}
 
 
 def supports_capability(capability: tuple[int, int]) -> bool:
@@ -38,7 +40,9 @@ def supported_capabilities() -> tuple[tuple[int, int], ...]:
 
 @cache
 def _load_backend(capability: tuple[int, int]) -> BackendSpec:
-    return load_backend_spec(capability, _BACKEND_MODULES, BackendSpec)
+    return load_backend_spec(
+        capability, _BACKEND_MODULES, BackendSpec, export="GROUPED_GEMM"
+    )
 
 
 def get_backend_for_capability(capability: tuple[int, int]) -> BackendSpec:

@@ -5,10 +5,11 @@
 
 from __future__ import annotations
 
+from nvalchemi_models._kernels.fastf32._backend_contract import GemmBackendSpec
 from nvalchemi_models._kernels.fastf32.linear._backend_contract import BackendSpec
 from nvalchemi_models._kernels.fastf32.registry import SM80
 
-BACKEND = BackendSpec(
+GROUPED_GEMM = BackendSpec(
     name="sm80",
     capability=SM80,
     grouped_gemm_module=("nvalchemi_models._kernels.fastf32.sm80.grouped_gemm"),
@@ -16,4 +17,12 @@ BACKEND = BackendSpec(
     persistent_cta_caps=((32, 2), (64, 1)),
 )
 
-__all__ = ("BACKEND",)
+FP16X3_GEMM = GemmBackendSpec(
+    name="fp16x3_mma_sm80",
+    capability=SM80,
+    module="nvalchemi_models._kernels.fastf32.common.mma_fp16x3",
+    entry="gemm_fp16x3_mma",
+    gated="nvalchemi_models._kernels.fastf32.common.mma_fp16x3_swiglu",
+)
+
+__all__ = ("GROUPED_GEMM", "FP16X3_GEMM")
