@@ -342,11 +342,11 @@ def gathered_rows(source: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     torch.Tensor
         Gathered matrix with one row per index.
     """
-    if source.shape[0] == 0:
-        return source.new_zeros((rows.shape[0], source.shape[1]))
-    valid = (rows >= 0).unsqueeze(-1)
-    gathered = source.index_select(0, rows.clamp_min(0))
-    return torch.where(valid, gathered, torch.zeros((), dtype=source.dtype, device=source.device))
+    # The last row handles negative indices even when the source has zero
+    # rows. Adaptive neighbor counts can remain symbolic during compilation.
+    padded = torch.cat((source, source.new_zeros((1, source.shape[1]))), dim=0)
+    indices = torch.where(rows >= 0, rows, source.shape[0])
+    return padded.index_select(0, indices)
 
 
 def _scatter_backward(ctx, grad: torch.Tensor, *, needs_input_grad=None):
