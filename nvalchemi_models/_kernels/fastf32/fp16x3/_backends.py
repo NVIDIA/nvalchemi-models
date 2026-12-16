@@ -66,9 +66,9 @@ __all__ = (
     "gemm_fp16x3",
 )
 
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
-from typing import Callable
 
 import torch
 

@@ -19,7 +19,9 @@ def _packed_module(kind):
     if kind == "fp16x3":
         return FP16x3Linear(source.weight, source.bias), "weight", "bias"
     # Guard initialization needs the source projections, not CUDA-packed buffers.
-    module = gated_feed_forward.FP16x3GatedFeedForward.__new__(gated_feed_forward.FP16x3GatedFeedForward)
+    module = gated_feed_forward.FP16x3GatedFeedForward.__new__(
+        gated_feed_forward.FP16x3GatedFeedForward
+    )
     nn.Module.__init__(module)
     module.w_in = source
     module.w_out = nn.Linear(32, 32).eval().requires_grad_(False)
@@ -101,7 +103,9 @@ def cpu_kernels(monkeypatch):
         row_permutation=lambda width, device: torch.arange(2 * width, device=device),
     )
     monkeypatch.setattr(fp16x3, "gemm_fp16x3", gemm)
-    monkeypatch.setattr(gated_feed_forward, "backend_for", lambda device: SimpleNamespace(name="cpu"))
+    monkeypatch.setattr(
+        gated_feed_forward, "backend_for", lambda device: SimpleNamespace(name="cpu")
+    )
     monkeypatch.setattr(gated_feed_forward, "_loaded", lambda backend: (gemm, kernels))
     monkeypatch.setattr(gated_feed_forward, "_kernels", lambda device, backend: (gemm, kernels))
 

@@ -21,7 +21,8 @@ from __future__ import annotations
 __all__ = ("FP16x3Linear", "fp16x3_unsupported_reason")
 
 import copy
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import torch
 from torch import nn

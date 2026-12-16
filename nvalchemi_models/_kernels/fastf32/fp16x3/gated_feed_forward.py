@@ -25,8 +25,9 @@ __all__ = (
 )
 
 import copy
+from collections.abc import Callable
 from functools import lru_cache
-from typing import Any, Callable
+from typing import Any
 
 import torch
 from torch import nn
