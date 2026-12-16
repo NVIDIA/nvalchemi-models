@@ -888,6 +888,14 @@ class _ModelRunner:
             raise TypeError("request must be a PotentialRequest")
         if not training:
             model = _bind_optimized_execution(model, example_batch=example_batch, request=request)
+        if (
+            compile_derivatives
+            and isinstance(model, _PreparedExecution)
+            and model._report.mode == "optimized"
+            and getattr(model._call_model, "_requires_optimized_rebind", None) is None
+        ):
+            # A static compiled predictor only needs the owned frozen model.
+            model = _specialized_execution_for_compilation(model)
         canonical_model, execution_model, report, prepared = _execution_parts(model)
         self._report = report
         self._optimized = prepared and report.mode == "optimized"

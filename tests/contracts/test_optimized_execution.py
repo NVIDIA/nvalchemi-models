@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import types
+import weakref
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
@@ -629,6 +630,39 @@ def test_transform_cannot_hide_unregistered_closure_state(monkeypatch):
         make_predictor(
             _execution(), _batch(), PotentialRequest(("energy",)), auto_convert_inputs=True
         )
+
+
+def test_static_compiled_predictor_releases_original_model(monkeypatch):
+    monkeypatch.setattr(_StaticOwner, "compilation", True)
+    monkeypatch.setattr(
+        compilation,
+        "create_compiled_runner",
+        lambda model, preserve_setup_rng=False, **kw: torch.compile(
+            model, backend="eager", dynamic=True, **kw
+        ),
+    )
+    batch = _batch()
+
+    def prepare(snapshot, *, example_inputs):
+        return _BoundOwner(_StaticOwner(snapshot), batch)
+
+    monkeypatch.setattr(_OptimizedModel, "_prepare_optimized_execution", prepare)
+    source = _OptimizedModel().eval()
+    source_ref = weakref.ref(source)
+    execution = prepare_execution(source, mode="optimized")
+    predictor = make_predictor(
+        execution,
+        batch,
+        PotentialRequest(("energy", "forces")),
+        compile_derivatives=True,
+        auto_convert_inputs=True,
+    )
+
+    assert execution._canonical_model is source
+    expected = predictor(batch)
+    del source, execution
+    assert source_ref() is None
+    torch.testing.assert_close(predictor(batch), expected)
 
 
 def test_failed_static_setup_preserves_source_and_rng(monkeypatch):
