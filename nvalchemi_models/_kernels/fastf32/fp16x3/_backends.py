@@ -39,7 +39,7 @@ against FP64 for each registered backend):
 
 A backend may also name a module with gated (SwiGLU-family) feed-forward
 output operations for its kernel (``gated``; see :class:`GatedKernels` and
-:mod:`.swiglu`): sm90 has them on the WGMMA
+:mod:`.gated_feed_forward`): sm90 has them on the WGMMA
 kernel, sm80 and sm120 on the ``mma.sync`` kernel.
 
 A backend may carry tuned ``options``, bound as keyword arguments of its

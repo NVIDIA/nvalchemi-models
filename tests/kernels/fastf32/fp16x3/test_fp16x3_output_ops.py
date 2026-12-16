@@ -199,7 +199,7 @@ def test_linear_residual_and_prefix(compiled):
 @backend
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 def test_gated_feedforward_residual_and_prefix(compiled):
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import (
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
         FP16x3GatedFeedForward,
         fp16x3_swiglu_unsupported_reason,
     )

@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import nn
 
-from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 from nvalchemi_models._kernels.fastf32.linear import FP16x3Linear
 
 

@@ -9,7 +9,7 @@ Layout:
 - ``../_backend_contract``: GEMM and gated output declarations.
 - ``_backends``: registry and device dispatch using ``sm*/backend.py``.
 - ``../linear/fp16x3``: frozen linear module and PyTorch custom ops.
-- ``swiglu``: frozen gated feed-forward module and PyTorch custom ops.
+- ``gated_feed_forward``: frozen gated feed-forward module and PyTorch custom ops.
 - ``../common``: shared output operations, gate activations, and mma.sync kernels.
 - ``../sm90``: Hopper WGMMA kernels and their gated output operations.
 """

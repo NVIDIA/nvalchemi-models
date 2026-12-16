@@ -125,7 +125,7 @@ def _feedforward(d_model: int, d_ff: int, seed: int = 0):
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize(("d_model", "d_ff"), [(384, 768), (256, 512), (96, 64)])
 def test_feedforward_forward_and_input_gradient(compiled, d_model, d_ff):
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     torch._dynamo.reset()  # a fresh module per case: no recompile-limit carry-over
     source = _feedforward(d_model, d_ff)
@@ -157,7 +157,7 @@ def test_feedforward_forward_and_input_gradient(compiled, d_model, d_ff):
 def test_matches_unfused_fp16x3_path():
     """Same FP16x3 numerics as two FP16x3Linear layers and the separate activation."""
     from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     source = _feedforward(384, 768)
     block = FP16x3GatedFeedForward.from_linears(source.w_in, source.w_out)
@@ -174,7 +174,7 @@ def test_matches_unfused_fp16x3_path():
 
 
 def test_from_linears_fails_closed_and_guards():
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import (
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
         FP16x3GatedFeedForward,
         fp16x3_swiglu_unsupported_reason,
     )
@@ -217,7 +217,7 @@ def test_from_linears_fails_closed_and_guards():
 def test_make_fx_traces_forward_and_gradient():
     from torch.fx.experimental.proxy_tensor import make_fx
 
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     source = _feedforward(128, 256)
     block = FP16x3GatedFeedForward.from_linears(source.w_in, source.w_out)

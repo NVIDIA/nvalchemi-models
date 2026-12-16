@@ -223,7 +223,7 @@ def _max_rel(result: torch.Tensor, reference: torch.Tensor) -> float:
 @pytest.mark.parametrize("backend", BACKEND_CASES)
 @pytest.mark.parametrize("activation", ACTIVATIONS)
 def test_module_forward_and_input_gradient(monkeypatch, backend, activation):
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     monkeypatch.setattr(_backends, "BACKENDS", {**_backends.BACKENDS, CAPABILITY: backend})
     w_in, w_out = _linears(256, 512)
@@ -246,7 +246,7 @@ def test_module_forward_and_input_gradient(monkeypatch, backend, activation):
 @pytest.mark.skipif(not BACKEND_CASES, reason="no FP16x3 gated backend on this device")
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 def test_module_compiles_fullgraph(activation):
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     torch._dynamo.reset()
     w_in, w_out = _linears(128, 256, seed=3)
@@ -265,7 +265,7 @@ def test_module_compiles_fullgraph(activation):
 
 @pytest.mark.skipif(CAPABILITY != SM90, reason="simulates a backend change on sm90")
 def test_prepared_block_runs_only_on_its_backend(monkeypatch):
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     block = FP16x3GatedFeedForward.from_linears(*_linears(128, 256), "silu")
     monkeypatch.setattr(_backends, "BACKENDS", {**_backends.BACKENDS, SM90: _simulated_mma()})
@@ -275,7 +275,7 @@ def test_prepared_block_runs_only_on_its_backend(monkeypatch):
 
 @pytest.mark.skipif(not BACKEND_CASES, reason="no FP16x3 gated backend on this device")
 def test_from_linears_fails_closed():
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import FP16x3GatedFeedForward
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
     w_in, w_out = _linears(64, 128)
     with pytest.raises(ValueError, match="unknown gate activation"):
@@ -301,7 +301,9 @@ def _simulate(monkeypatch, capability):
 
 def test_gated_output_ops_on_every_registered_backend(monkeypatch):
     pytest.importorskip("cutlass.cute")
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import fp16x3_swiglu_unsupported_reason
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
+        fp16x3_swiglu_unsupported_reason,
+    )
 
     modules = {
         SM80: "mma_fp16x3_swiglu",
@@ -323,7 +325,9 @@ def test_gated_output_ops_on_every_registered_backend(monkeypatch):
 
 def test_sm120_gated_output_ops_are_opt_in(monkeypatch):
     pytest.importorskip("cutlass.cute")
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import fp16x3_swiglu_unsupported_reason
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
+        fp16x3_swiglu_unsupported_reason,
+    )
 
     backend = _backends.BACKENDS[SM120]
     _simulate(monkeypatch, SM120)
@@ -342,7 +346,9 @@ def test_backend_without_gated_output_ops_has_a_reason(monkeypatch):
     pytest.importorskip("cutlass.cute")
     import dataclasses
 
-    from nvalchemi_models._kernels.fastf32.fp16x3.swiglu import fp16x3_swiglu_unsupported_reason
+    from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
+        fp16x3_swiglu_unsupported_reason,
+    )
 
     plain = dataclasses.replace(_backends.BACKENDS[SM80], gated=None)
     monkeypatch.setattr(_backends, "BACKENDS", {SM80: plain})

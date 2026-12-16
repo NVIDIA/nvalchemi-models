@@ -7,7 +7,7 @@
 """Gated (SwiGLU-family) output operations for the sm90 FP16x3 WGMMA GEMM (:mod:`.wgmma_fp16x3`).
 
 They let a gated feed-forward block skip its separate memory-bound activation
-kernels (see :mod:`..fp16x3.swiglu`). Each is an
+kernels (see :mod:`..fp16x3.gated_feed_forward`). Each is an
 :class:`~..common.output_ops.TileOutputOps`, compiled into the GEMM kernel itself, and
 generic over a compile-time :class:`~..common.gated.GateActivation` (``h = v *
 f(g)``; sigmoid, SiLU, GELU-tanh):
