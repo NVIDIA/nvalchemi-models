@@ -489,8 +489,6 @@ def test_core_modes_follow_backend_declaration(capability, monkeypatch: pytest.M
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     monkeypatch.setattr(_backends.load_backend(backend), "unavailable_reason", lambda: None)
-    if backend.opt_in is not None:
-        monkeypatch.setenv(backend.opt_in, "1")
 
     device = torch.device("cuda:0")
     assert core_math_unsupported_reason("fp32", device) is None

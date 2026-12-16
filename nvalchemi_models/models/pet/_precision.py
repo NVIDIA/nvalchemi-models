@@ -9,7 +9,7 @@
 - ``"bf16x6"``: nvalchemi_models FastF32 (each FP32 value split into three
   BF16 parts, six products), sm80 and sm90, widths divisible by 128.
 - ``"fp16x3"``: FP16x3 (two power-of-two-scaled FP16 parts, three products at
-  the FP16 rate), per-architecture backends (sm80, sm90; sm120 opt-in),
+  the FP16 rate), per-architecture backends (sm80, sm90, sm120),
   widths divisible by 32. SwiGLU ``PETFeedForward`` blocks also become
   ``FP16x3GatedFeedForward`` (the sigmoid gate and its gradient run in the
   backend's GEMM output operations; ``fp16x3_swiglu=False`` keeps two ``FP16x3Linear``).

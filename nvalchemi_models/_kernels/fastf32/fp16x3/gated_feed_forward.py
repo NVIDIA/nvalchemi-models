@@ -14,7 +14,7 @@
   output step, then computes ``dx = [dv | dg] @ W_in``. Only first-order
   gradients are supported for the input and any residual or prefix.
 - Packing pairs the value and gate rows in the target backend's order.
-  SM90 uses WGMMA. SM80 and opt-in SM120 use ``mma.sync``.
+  SM90 uses WGMMA. SM80 and SM120 use ``mma.sync``.
 """
 
 from __future__ import annotations

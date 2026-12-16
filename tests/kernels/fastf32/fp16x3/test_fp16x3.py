@@ -176,24 +176,15 @@ def test_unregistered_architecture_has_a_reason(monkeypatch):
         _backends.backend_for()
 
 
-def test_opt_in_backend_is_disabled_until_enabled(monkeypatch):
+def test_sm120_backend_is_available_without_opt_in(monkeypatch):
     pytest.importorskip("cutlass.cute")
     from nvalchemi_models._kernels.fastf32.fp16x3 import _backends
 
-    backend = _backends.BACKENDS[(12, 0)]
-    assert backend.opt_in is not None
+    monkeypatch.delenv("PET_DEV_FP16X3_SM120", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(_backends, "_capability", lambda device=None: (12, 0))
-    monkeypatch.delenv(backend.opt_in, raising=False)
-    reason = _backends.fp16x3_unsupported_reason()
-    # The "no backend for sm" wording is what callers' fail-closed checks match.
-    assert reason is not None and "no backend for sm120" in reason and backend.opt_in in reason
-    assert "sm120" not in reason.split("supported:")[1].split(")")[0]
-    with pytest.raises(RuntimeError, match="no backend"):
-        _backends.backend_for()
-    monkeypatch.setenv(backend.opt_in, "1")
     assert _backends.fp16x3_unsupported_reason() is None
-    assert _backends.backend_for() is backend
+    assert _backends.backend_for() is _backends.BACKENDS[(12, 0)]
 
 
 def test_backend_options_are_bound_to_the_entry():

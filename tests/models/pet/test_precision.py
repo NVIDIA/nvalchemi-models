@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 
 import numpy as np
@@ -16,10 +15,8 @@ from nvalchemi_models.models.pet._precision import apply_matmul_precision
 
 CUDA = torch.cuda.is_available()
 CAPABILITY = torch.cuda.get_device_capability() if CUDA else None
-SUPPORTED = {"bf16x6": ((8, 0), (9, 0)), "fp16x3": ((8, 0), (9, 0))}
+SUPPORTED = {"bf16x6": ((8, 0), (9, 0)), "fp16x3": ((8, 0), (9, 0), (12, 0))}
 ENERGY_RTOL = {"bf16x6": 2e-6, "fp16x3": 2e-5}
-if os.environ.get("PET_DEV_FP16X3_SM120") == "1":  # opt-in sm120 backend
-    SUPPORTED["fp16x3"] += ((12, 0),)
 
 
 def _scheme_for_fused() -> str:

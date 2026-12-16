@@ -329,7 +329,7 @@ def test_gated_output_ops_on_every_registered_backend(monkeypatch):
         assert (perm.view(-1, 128)[:, 64:] == perm.view(-1, 128)[:, :64] + 192).all()
 
 
-def test_sm120_gated_output_ops_are_opt_in(monkeypatch):
+def test_sm120_gated_output_ops_are_available_without_opt_in(monkeypatch):
     pytest.importorskip("cutlass.cute")
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
         fp16x3_swiglu_unsupported_reason,
@@ -337,10 +337,7 @@ def test_sm120_gated_output_ops_are_opt_in(monkeypatch):
 
     backend = _backends.BACKENDS[SM120]
     _simulate(monkeypatch, SM120)
-    monkeypatch.delenv(backend.opt_in, raising=False)
-    reason = fp16x3_swiglu_unsupported_reason(384, 768)
-    assert reason is not None and "no backend for sm120" in reason and backend.opt_in in reason
-    monkeypatch.setenv(backend.opt_in, "1")
+    monkeypatch.delenv("PET_DEV_FP16X3_SM120", raising=False)
     assert fp16x3_swiglu_unsupported_reason(384, 768) is None
     gated = backend.load_gated()
     # The sm120 options (compile target, 32-wide folds for its 99 KB of shared
