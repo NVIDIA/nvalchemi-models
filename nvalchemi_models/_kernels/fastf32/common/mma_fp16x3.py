@@ -793,6 +793,8 @@ def gemm_fp16x3_mma(
 
 def _scatter(A, b_hi, b_lo, col_inv, bias, residual, out, rows, fold_k, gpu_arch):
     """The row-mapped form of :func:`gemm_fp16x3_mma` (``rows`` given)."""
+    if out is not None and out.shape[0] == 0:
+        return out
     residual = tuple(_operand(r) for r in residual or ())
     output_ops = scatter_output_ops(bias is not None, len(residual))
     fn = _kernel(output_ops, A, b_hi, b_lo, col_inv, fold_k, gpu_arch)

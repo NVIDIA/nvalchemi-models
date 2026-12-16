@@ -1014,6 +1014,8 @@ def gemm_fp16x3_wgmma(
 
 def _scatter(A, b_hi, b_lo, col_inv, bias, residual, out, rows, config) -> torch.Tensor:
     """The row-mapped form of :func:`gemm_fp16x3_wgmma` (``rows`` given)."""
+    if out is not None and out.shape[0] == 0:
+        return out
     residual = tuple(_operand(r) for r in residual or ())
     fn = _kernel(
         scatter_output_ops(bias is not None, len(residual)), A, b_hi, b_lo, col_inv, *config

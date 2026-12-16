@@ -430,3 +430,51 @@ def test_linear_row_map(compiled):
         torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
     with pytest.raises(ValueError, match="int32"):
         layer._forward_mapped(x, rows.long(), (r0,))
+
+
+@pytest.mark.parametrize("kernel", ["wgmma", "mma"])
+def test_empty_destination_skips_scatter_kernel(monkeypatch, kernel):
+    pytest.importorskip("cutlass.cute")
+    if kernel == "wgmma":
+        from nvalchemi_models._kernels.fastf32.sm90 import wgmma_fp16x3 as module
+
+        gemm = module.gemm_fp16x3_wgmma
+    else:
+        from nvalchemi_models._kernels.fastf32.common import mma_fp16x3 as module
+
+        gemm = module.gemm_fp16x3_mma
+
+    def unexpected_kernel(*args, **kwargs):
+        pytest.fail("An empty destination must not compile or launch a scatter kernel")
+
+    monkeypatch.setattr(module, "_kernel", unexpected_kernel)
+    x = torch.zeros(2, 128)
+    planes = pack_fp16x3_weights(torch.zeros(128, 128))
+    rows = torch.full((2,), -1, dtype=torch.int32)
+    residual = torch.empty(0, 128)
+    out = torch.empty_like(residual)
+    assert gemm(x, *planes, residual=(residual,), out=out, rows=rows) is out
+
+
+def test_gathered_rows_empty_source():
+    from nvalchemi_models._kernels.fastf32.linear.fp16x3 import gathered_rows
+
+    source = torch.empty(0, 128)
+    rows = torch.full((2,), -1, dtype=torch.int32)
+    torch.testing.assert_close(gathered_rows(source, rows), torch.zeros(2, 128))
+
+
+@backend
+def test_linear_row_map_empty_destination():
+    source = nn.Linear(128, 128, device="cuda").eval().requires_grad_(False)
+    layer = FP16x3Linear.from_linear(source)
+    x = torch.randn(2, 128, device="cuda", requires_grad=True)
+    rows = torch.full((2,), -1, dtype=torch.int32, device="cuda")
+    residual = torch.empty(0, 128, device="cuda", requires_grad=True)
+
+    out = layer._forward_mapped(x, rows, (residual,))
+    assert out.shape == residual.shape
+    grad_x, grad_residual = torch.autograd.grad(out.sum(), (x, residual))
+    torch.cuda.synchronize()
+    torch.testing.assert_close(grad_x, torch.zeros_like(x))
+    torch.testing.assert_close(grad_residual, torch.empty_like(residual))
