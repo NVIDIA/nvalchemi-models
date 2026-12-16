@@ -47,6 +47,9 @@ from nvalchemi_models._kernels.fastf32.fp16x3.packed_weights import pack_fp16x3_
 from nvalchemi_models._kernels.fastf32.validation import (
     ParameterBinding,
     is_compiler_visible_tracing,
+    packed_parameter_guard_inputs,
+    register_guarded_packed_op,
+    register_packed_parameter_guards,
 )
 
 _LIB = "nvalchemi_models"
@@ -122,8 +125,7 @@ def _kernels(
     return _loaded(found)
 
 
-@torch.library.custom_op(f"{_LIB}::fp16x3_swiglu_ffn", mutates_args=())
-def fp16x3_swiglu_ffn(
+def _run_fp16x3_swiglu_ffn(
     x: torch.Tensor,
     w1_hi: torch.Tensor,
     w1_lo: torch.Tensor,
@@ -200,6 +202,11 @@ def fp16x3_swiglu_ffn(
     # Distinct placeholders: custom-op outputs may not alias each other.
     saved += tuple(x.new_empty(0) for _ in range(2 - len(saved)))
     return y, saved[0], saved[1]
+
+
+fp16x3_swiglu_ffn = torch.library.custom_op(
+    f"{_LIB}::fp16x3_swiglu_ffn", _run_fp16x3_swiglu_ffn, mutates_args=()
+)
 
 
 @fp16x3_swiglu_ffn.register_fake
@@ -298,16 +305,17 @@ def _setup_context(ctx, inputs, output) -> None:
     ctx.save_for_backward(saved0, saved1, *inputs[9:15])
 
 
-def _backward(ctx, dy, _dsaved0, _dsaved1):
-    if any(ctx.needs_input_grad[1:18]):
+def _backward(ctx, dy, _dsaved0, _dsaved1, *, needs_input_grad=None):
+    if needs_input_grad is None:
+        needs_input_grad = ctx.needs_input_grad
+    if any(needs_input_grad[1:18]):
         raise RuntimeError(
             "FP16x3GatedFeedForward is inference-only; weight and bias gradients are unsupported"
         )
-    if dy is None:
-        return (None,) * len(ctx.needs_input_grad)
-    rows, grad_residual, grad_prefix = extras_grad(ctx, dy, 18)
-    grad_x = None
-    if ctx.needs_input_grad[0]:
+    grad_x = grad_residual = grad_prefix = None
+    if dy is not None:
+        rows, grad_residual, grad_prefix = extras_grad(ctx, dy, 18, needs_input_grad)
+    if dy is not None and needs_input_grad[0]:
         if not ctx.saved:
             raise RuntimeError("fp16x3_swiglu_ffn ran with save=False; no input gradient")
         saved0, saved1, *planes = ctx.saved_tensors
@@ -315,10 +323,18 @@ def _backward(ctx, dy, _dsaved0, _dsaved1):
             rows.contiguous(), saved0, saved1, *planes, ctx.activation, ctx.backend
         )
     grads = (grad_x,) + (None,) * 17 + (grad_residual, grad_prefix)
-    return grads[: len(ctx.needs_input_grad)]
+    return grads[: len(needs_input_grad)]
 
 
 fp16x3_swiglu_ffn.register_autograd(_backward, setup_context=_setup_context)
+register_guarded_packed_op(
+    f"{_LIB}::fp16x3_swiglu_ffn_guarded",
+    _run_fp16x3_swiglu_ffn,
+    _fake_fp16x3_swiglu_ffn,
+    _setup_context,
+    _backward,
+    rebuild="rebuild it with from_linears()",
+)
 
 
 class FP16x3GatedFeedForward(nn.Module):
@@ -331,7 +347,8 @@ class FP16x3GatedFeedForward(nn.Module):
     state-dict keys are unchanged; the packed planes are non-persistent
     buffers, in the row order of the backend of ``w_in``'s device. Without
     grad (``torch.no_grad`` or an input that does not require grad) the
-    forward saves nothing.
+    forward saves nothing. Rebuild after changing the source parameters and
+    recapture any CUDA Graph that uses the block.
 
     Parameters
     ----------
@@ -413,23 +430,39 @@ class FP16x3GatedFeedForward(nn.Module):
             raise RuntimeError(reason)
         return cls(w_in, w_out, activation)
 
-    # Keep separate bindings for both projections, including their biases.
+    def _source_parameters(self) -> list[torch.Tensor]:
+        return [
+            parameter
+            for parameter in (self.w_in.weight, self.w_in.bias, self.w_out.weight, self.w_out.bias)
+            if parameter is not None
+        ]
+
     def _record_parameter_bindings(self) -> None:
         self._parameter_bindings = tuple(
             ParameterBinding.capture(layer.weight, layer.bias) for layer in (self.w_in, self.w_out)
         )
+        self._guard_identities = register_packed_parameter_guards(self, self._source_parameters())
 
     def _check_parameter_bindings(self) -> None:
+        for binding, layer in zip(self._parameter_bindings, (self.w_in, self.w_out), strict=True):
+            binding.check_tensors(
+                layer.weight,
+                layer.bias,
+                adapter_name=type(self).__name__,
+                rebuild="rebuild it with from_linears()",
+            )
+
+    def _prepared_parameter_sources(self) -> list[torch.Tensor]:
+        self._check_parameter_bindings()
+        return self._source_parameters()
+
+    def _parameter_guards(self) -> tuple[list[torch.Tensor], list[int] | None]:
         if not is_compiler_visible_tracing():
-            for binding, layer in zip(
-                self._parameter_bindings, (self.w_in, self.w_out), strict=True
-            ):
-                binding.check_tensors(
-                    layer.weight,
-                    layer.bias,
-                    adapter_name=type(self).__name__,
-                    rebuild="rebuild it with from_linears()",
-                )
+            self._check_parameter_bindings()
+            return [], None
+        return packed_parameter_guard_inputs(
+            self, self._source_parameters(), self._guard_identities
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> FP16x3GatedFeedForward:
         """Rebind both source projections after copying the packed block."""
@@ -490,7 +523,7 @@ class FP16x3GatedFeedForward(nn.Module):
             Result of ``(v * f(g)) @ W_out.T`` with any bias and residual, preceded by any
             prefix rows.
         """
-        self._check_parameter_bindings()
+        guards = self._parameter_guards()
         shape = features.shape
         x = features.reshape(-1, self.d_model).contiguous()
         save = torch.is_grad_enabled() and x.requires_grad
@@ -501,7 +534,7 @@ class FP16x3GatedFeedForward(nn.Module):
             if residual is not None:
                 residual = residual.reshape(-1, self.d_model)
             extras = (residual, prefix)
-        y, _, _ = torch.ops.nvalchemi_models.fp16x3_swiglu_ffn(
+        args = (
             x,
             self.w1_hi,
             self.w1_lo,
@@ -520,8 +553,11 @@ class FP16x3GatedFeedForward(nn.Module):
             save,
             self.activation,
             self.backend_name,
-            *extras,
         )
+        if guards[0]:
+            y, _, _ = torch.ops.nvalchemi_models.fp16x3_swiglu_ffn_guarded(*guards, *args, *extras)
+        else:
+            y, _, _ = torch.ops.nvalchemi_models.fp16x3_swiglu_ffn(*args, *extras)
         if prefix is not None:
             return y
         return y.reshape(*shape[:-1], self.d_model)

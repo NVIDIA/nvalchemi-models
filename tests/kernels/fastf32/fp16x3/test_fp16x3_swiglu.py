@@ -231,7 +231,7 @@ def test_make_fx_traces_forward_and_gradient():
     x = torch.randn(300, 128, device="cuda")
     graph = make_fx(energy_and_grad)(x.clone())
     targets = {str(node.target) for node in graph.graph.nodes if node.op == "call_function"}
-    assert "nvalchemi_models.fp16x3_swiglu_ffn.default" in targets
+    assert "nvalchemi_models.fp16x3_swiglu_ffn_guarded.default" in targets
     assert "nvalchemi_models.fp16x3_swiglu_ffn_backward.default" in targets
     for actual, expected in zip(graph(x.clone()), energy_and_grad(x.clone()), strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)

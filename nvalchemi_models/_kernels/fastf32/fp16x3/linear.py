@@ -35,6 +35,9 @@ from nvalchemi_models._kernels.fastf32.fp16x3.packed_weights import pack_fp16x3_
 from nvalchemi_models._kernels.fastf32.validation import (
     ParameterBinding,
     is_compiler_visible_tracing,
+    packed_parameter_guard_inputs,
+    register_guarded_packed_op,
+    register_packed_parameter_guards,
 )
 
 _LIB = "nvalchemi_models"
@@ -105,18 +108,20 @@ def _check_extras(
 
 
 def extras_grad(
-    ctx, grad: torch.Tensor, residual_index: int
+    ctx, grad: torch.Tensor, residual_index: int, needs_input_grad: tuple[bool, ...]
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Split the output gradient into the GEMM rows and the optional input gradients.
 
     Parameters
     ----------
     ctx : torch.autograd.function.FunctionCtx
-        Autograd context with ``prefix_rows`` and ``needs_input_grad``.
+        Autograd context with ``prefix_rows``.
     grad : torch.Tensor
         Gradient of the full output, including prefix rows when present.
     residual_index : int
         Position of the residual in the input arguments. The prefix follows it.
+    needs_input_grad : tuple of bool
+        Whether each numerical argument requires a gradient.
 
     Returns
     -------
@@ -125,7 +130,7 @@ def extras_grad(
     residual_grad, prefix_grad : torch.Tensor or None
         Gradients for the residual and prefix when requested.
     """
-    needs = ctx.needs_input_grad + (False, False)
+    needs = needs_input_grad + (False, False)
     lead = ctx.prefix_rows
     if lead is None:
         rows, grad_prefix = grad, None
@@ -166,8 +171,7 @@ def _fake_fp16x3_mm(
     return a.new_empty((a.shape[0], hi.shape[0]))
 
 
-@torch.library.custom_op(f"{_LIB}::fp16x3_linear", mutates_args=())
-def fp16x3_linear(
+def _run_fp16x3_linear(
     x: torch.Tensor,
     w_hi: torch.Tensor,
     w_lo: torch.Tensor,
@@ -210,6 +214,11 @@ def fp16x3_linear(
     return gemm_with_prefix(gemm_fp16x3, x, (w_hi, w_lo, w_inv), bias, residual, prefix)
 
 
+fp16x3_linear = torch.library.custom_op(
+    f"{_LIB}::fp16x3_linear", _run_fp16x3_linear, mutates_args=()
+)
+
+
 @fp16x3_linear.register_fake
 def _fake_fp16x3_linear(
     x, w_hi, w_lo, w_inv, wt_hi, wt_lo, wt_inv, bias=None, residual=None, prefix=None
@@ -224,26 +233,35 @@ def _setup_context(ctx, inputs, output) -> None:
     ctx.save_for_backward(*inputs[4:7])
 
 
-def _backward(ctx, grad: torch.Tensor):
+def _backward(ctx, grad: torch.Tensor, *, needs_input_grad=None):
+    if needs_input_grad is None:
+        needs_input_grad = ctx.needs_input_grad
     wt_hi, wt_lo, wt_inv = ctx.saved_tensors
-    if any(ctx.needs_input_grad[1:8]):
+    if any(needs_input_grad[1:8]):
         raise RuntimeError(
             "FP16x3Linear is inference-only; weight and bias gradients are unsupported"
         )
-    rows, grad_residual, grad_prefix = extras_grad(ctx, grad, 8)
+    rows, grad_residual, grad_prefix = extras_grad(ctx, grad, 8, needs_input_grad)
     grad_x = None
-    if ctx.needs_input_grad[0]:
+    if needs_input_grad[0]:
         # dL/dx = grad @ W: the packed W.T planes have one row per input feature.
         grad_x = torch.ops.nvalchemi_models.fp16x3_mm(rows.contiguous(), wt_hi, wt_lo, wt_inv)
-    grads = (grad_x, None, None, None, None, None, None, None, grad_residual, grad_prefix)
-    return grads[: len(ctx.needs_input_grad)]
+    grads = (grad_x,) + (None,) * 7 + (grad_residual, grad_prefix)
+    return grads[: len(needs_input_grad)]
 
 
 fp16x3_linear.register_autograd(_backward, setup_context=_setup_context)
+register_guarded_packed_op(
+    f"{_LIB}::fp16x3_linear_guarded",
+    _run_fp16x3_linear,
+    _fake_fp16x3_linear,
+    _setup_context,
+    _backward,
+    rebuild="rebuild it with from_linear()",
+)
 
 
-@torch.library.custom_op(f"{_LIB}::fp16x3_linear_scatter", mutates_args=())
-def fp16x3_linear_scatter(
+def _run_fp16x3_linear_scatter(
     x: torch.Tensor,
     w_hi: torch.Tensor,
     w_lo: torch.Tensor,
@@ -290,6 +308,11 @@ def fp16x3_linear_scatter(
     return gemm_fp16x3(x, w_hi, w_lo, w_inv, bias, residual=tuple(residuals), out=out, rows=rows)
 
 
+fp16x3_linear_scatter = torch.library.custom_op(
+    f"{_LIB}::fp16x3_linear_scatter", _run_fp16x3_linear_scatter, mutates_args=()
+)
+
+
 @fp16x3_linear_scatter.register_fake
 def _fake_fp16x3_linear_scatter(
     x, w_hi, w_lo, w_inv, wt_hi, wt_lo, wt_inv, bias, rows, residuals, num_rows
@@ -324,24 +347,34 @@ def gathered_rows(source: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     return torch.where(valid, gathered, torch.zeros((), dtype=source.dtype, device=source.device))
 
 
-def _scatter_backward(ctx, grad: torch.Tensor):
+def _scatter_backward(ctx, grad: torch.Tensor, *, needs_input_grad=None):
+    if needs_input_grad is None:
+        needs_input_grad = ctx.needs_input_grad
     wt_hi, wt_lo, wt_inv, rows = ctx.saved_tensors
-    if any(ctx.needs_input_grad[1:8]):
+    if any(needs_input_grad[1:8]):
         raise RuntimeError(
             "FP16x3Linear is inference-only; weight and bias gradients are unsupported"
         )
     grad_x = None
-    if ctx.needs_input_grad[0]:
+    if needs_input_grad[0]:
         # Row m of grad[rows] @ W is row rows[m] of grad @ W, so the GEMM runs in
         # output order and the gather fuses into the consumer of grad_x.
         product = torch.ops.nvalchemi_models.fp16x3_mm(grad.contiguous(), wt_hi, wt_lo, wt_inv)
         grad_x = gathered_rows(product, rows)
     # Each output row holds one row of every residual.
-    grad_residuals = [grad] * ctx.num_residuals if ctx.needs_input_grad[9] else None
-    return grad_x, None, None, None, None, None, None, None, None, grad_residuals, None
+    grad_residuals = [grad] * ctx.num_residuals if needs_input_grad[9] else None
+    return (grad_x,) + (None,) * 8 + (grad_residuals, None)
 
 
 fp16x3_linear_scatter.register_autograd(_scatter_backward, setup_context=_scatter_setup_context)
+register_guarded_packed_op(
+    f"{_LIB}::fp16x3_linear_scatter_guarded",
+    _run_fp16x3_linear_scatter,
+    _fake_fp16x3_linear_scatter,
+    _scatter_setup_context,
+    _scatter_backward,
+    rebuild="rebuild it with from_linear()",
+)
 
 
 class FP16x3Linear(nn.Module):
@@ -350,7 +383,8 @@ class FP16x3Linear(nn.Module):
     Build with :meth:`from_linear`. The source ``weight``/``bias`` parameters
     are re-registered as-is, so state-dict keys are unchanged; the packed FP16
     planes are non-persistent buffers. The bias is added in the GEMM
-    output_ops.
+    output_ops. Rebuild after changing the source parameters and recapture any
+    CUDA Graph that uses the module.
 
     Parameters
     ----------
@@ -384,15 +418,30 @@ class FP16x3Linear(nn.Module):
 
     def _record_parameter_bindings(self) -> None:
         self._parameter_binding = ParameterBinding.capture(self.weight, self.bias)
+        self._guard_identities = register_packed_parameter_guards(self, self._source_parameters())
+
+    def _source_parameters(self) -> list[torch.Tensor]:
+        return [self.weight] if self.bias is None else [self.weight, self.bias]
 
     def _check_parameter_bindings(self) -> None:
+        self._parameter_binding.check_tensors(
+            self.weight,
+            self.bias,
+            adapter_name=type(self).__name__,
+            rebuild="rebuild it with from_linear()",
+        )
+
+    def _prepared_parameter_sources(self) -> list[torch.Tensor]:
+        self._check_parameter_bindings()
+        return self._source_parameters()
+
+    def _parameter_guards(self) -> tuple[list[torch.Tensor], list[int] | None]:
         if not is_compiler_visible_tracing():
-            self._parameter_binding.check_tensors(
-                self.weight,
-                self.bias,
-                adapter_name=type(self).__name__,
-                rebuild="rebuild it with from_linear()",
-            )
+            self._check_parameter_bindings()
+            return [], None
+        return packed_parameter_guard_inputs(
+            self, self._source_parameters(), self._guard_identities
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> FP16x3Linear:
         """Rebind validation to the copied parameters and packed buffers."""
@@ -473,7 +522,7 @@ class FP16x3Linear(nn.Module):
         entries drop input rows. The map contents are trusted to avoid a device
         synchronization on the forward path.
         """
-        self._check_parameter_bindings()
+        guards = self._parameter_guards()
         if x.dim() != 2 or x.shape[1] != self.in_features or not residuals:
             raise ValueError(f"mapped output needs [M, {self.in_features}] input and a residual")
         if rows.dtype != torch.int32 or rows.shape != (x.shape[0],):
@@ -485,9 +534,10 @@ class FP16x3Linear(nn.Module):
                     f"residuals must be [{num_rows}, {self.out_features}], got {tuple(term.shape)}"
                 )
         planes = (self.w_hi, self.w_lo, self.w_inv, self.wt_hi, self.wt_lo, self.wt_inv)
-        return torch.ops.nvalchemi_models.fp16x3_linear_scatter(
-            x.contiguous(), *planes, self.bias, rows, list(residuals), num_rows
-        )
+        args = (x.contiguous(), *planes, self.bias, rows, list(residuals), num_rows)
+        if guards[0]:
+            return torch.ops.nvalchemi_models.fp16x3_linear_scatter_guarded(*guards, *args)
+        return torch.ops.nvalchemi_models.fp16x3_linear_scatter(*args)
 
     def forward(
         self,
@@ -512,21 +562,24 @@ class FP16x3Linear(nn.Module):
         torch.Tensor
             Result of ``x @ W.T`` with any bias and residual, preceded by any prefix rows.
         """
-        self._check_parameter_bindings()
+        guards = self._parameter_guards()
         shape = x.shape
         planes = (self.w_hi, self.w_lo, self.w_inv, self.wt_hi, self.wt_lo, self.wt_inv)
         x = x.reshape(-1, self.in_features).contiguous()
-        if residual is None and prefix is None:
-            y = torch.ops.nvalchemi_models.fp16x3_linear(x, *planes, self.bias)
-        else:
+        extras = ()
+        if residual is not None or prefix is not None:
             if prefix is not None and len(shape) != 2:
                 raise ValueError("prefix needs a 2-D input")
             if residual is not None:
                 residual = residual.reshape(-1, self.out_features)
-            y = torch.ops.nvalchemi_models.fp16x3_linear(x, *planes, self.bias, residual, prefix)
-            if prefix is not None:
-                return y
-        return y.reshape(*shape[:-1], self.out_features)
+            extras = (residual, prefix)
+        if guards[0]:
+            y = torch.ops.nvalchemi_models.fp16x3_linear_guarded(
+                *guards, x, *planes, self.bias, *extras
+            )
+        else:
+            y = torch.ops.nvalchemi_models.fp16x3_linear(x, *planes, self.bias, *extras)
+        return y if prefix is not None else y.reshape(*shape[:-1], self.out_features)
 
     def extra_repr(self) -> str:
         """Return the feature widths and FP16x3 label for the module representation."""

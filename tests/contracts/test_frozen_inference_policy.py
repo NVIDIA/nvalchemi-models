@@ -31,6 +31,11 @@ def _setup(monkeypatch):
 @pytest.mark.parametrize("compiled", (False, True))
 def test_normal_prediction_and_prepared_call_skip_full_owner_audits(monkeypatch, compiled):
     monkeypatch.setattr(_StaticOwner, "compilation", compiled)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("full owner state audit on frozen replay")
+
+    monkeypatch.setattr(_StaticOwner, "_prepared_parameter_sources", unexpected, raising=False)
     predictor = make_predictor(
         _execution(),
         _batch(),
@@ -39,9 +44,6 @@ def test_normal_prediction_and_prepared_call_skip_full_owner_audits(monkeypatch,
         auto_convert_inputs=True,
     )
     predictor(_batch())
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("full owner state audit on frozen replay")
 
     monkeypatch.setattr(execution_module._PreparedExecution, "_validate_current_state", unexpected)
     monkeypatch.setattr(execution_module, "_state_signature", unexpected)
