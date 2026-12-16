@@ -21,6 +21,6 @@ ATTENTION_BACKEND = AttentionBackend(
     name="fused_attention_sm90",
     capability=(9, 0),
     module="nvalchemi_models.models.pet._kernels.sm90.attention.runtime",
-    core_maths=("fp32", "fp16x3", "bf16x6"),
+    core_maths=("fp32", "bf16x6"),
     default_gemm="fp16x3",
 )

@@ -82,7 +82,7 @@ class FusedPETAttention(nn.Module):
             setting when fused attention supports it, or the GPU backend's
             projection default when there is no supported model setting.
         core : str or None, optional
-            Attention kernel arithmetic. Options are ``"fp32"``, ``"fp16x3"``,
+            Attention kernel arithmetic. Options are ``"fp32"``
             and ``"bf16x6"``. Core support is independent of ``gemm``. Use
             :func:`core_math_unsupported_reason` to check a mode on the source GPU.
             Defaults to ``None``, which uses that GPU's default attention arithmetic.

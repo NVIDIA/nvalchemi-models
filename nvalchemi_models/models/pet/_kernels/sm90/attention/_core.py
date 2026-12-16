@@ -22,10 +22,7 @@ into a separate FP32 accumulator is needed.
   Each atom owns its slots' rows, so every ``dQKV`` element is
   written exactly once, without atomics; extra CTAs zero the slack rows.
 
-Both use the fragment conventions of ``_common`` and one of its emulation schemes
-(``scheme``: :class:`~._common.Bf16x6` or :class:`~._common.Fp16x3`
-with two planes and three products, whose power-of-two scales each product
-divides out); every
+Both use the fragment conventions of ``_common`` and BF16x6 emulation. Each
 ``[64, n]`` product keeps its accumulator in registers and is reused as the A
 operand of the next one. All MMAs of a product (and independent products) are
 issued before a single wait.
@@ -52,17 +49,13 @@ if CUTE_AVAILABLE:
     from cutlass.tensor_utils import LayoutEnum
 
     from nvalchemi_models.models.pet._kernels.sm90.attention._common import (
-        TILE_MAX_SLOTS,
         Bf16x6,
         frag_col,
         frag_row,
         load_row_slots,
         quad_max,
         quad_sum,
-        row_scales,
         split_values,
-        tile_scale,
-        warp_max_bits,
         zero_slack_rows,
     )
 
@@ -75,27 +68,13 @@ if CUTE_AVAILABLE:
         return [mma.make_fragment_A(mma.partition_shape_A((TILE_M, k))) for _ in range(planes)]
 
     def _storage(dt, planes, buffers, extra=()):
-        """Shared-storage struct: ``extra`` fields, the tile-max scratch, then one
+        """Shared-storage struct: ``extra`` fields, then one
         1024-aligned ``dt`` range per (buffer, plane), named ``f"{name}{plane}"``."""
         fields = dict(extra)
-        fields["tmax"] = cute.struct.MemRange[cutlass.Int32, TILE_MAX_SLOTS]
         for name, cosize in buffers:
             for plane in range(planes):
                 fields[f"{name}{plane}"] = cute.struct.Align[cute.struct.MemRange[dt, cosize], 1024]
         return cute.struct(type("SharedStorage", (), {"__annotations__": fields}))
-
-    def _row_factors(base, row_inverse, tile_inverse):
-        """Per-row-half factors ``base * row_inverse[h] * tile_inverse`` of a scaled
-        product, or ``None`` for an unscaled one with ``base`` of ``None``."""
-        if row_inverse is None:
-            return None if base is None else [base, base]
-        if base is None:
-            return [row_inverse[h] * tile_inverse for h in range(2)]
-        return [base * row_inverse[h] * tile_inverse for h in range(2)]
-
-    def _publish_tile_max(scratch, slot, source, warp):
-        """Store this warp's ``|x|`` maximum of ``source`` for tile ``slot``."""
-        scratch[slot * 4 + warp] = warp_max_bits(source)
 
     def _mma_chain(accumulate, mma, acc, tA, tB, kblocks, stage=0):
         for kb in cutlass.range_constexpr(kblocks):
@@ -120,12 +99,9 @@ if CUTE_AVAILABLE:
                 mDB[(atom, head, key)] = total
 
     def _split_all(scheme, source, tA, kblocks):
-        """Split ``source`` into the A planes ``tA``; returns the row inverses of a
-        scaled scheme (``None`` otherwise)."""
-        scales, inverses = row_scales(source) if scheme.scaled else (None, None)
+        """Split the source across the A operand planes."""
         for kb in cutlass.range_constexpr(kblocks):
-            split_values(source, kb * 8, [t[(None, None, kb)] for t in tA], scheme, scales)
-        return inverses
+            split_values(source, kb * 8, [t[(None, None, kb)] for t in tA], scheme)
 
     class AttentionCoreForwardSm90:
         """``O = softmax(Q K^T scale + bias) V`` per (atom, head), packed rows in and out."""
@@ -250,7 +226,6 @@ if CUTE_AVAILABLE:
                 getattr(storage, f"v{p}").get_tensor(vt_layout.outer, swizzle=vt_layout.inner)
                 for p in range(planes)
             ]
-            tmax = storage.tmax.get_tensor(cute.make_layout(TILE_MAX_SLOTS))
             thr_s = mma_s.get_slice(wg_tidx)
             thr_o = mma_o.get_slice(wg_tidx)
             tBk = [mma_s.make_fragment_B(thr_s.partition_B(sK[p])) for p in range(planes)]
@@ -281,20 +256,12 @@ if CUTE_AVAILABLE:
                 v_raw[i] = cutlass.select_(
                     row_ok[h], mQKV[(row_buf[h], 2 * d + c)] + mQKVbias[2 * d + c], zero
                 )
-            # One scale per K and V tile of this head (scaled schemes).
-            k_scale = v_scale = k_inv = v_inv = None
-            if cutlass.const_expr(scheme.scaled):
-                _publish_tile_max(tmax, 2 * wg, k_raw, warp_idx % 4)
-                _publish_tile_max(tmax, 2 * wg + 1, v_raw, warp_idx % 4)
-                cute.arch.barrier(barrier_id=3 + wg, number_of_threads=WG_THREADS)
-                k_scale, k_inv = tile_scale(tmax, 2 * wg)
-                v_scale, v_inv = tile_scale(tmax, 2 * wg + 1)
             for j in cutlass.range_constexpr(cute.size(k_raw) // 2):
                 i0 = 2 * j
                 r = row0 + frag_row(i0)
                 c = col0 + frag_col(i0)
-                k = split_pair(k_raw[i0], k_raw[i0 + 1], k_scale)
-                v = split_pair(v_raw[i0], v_raw[i0 + 1], v_scale)
+                k = split_pair(k_raw[i0], k_raw[i0 + 1])
+                v = split_pair(v_raw[i0], v_raw[i0 + 1])
                 for p in cutlass.range_constexpr(planes):
                     sK[p][(r, c, wg)] = k[2 * p]
                     sK[p][(r, c + 1, wg)] = k[2 * p + 1]
@@ -305,7 +272,7 @@ if CUTE_AVAILABLE:
 
             # S = Q K^T
             acc_s.fill(0.0)
-            q_inv = _split_all(scheme, q_raw, tAq, self.head_dim // 16)
+            _split_all(scheme, q_raw, tAq, self.head_dim // 16)
             cute.nvgpu.warpgroup.fence()
             _mma_chain(accumulate, mma_s, acc_s, tAq, tBk, self.head_dim // 16, wg)
             cute.nvgpu.warpgroup.commit_group()
@@ -315,7 +282,7 @@ if CUTE_AVAILABLE:
             neg_inf = cutlass.Float32(float("-inf"))
             log2e = cutlass.Float32(LOG2E)
             scale_log2 = scale * log2e
-            s_factor = _row_factors(scale_log2, q_inv, k_inv)
+            s_factor = [scale_log2, scale_log2]
             row_max = [neg_inf, neg_inf]
             for i in cutlass.range_constexpr(cute.size(acc_s)):
                 jj = col0 + frag_col(i)
@@ -338,12 +305,12 @@ if CUTE_AVAILABLE:
 
             # O = P V
             acc_o.fill(0.0)
-            p_inv = _split_all(scheme, acc_s, tAp, TILE_M // 16)
+            _split_all(scheme, acc_s, tAp, TILE_M // 16)
             cute.nvgpu.warpgroup.fence()
             _mma_chain(accumulate, mma_o, acc_o, tAp, tBv, TILE_M // 16, wg)
             cute.nvgpu.warpgroup.commit_group()
             cute.nvgpu.warpgroup.wait_group(0)
-            o_factor = _row_factors(cutlass.Float32(1.0), p_inv, v_inv)
+            o_factor = [cutlass.Float32(1.0), cutlass.Float32(1.0)]
             inv = [o_factor[0] / row_sum[0], o_factor[1] / row_sum[1]]
             for i in cutlass.range_constexpr(cute.size(acc_o)):
                 h = (i // 2) % 2
@@ -490,7 +457,6 @@ if CUTE_AVAILABLE:
 
             storage = SmemAllocator().allocate(self.shared_storage)
             exch = [getattr(storage, f"e{p}") for p in range(planes)]
-            tmax = storage.tmax.get_tensor(cute.make_layout(TILE_MAX_SLOTS))
 
             def ex(slot, layout):
                 return [
@@ -568,13 +534,7 @@ if CUTE_AVAILABLE:
                 )
                 for h in range(2)
             ]
-            self._exchange(
-                wg, warp_idx % 4, row0, col0, acc_a, acc_b, sQ, sQt, sdO, sdOt, sK, sV, sKt, tmax
-            )
-            # Tile inverses [Q, dO, K, V] (scaled schemes), published before the exchange barrier.
-            tile_inv = [None, None, None, None]
-            if cutlass.const_expr(self.scheme.scaled):
-                tile_inv = [tile_scale(tmax, slot)[1] for slot in range(4)]
+            self._exchange(wg, row0, col0, acc_a, acc_b, sQ, sQt, sdO, sdOt, sK, sV, sKt)
 
             if wg == 0:
                 self._query_major(
@@ -601,7 +561,6 @@ if CUTE_AVAILABLE:
                     mma_hd,
                     stat_l,
                     stat_d,
-                    tile_inv,
                 )
                 for i in cutlass.range_constexpr(cute.size(acc_c)):
                     h = (i // 2) % 2
@@ -636,7 +595,6 @@ if CUTE_AVAILABLE:
                     mma_hd,
                     stat_l,
                     stat_d,
-                    tile_inv,
                 )
                 for i in cutlass.range_constexpr(cute.size(acc_c)):
                     h = (i // 2) % 2
@@ -646,32 +604,18 @@ if CUTE_AVAILABLE:
                         mDQKV[(row_buf[h], 2 * d + c)] = acc_c[i]
 
         @cute.jit
-        def _exchange(
-            self, wg, warp, row0, col0, acc_a, acc_b, sQ, sQt, sdO, sdOt, sK, sV, sKt, tmax
-        ):
-            """Publish the K-major planes every product reads from shared memory.
-
-            A scaled scheme first reduces the maxima of this warpgroup's two tiles
-            (slots ``2 wg`` and ``2 wg + 1`` of ``tmax``: Q, dO for warpgroup 0;
-            K, V for warpgroup 1) and splits each tile with its one scale.
-            """
+        def _exchange(self, wg, row0, col0, acc_a, acc_b, sQ, sQt, sdO, sdOt, sK, sV, sKt):
+            """Publish the K-major planes every product reads from shared memory."""
             scheme = self.scheme
             split_pair = scheme.split_pair
             planes = scheme.planes
-            a_scale = b_scale = None
-            if cutlass.const_expr(scheme.scaled):
-                _publish_tile_max(tmax, 2 * wg, acc_a, warp)
-                _publish_tile_max(tmax, 2 * wg + 1, acc_b, warp)
-                cute.arch.barrier(barrier_id=2 + wg, number_of_threads=WG_THREADS)
-                a_scale = tile_scale(tmax, 2 * wg)[0]
-                b_scale = tile_scale(tmax, 2 * wg + 1)[0]
             if wg == 0:
                 for j in cutlass.range_constexpr(cute.size(acc_a) // 2):
                     i0 = 2 * j
                     r = row0 + frag_row(i0)
                     c = col0 + frag_col(i0)
-                    q = split_pair(acc_a[i0], acc_a[i0 + 1], a_scale)
-                    g = split_pair(acc_b[i0], acc_b[i0 + 1], b_scale)
+                    q = split_pair(acc_a[i0], acc_a[i0 + 1])
+                    g = split_pair(acc_b[i0], acc_b[i0 + 1])
                     for p in cutlass.range_constexpr(planes):
                         sQ[p][(r, c, 0)] = q[2 * p]
                         sQ[p][(r, c + 1, 0)] = q[2 * p + 1]
@@ -686,8 +630,8 @@ if CUTE_AVAILABLE:
                     i0 = 2 * j
                     r = row0 + frag_row(i0)
                     c = col0 + frag_col(i0)
-                    k = split_pair(acc_a[i0], acc_a[i0 + 1], a_scale)
-                    v = split_pair(acc_b[i0], acc_b[i0 + 1], b_scale)
+                    k = split_pair(acc_a[i0], acc_a[i0 + 1])
+                    v = split_pair(acc_b[i0], acc_b[i0 + 1])
                     for p in cutlass.range_constexpr(planes):
                         sK[p][(r, c, 0)] = k[2 * p]
                         sK[p][(r, c + 1, 0)] = k[2 * p + 1]
@@ -724,25 +668,23 @@ if CUTE_AVAILABLE:
             mma_hd,
             stat_l,
             stat_d,
-            tile_inv,
         ):
-            """Warpgroup 0: S, P, dP, D (published), dS and dQ (scaled)."""
+            """Warpgroup 0: S, P, dP, D (published), dS and dQ."""
             scheme = self.scheme
             accumulate = scheme.accumulate
             log2e = cutlass.Float32(LOG2E)
-            k_inv, v_inv = tile_inv[2], tile_inv[3]
             # S = Q K^T and dP = dO V^T, one batch.
             acc_s.fill(0.0)
             acc_t.fill(0.0)
-            q_inv = _split_all(scheme, acc_q, tA_h0, self.head_dim // 16)
-            do_inv = _split_all(scheme, acc_do, tA_h1, self.head_dim // 16)
+            _split_all(scheme, acc_q, tA_h0, self.head_dim // 16)
+            _split_all(scheme, acc_do, tA_h1, self.head_dim // 16)
             cute.nvgpu.warpgroup.fence()
             _mma_chain(accumulate, mma_s, acc_s, tA_h0, tB_K, self.head_dim // 16)
             _mma_chain(accumulate, mma_s, acc_t, tA_h1, tB_V, self.head_dim // 16)
             cute.nvgpu.warpgroup.commit_group()
             cute.nvgpu.warpgroup.wait_group(0)
-            s_factor = _row_factors(scale_log2, q_inv, k_inv)
-            dp_factor = _row_factors(None, do_inv, v_inv)
+            s_factor = [scale_log2, scale_log2]
+            dp_factor = None
             row_max = [neg_inf, neg_inf]
             for i in cutlass.range_constexpr(cute.size(acc_s)):
                 j = col0 + frag_col(i)
@@ -783,12 +725,12 @@ if CUTE_AVAILABLE:
                 h = (i // 2) % 2
                 acc_t[i] = acc_s[i] * (acc_t[i] - dsum[h])
             acc_dq.fill(0.0)
-            ds_inv = _split_all(scheme, acc_t, tA_60, TILE_M // 16)
+            _split_all(scheme, acc_t, tA_60, TILE_M // 16)
             cute.nvgpu.warpgroup.fence()
             _mma_chain(accumulate, mma_hd, acc_dq, tA_60, tB_Kt, TILE_M // 16)
             cute.nvgpu.warpgroup.commit_group()
             cute.nvgpu.warpgroup.wait_group(0)
-            dq_factor = _row_factors(scale, ds_inv, k_inv)
+            dq_factor = [scale, scale]
             for i in cutlass.range_constexpr(cute.size(acc_dq)):
                 acc_dq[i] = acc_dq[i] * dq_factor[(i // 2) % 2]
 
@@ -822,24 +764,22 @@ if CUTE_AVAILABLE:
             mma_hd,
             stat_l,
             stat_d,
-            tile_inv,
         ):
-            """Warpgroup 1: S^T, dP^T, then P^T, dS^T, dV and dK (scaled)."""
+            """Warpgroup 1: S^T, dP^T, then P^T, dS^T, dV and dK."""
             scheme = self.scheme
             accumulate = scheme.accumulate
-            q_inv, do_inv = tile_inv[0], tile_inv[1]
             acc_st.fill(0.0)
             acc_dpt.fill(0.0)
-            k_inv = _split_all(scheme, acc_k, tA_h0, self.head_dim // 16)
-            v_inv = _split_all(scheme, acc_v, tA_h1, self.head_dim // 16)
+            _split_all(scheme, acc_k, tA_h0, self.head_dim // 16)
+            _split_all(scheme, acc_v, tA_h1, self.head_dim // 16)
             cute.nvgpu.warpgroup.fence()
             _mma_chain(accumulate, mma_s, acc_st, tA_h0, tB_Q, self.head_dim // 16)
             _mma_chain(accumulate, mma_s, acc_dpt, tA_h1, tB_dO, self.head_dim // 16)
             cute.nvgpu.warpgroup.commit_group()
             cute.nvgpu.warpgroup.wait_group(0)
             cute.arch.barrier(barrier_id=4, number_of_threads=THREADS)
-            st_factor = _row_factors(scale_log2, k_inv, q_inv)
-            dpt_factor = _row_factors(None, v_inv, do_inv)
+            st_factor = [scale_log2, scale_log2]
+            dpt_factor = None
             for i in cutlass.range_constexpr(cute.size(acc_st)):
                 h = (i // 2) % 2
                 c = col0 + frag_col(i)
@@ -852,18 +792,18 @@ if CUTE_AVAILABLE:
             _write_bias_grad(mDB, atom, head, slots, row0, col0, acc_dpt)
             acc_dv.fill(0.0)
             acc_dk.fill(0.0)
-            pt_inv = _split_all(scheme, acc_st, tA_60, TILE_M // 16)
-            dst_inv = _split_all(scheme, acc_dpt, tA_61, TILE_M // 16)
+            _split_all(scheme, acc_st, tA_60, TILE_M // 16)
+            _split_all(scheme, acc_dpt, tA_61, TILE_M // 16)
             cute.nvgpu.warpgroup.fence()
             _mma_chain(accumulate, mma_hd, acc_dv, tA_60, tB_dOt, TILE_M // 16)
             _mma_chain(accumulate, mma_hd, acc_dk, tA_61, tB_Qt, TILE_M // 16)
             cute.nvgpu.warpgroup.commit_group()
             cute.nvgpu.warpgroup.wait_group(0)
-            dv_factor = _row_factors(None, pt_inv, do_inv)
+            dv_factor = None
             if cutlass.const_expr(dv_factor is not None):
                 for i in cutlass.range_constexpr(cute.size(acc_dv)):
                     acc_dv[i] = acc_dv[i] * dv_factor[(i // 2) % 2]
-            dk_factor = _row_factors(scale, dst_inv, q_inv)
+            dk_factor = [scale, scale]
             for i in cutlass.range_constexpr(cute.size(acc_dk)):
                 acc_dk[i] = acc_dk[i] * dk_factor[(i // 2) % 2]
 

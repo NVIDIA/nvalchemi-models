@@ -183,8 +183,6 @@ MODES = {
     "split-saved-bf16x6": {"save_qkv": True, "gemm": "bf16x6"},
     # The core defaults to exact FP32; keep the emulated cores covered (FP16x3
     # everywhere, BF16x6 on sm90).
-    "split-core16": {"save_qkv": False, "core": "fp16x3"},
-    "split-saved-core16": {"save_qkv": True, "core": "fp16x3"},
     "split-core6": {"save_qkv": False, "core": "bf16x6"},
     "split-saved-core6": {"save_qkv": True, "core": "bf16x6"},
 }
@@ -257,51 +255,6 @@ def test_forward_and_input_gradient_match_canonical(d_model: int, capacity: int,
         selected = real & atoms[owner.clamp_min(0)] & (owner >= 0)
         assert _relative(output[selected], expected[selected]) < 5 * TOLERANCE, name
         assert _relative(grad[selected], expected_grad[selected]) < 5 * TOLERANCE, name
-
-
-@requires_backend
-@pytest.mark.parametrize("magnitude", [2.0**-12, 2.0**-4, 8.0], ids=["tiny", "small", "large"])
-def test_fp16x3_core_is_scale_invariant(magnitude: float) -> None:
-    """FP16 has 5 exponent bits; the core's power-of-two scales must cover any range.
-
-    Rows span ``2^-6 .. 2^6`` on top of a global magnitude, and the FP16x3 core
-    must stay as accurate as the device's other core (BF16x6 on sm90, exact FP32
-    on sm80), whose operands have FP32's range.
-    """
-    other = next(
-        (core for core in ("bf16x6", "fp32") if core_math_unsupported_reason(core) is None), None
-    )
-    if other is None:
-        pytest.skip("no reference attention core next to fp16x3 on this device")
-    options = {"save_qkv": False, "core": other}
-    _require(options)
-    layout, kept = _layout(46, side=4, target=48.0)
-    rows = layout.pack_indices.shape[0]
-    real_rows = layout.unpack_indices.shape[0] + int(kept.sum())
-    real = torch.zeros(rows, dtype=torch.bool, device="cuda")
-    real[:real_rows] = True
-    module = _attention(384, seed=2)
-    generator = torch.Generator(device="cuda").manual_seed(3)
-    row_scale = torch.exp2(
-        torch.randint(-6, 7, (rows, 1), device="cuda", generator=generator).float()
-    )
-    tokens = torch.randn(rows, 384, device="cuda", generator=generator) * row_scale * magnitude
-    weight = torch.randn(rows, 384, device="cuda", generator=generator) * real[:, None]
-    expected = _forward_and_grad(module, tokens, layout, weight)
-    errors = {}
-    for core in (other, "fp16x3"):
-        fused = FusedPETAttention.from_attention(module, **{**options, "core": core})
-        actual = _forward_and_grad(fused, tokens, layout, weight)
-        finite = torch.isfinite(layout.attention_bias)
-        errors[core] = (
-            _relative(actual[0][real], expected[0][real]),
-            _relative(actual[1], expected[1]),
-            _relative(actual[2][finite], expected[2][finite]),
-        )
-        assert all(bool(torch.isfinite(t).all()) for t in actual), core
-    for index, name in enumerate(("output", "grad", "grad_bias")):
-        bound = max(TOLERANCE, 4 * errors[other][index])
-        assert errors["fp16x3"][index] < bound, (name, errors)
 
 
 @requires_backend
@@ -541,7 +494,6 @@ def test_core_modes_follow_backend_declaration(capability, monkeypatch: pytest.M
 
     device = torch.device("cuda:0")
     assert core_math_unsupported_reason("fp32", device) is None
-    assert core_math_unsupported_reason("fp16x3", device) is None
     bf16x6_reason = core_math_unsupported_reason("bf16x6", device)
     assert (bf16x6_reason is None) == (capability == (9, 0))
 

@@ -3,7 +3,7 @@
 
 """Shared split-path PET attention launch runtime.
 
-SM80 and SM120 use the per-row FP32 or optional FP16x3 mma.sync kernels.
+SM80 and SM120 use the per-row FP32 kernels.
 SM90 delegates its default FP32 core here, selecting register-tiled kernels
 when their layout supports the shape, otherwise the per-row FP32 kernels.
 The caller selects the core arithmetic and runs the projection GEMMs separately.
@@ -68,8 +68,8 @@ def _compiled(
 def _build(
     kind: str, d_model: int, head_dim: int, n_slots: int, device: torch.device, math: str
 ) -> Any:
-    if math not in ("fp32", "fp16x3"):
-        raise ValueError(f"the shared attention core requires fp32 or fp16x3, got {math!r}")
+    if math != "fp32":
+        raise ValueError(f"the shared attention core requires fp32, got {math!r}")
     from nvalchemi_models.models.pet._kernels.common.attention import core_fp32_tiled as _core_tiled
     from nvalchemi_models.models.pet._kernels.common.attention.core_fp32 import slot_pad
 
@@ -89,7 +89,6 @@ def _compile_for_key(key: tuple[Any, ...]) -> Any:
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
-    from nvalchemi_models.models.pet._kernels.common.attention import core_fp16x3 as _core_fp16x3
     from nvalchemi_models.models.pet._kernels.common.attention import core_fp32 as _core
     from nvalchemi_models.models.pet._kernels.common.attention import core_fp32_tiled as _core_tiled
 
@@ -111,9 +110,7 @@ def _compile_for_key(key: tuple[Any, ...]) -> Any:
     scale = cutlass.Float32(1.0)
     if kind == "core_fwd":
         out = fake(f32, (rows, d), (d, 1))
-        if math == "fp16x3":
-            op = _core_fp16x3.AttentionCoreForwardFp16x3Mma(d, head_dim, cap)
-        elif tiled:
+        if tiled:
             op = _core_tiled.AttentionCoreForwardTiled(d, head_dim, cap, rows=tiled[1])
         else:
             op = _core.AttentionCoreForwardMma(d, head_dim, cap)
@@ -122,9 +119,7 @@ def _compile_for_key(key: tuple[Any, ...]) -> Any:
         d_o = fake(f32, (rows, d), (d, 1))
         dqkv = fake(f32, (rows, 3 * d), (3 * d, 1))
         dbias = fake(f32, (atoms, NUM_HEADS, slots), (NUM_HEADS * slots, slots, 1), 4)
-        if math == "fp16x3":
-            op = _core_fp16x3.AttentionCoreGradFp16x3Mma(d, head_dim, cap)
-        elif tiled:
+        if tiled:
             op = _core_tiled.AttentionCoreGradTiled(d, head_dim, cap, rows=tiled[1])
         else:
             op = _core.AttentionCoreGradMma(d, head_dim, cap)
@@ -175,7 +170,7 @@ def core_forward(
     head_dim : int
         Number of features per attention head.
     math : str
-        Arithmetic for the attention core, either ``fp32`` or ``fp16x3``.
+        Arithmetic for the attention core, ``fp32``.
 
     Returns
     -------
@@ -223,7 +218,7 @@ def core_dx(
     head_dim : int
         Number of features per attention head.
     math : str
-        Arithmetic for the attention core, either ``fp32`` or ``fp16x3``.
+        Arithmetic for the attention core, ``fp32``.
 
     Returns
     -------

@@ -420,13 +420,11 @@ def test_fused_attention_matches_fp32(save_qkv):
     [
         ("fp16x3", (), False, None),
         ("fp16x3", ("attention",), True, None),
-        ("fp16x3", ("attention",), True, "fp16x3"),
         ("fp16x3", ("attention",), True, "bf16x6"),
     ],
     ids=[
         "fp16x3",
         "fp16x3-fold-attention",
-        "fp16x3-fold-attention-core16",
         "fp16x3-fold-attention-core6",
     ],
 )
