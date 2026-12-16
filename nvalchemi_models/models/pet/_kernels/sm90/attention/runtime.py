@@ -51,7 +51,7 @@ def unavailable_reason() -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _capability(index: int) -> tuple[int, int]:
     """Device ``index``'s compute capability (fixed for the process; queried once)."""
     return tuple(torch.cuda.get_device_capability(index))  # type: ignore[return-value]
