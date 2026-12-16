@@ -9,7 +9,10 @@ import sys
 import pytest
 
 from nvalchemi_models._kernels.fastf32 import registry
-from nvalchemi_models._kernels.fastf32._backend_contract import GemmBackendSpec, GroupedGemmBackendSpec
+from nvalchemi_models._kernels.fastf32._backend_contract import (
+    GemmBackendSpec,
+    GroupedGemmBackendSpec,
+)
 from nvalchemi_models._kernels.fastf32.linear import _registry as linear
 
 
@@ -35,12 +38,7 @@ assert get_backend_for_capability(SM80).name == "sm80"
 assert get_backend_for_capability(SM90).name == "sm90"
 
 from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear
-from nvalchemi_models._kernels.fastf32.fp16x3.linear import FP16x3Linear as LegacyLinear
-from nvalchemi_models._kernels.fastf32.linear import FP16x3Linear as LinearExport
-from nvalchemi_models._kernels.fastf32.linear.fp16x3 import FP16x3Linear as Implementation
 assert FP16x3Linear.__name__ == "FP16x3Linear"
-assert FP16x3Linear is LegacyLinear is LinearExport is Implementation
-assert FP16x3Linear.__module__ == "nvalchemi_models._kernels.fastf32.linear.fp16x3"
 
 prefix = "nvalchemi_models._kernels.fastf32."
 for module in ("sm80.grouped_gemm", "sm90.grouped_gemm",

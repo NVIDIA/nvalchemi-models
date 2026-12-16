@@ -3,7 +3,6 @@
 
 """Complete, model-neutral FastF32 linear operations."""
 
-from nvalchemi_models._kernels.fastf32.linear.fp16x3 import FP16x3Linear
 from nvalchemi_models._kernels.fastf32.linear.module import (
     FastF32Linear,
 )
@@ -31,7 +30,6 @@ from nvalchemi_models._kernels.fastf32.linear.route_schedule import (
 __all__ = (
     "BoundPreparedGroupedLinear",
     "CTACapPerSM",
-    "FP16x3Linear",
     "FastF32Linear",
     "GroupedLinearOperands",
     "GroupedLinearPath",

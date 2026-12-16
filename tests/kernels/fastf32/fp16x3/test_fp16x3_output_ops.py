@@ -457,7 +457,7 @@ def test_empty_destination_skips_scatter_kernel(monkeypatch, kernel):
 
 
 def test_gathered_rows_empty_source():
-    from nvalchemi_models._kernels.fastf32.linear.fp16x3 import gathered_rows
+    from nvalchemi_models._kernels.fastf32.fp16x3.linear import gathered_rows
 
     source = torch.empty(0, 128)
     rows = torch.full((2,), -1, dtype=torch.int32)

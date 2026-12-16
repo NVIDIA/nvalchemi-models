@@ -8,7 +8,7 @@ Layout:
 - ``packed_weights``: architecture-independent FP16 hi/lo planes and scales.
 - ``../_backend_contract``: GEMM and gated output declarations.
 - ``_backends``: registry and device dispatch using ``sm*/backend.py``.
-- ``../linear/fp16x3``: frozen linear module and PyTorch custom ops.
+- ``linear``: frozen linear module and PyTorch custom ops.
 - ``gated_feed_forward``: frozen gated feed-forward module and PyTorch custom ops.
 - ``../common``: shared output operations, gate activations, and mma.sync kernels.
 - ``../sm90``: Hopper WGMMA kernels and their gated output operations.
@@ -24,13 +24,13 @@ if TYPE_CHECKING:
         fp16x3_unsupported_reason,
         gemm_fp16x3,
     )
+    from nvalchemi_models._kernels.fastf32.fp16x3.linear import FP16x3Linear
     from nvalchemi_models._kernels.fastf32.fp16x3.packed_weights import pack_fp16x3_weights
-    from nvalchemi_models._kernels.fastf32.linear.fp16x3 import FP16x3Linear
 
 __all__ = ("FP16x3Linear", "fp16x3_unsupported_reason", "gemm_fp16x3", "pack_fp16x3_weights")
 
 _EXPORT_MODULES = {
-    "FP16x3Linear": "..linear.fp16x3",
+    "FP16x3Linear": ".linear",
     "fp16x3_unsupported_reason": "._backends",
     "gemm_fp16x3": "._backends",
     "pack_fp16x3_weights": ".packed_weights",
