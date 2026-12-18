@@ -8,15 +8,36 @@ from __future__ import annotations
 import copy
 import importlib.metadata
 import time
+from functools import cached_property
 from types import SimpleNamespace
 from typing import Any
 
 import torch
+from torch.nn import functional as F
 
-from ._common import EFSResult, _time_cuda, efs_result, finite_flat, runtime_versions
+from tools._aimnet2_qualification import (
+    AIMNet2RouteUnavailable,
+    aimnet2_runtime,
+    configured_interaction_input,
+    observe_backend,
+    prepare_aimnet2_execution,
+)
+
+from ._common import (
+    EFSResult,
+    _time_cuda,
+    efs_result,
+    finite_flat,
+    require_finite,
+    runtime_versions,
+)
 from ._loss import predictor_request, training_loss
-from ._outcomes import _CompileFailed, compile_failure_result, is_cuda_oom
+from ._outcomes import _CompileFailed, compile_failure_result, failure_result, is_cuda_oom
+from ._protocol import AIMNET2_COMPARISON_VARIANTS
+from ._validation import TOLERANCES, compare_outputs
 from ._workloads import alpha_quartz_neighbor_graph
+
+_PROBE_EXTRA_SLOTS = 16
 
 
 def open_session(seed_request: dict[str, Any]) -> _AIMNet2Session:
@@ -80,6 +101,8 @@ class _AIMNet2Session:
     setup_failure : Exception or None
         Captured setup error, reported by :meth:`run_point` for each point.
     """
+
+    nse_interaction_policy: str | None = None
 
     def __init__(self, seed_request: dict[str, Any]) -> None:
         self.seed_request = dict(seed_request)
@@ -148,10 +171,32 @@ class _AIMNet2Session:
                 return
 
             try:
-                self.predictor = self.model.make_predictor(
-                    seed_batch,
-                    predictor_request(seed_request["mode"]),
-                )
+                request = predictor_request(seed_request["mode"])
+                variant = seed_request.get("variant")
+                if variant in AIMNET2_COMPARISON_VARIANTS:
+                    from nvalchemi_models.runners import make_predictor
+
+                    torch.set_float32_matmul_precision("highest")
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    torch.backends.cudnn.allow_tf32 = False
+                    torch._inductor.config.triton.cudagraphs = False
+                    mode = "optimized" if variant == "aimnet2-cute" else "canonical"
+                    try:
+                        prepared = prepare_aimnet2_execution(self.model, mode=mode)
+                    except AIMNet2RouteUnavailable as error:
+                        self.setup_failure = error
+                        self.setup_failure_status = "UNAVAILABLE"
+                        return
+                    self.nse_interaction_policy = configured_interaction_input(
+                        self.model.config.variant,
+                        prepared.report.selected_implementations,
+                        mode=mode,
+                    )
+                    self.predictor = make_predictor(
+                        prepared, seed_batch, request, compile_derivatives=True
+                    )
+                else:
+                    self.predictor = self.model.make_predictor(seed_batch, request)
             except (FileNotFoundError, ModuleNotFoundError, torch.OutOfMemoryError):
                 raise
             except Exception as error:
@@ -211,6 +256,7 @@ class _AIMNet2Session:
             optimizer=self.optimizer,
             run=run,
             atom_count=request["atom_count"],
+            batch=batch,
         )
 
     def _restore_pristine(self, mode: str) -> None:
@@ -227,6 +273,11 @@ class _AIMNet2Session:
             )
             self.model.load_state_dict(model_state)
             self.optimizer.load_state_dict(copy.deepcopy(self.optimizer_state))
+
+    @cached_property
+    def _runtime_record(self) -> tuple[dict[str, str], dict[str, Any]]:
+        """Record the compiler environment and prepared layout once per native child."""
+        return aimnet2_runtime(nse_interaction_policy=self.nse_interaction_policy)
 
     def run_point(
         self, point: dict[str, Any], validation: dict[str, Any] | None = None
@@ -265,6 +316,11 @@ class _AIMNet2Session:
         request = {**self.seed_request, **point}
         _validate(request)
         response = _session_response_template(request["implementation"], request["device"])
+        comparison = request.get("variant") in AIMNET2_COMPARISON_VARIANTS
+        if comparison:
+            versions, benchmark_runtime = self._runtime_record
+            response["versions"].update(versions)
+            response["benchmark_runtime"] = benchmark_runtime
         if not self.available:
             response.update(status="UNAVAILABLE", reason="AIMNet2 capacity execution requires CUDA")
             return response
@@ -282,6 +338,7 @@ class _AIMNet2Session:
                     status="FAIL", error=str(self.setup_failure), reason=str(self.setup_failure)
                 )
             return response
+        validation_kind = validation.get("kind") if validation is not None else None
         try:
             runner = self._point_runner(request)
             self._restore_pristine(request["mode"])
@@ -306,16 +363,31 @@ class _AIMNet2Session:
             torch.cuda.synchronize(device)
             if first_start is not None:
                 response["first_shape_wall_ms"] = (time.perf_counter() - first_start) * 1000.0
-            if (
-                request["mode"] == "training"
-                or validation is None
-                or validation.get("kind") in {"reference", "candidate"}
-            ):
+            if request["mode"] == "training" or validation_kind in {
+                None,
+                "reference",
+                "candidate",
+                "canonical_reference",
+                "cross_route_parity",
+            }:
                 response["validation_outputs"] = (
                     first
                     if request["mode"] == "training"
                     else _validation_outputs(request["mode"], first)
                 )
+            elif comparison:
+                try:
+                    for name, value in zip(EFSResult._fields, first, strict=True):
+                        require_finite(value, name)
+                except ValueError as error:
+                    reason = str(error)
+                    response.update(
+                        error=reason,
+                        reason=reason,
+                        validation={"status": "FAIL", "kind": "finite_efs", "reason": reason},
+                    )
+                    return response
+                response["validation"] = {"status": "PASS", "kind": "finite_efs"}
 
             if request["implementation"] == "upstream":
                 self._restore_pristine(request["mode"])
@@ -325,6 +397,45 @@ class _AIMNet2Session:
                     first_shape_wall_ms=None,
                 )
                 return response
+
+            if validation is not None and "expected" in validation:
+                try:
+                    metrics = compare_outputs(
+                        validation["expected"],
+                        response["validation_outputs"],
+                        request["mode"],
+                        validation["tolerances"],
+                    )
+                except (TypeError, ValueError) as error:
+                    reason = str(error)
+                    response.update(
+                        error=reason,
+                        reason=reason,
+                        validation={"status": "FAIL", "kind": validation_kind, "reason": reason},
+                    )
+                    return response
+                response["validation"] = {
+                    "status": "PASS",
+                    "kind": validation_kind,
+                    "metrics": metrics,
+                }
+            elif validation_kind == "canonical_reference":
+                response["validation"] = {"status": "PASS", "kind": validation_kind}
+
+            if validation_kind == "cross_route_parity":
+                proof = observe_backend(
+                    runner.run,
+                    self.predictor.report.selected_implementations,
+                    mode="optimized",
+                    neighbor_capacity=runner.batch["neighbor_matrix"].shape[1],
+                )
+                response["execution_proof"] = proof
+                if (proof["backend"], proof["fallback"]) != ("cute", False):
+                    response.update(
+                        status="UNAVAILABLE",
+                        reason=f"observed Warp fallback at {request['atom_count']} atoms",
+                    )
+                    return response
 
             timing = _time_cuda(
                 device,
@@ -337,6 +448,21 @@ class _AIMNet2Session:
                 status="PASS",
                 **timing,
             )
+            if comparison and "execution_proof" not in response:
+                mode = "optimized" if request["variant"] == "aimnet2-cute" else "canonical"
+                response["execution_proof"] = observe_backend(
+                    runner.run,
+                    self.predictor.report.selected_implementations,
+                    mode=mode,
+                    neighbor_capacity=runner.batch["neighbor_matrix"].shape[1],
+                )
+            if comparison and request["atom_count"] == 576:
+                response["neighbor_capacity_probe"] = _probe_neighbor_capacity(
+                    runner.batch,
+                    self.predictor,
+                    request,
+                    response["validation_outputs"],
+                )
             return response
         except _CompileFailed as error:
             if is_cuda_oom(error):
@@ -365,6 +491,66 @@ class _AIMNet2Session:
         self.calculator = None
         self.optimizer = None
         self.model = None
+
+
+def _probe_neighbor_capacity(
+    batch: dict[str, torch.Tensor],
+    predictor: Any,
+    request: dict[str, Any],
+    reference: dict[str, Any],
+) -> dict[str, Any]:
+    """Measure the first call and warmed CUDA events using wider padding at fixed topology."""
+    device = torch.device(request["device"])
+    atoms, original_capacity = batch["neighbor_matrix"].shape
+    result = {
+        "original_neighbor_capacity": original_capacity,
+        "neighbor_capacity": original_capacity + _PROBE_EXTRA_SLOTS,
+        "timing": dict(request["timing"]),
+    }
+
+    def run() -> EFSResult:
+        return efs_result(predictor(padded))
+
+    try:
+        result["max_valid_neighbors"] = int(batch["num_neighbors"].max().item())
+        padded = {
+            **batch,
+            "neighbor_matrix": F.pad(
+                batch["neighbor_matrix"], (0, _PROBE_EXTRA_SLOTS), value=atoms
+            ),
+            "neighbor_matrix_shifts": F.pad(
+                batch["neighbor_matrix_shifts"], (0, 0, 0, _PROBE_EXTRA_SLOTS)
+            ),
+        }
+        torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        try:
+            first = run()
+            torch.cuda.synchronize(device)
+        except Exception as error:
+            raise _CompileFailed(str(error)) from error
+        result["first_call_wall_ms"] = (time.perf_counter() - start) * 1000.0
+        metrics = compare_outputs(reference, _validation_outputs("EFS", first), "EFS", TOLERANCES)
+        result["validation"] = {"status": "PASS", "metrics": metrics}
+        timing = _time_cuda(device, run, lambda: None, atoms, request["timing"])
+        mode = "optimized" if request["variant"] == "aimnet2-cute" else "canonical"
+        result["execution_proof"] = observe_backend(
+            run,
+            predictor.report.selected_implementations,
+            mode=mode,
+            neighbor_capacity=padded["neighbor_matrix"].shape[1],
+        )
+        result.update(
+            status="PASS", warm_samples_ms=timing["samples_ms"], warm_median_ms=timing["median_ms"]
+        )
+    except (OSError, RuntimeError, ValueError) as error:
+        if isinstance(error, torch.OutOfMemoryError) or is_cuda_oom(error):
+            status = "OOM"
+        else:
+            status = "COMPILE_FAILED" if isinstance(error, _CompileFailed) else "FAIL"
+        result.update(failure_result(str(error), status=status))
+        result.pop("validation_outputs")
+    return result
 
 
 def _session_response_template(implementation: str, device: str) -> dict[str, Any]:
@@ -423,6 +609,12 @@ def _validate(request: dict[str, Any]) -> None:
         raise ValueError("AIMNet2 execution must be eager or default-compiled")
     if request["mode"] not in {"E", "EF", "EFS", "training"}:
         raise ValueError("AIMNet2 mode must be E, EF, EFS, or training")
+    if request.get("variant") in AIMNET2_COMPARISON_VARIANTS and (
+        request["implementation"],
+        request["mode"],
+        request["execution"],
+    ) != ("native", "EFS", "compiled"):
+        raise ValueError("AIMNet2 route comparison requires compiled native EFS")
     if (
         request["implementation"] == "upstream"
         and request["mode"] == "training"
@@ -946,7 +1138,7 @@ def _versions(implementation: str, device: str | None = None) -> dict[str, str]:
     dict[str, str]
         Available torch, Toolkit Ops, and selected model-package versions.
     """
-    names = ["torch", "nvalchemi-toolkit-ops"]
+    names = ["nvalchemi-toolkit-ops"]
     names.append("aimnet" if implementation == "upstream" else "nvalchemi_models")
     versions = runtime_versions(device)
     for name in names:

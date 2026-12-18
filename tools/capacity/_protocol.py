@@ -9,6 +9,9 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 MODES = ("EFS", "training")
+AIMNET2_NSE_MODEL = "aimnet2-nse-wB97M-member-0"
+AIMNET2_COMPARISON_VARIANTS = ("aimnet2-canonical", "aimnet2-cute")
+AIMNET2_SAME_SIZE_PARITY_ATOMS = 1125
 
 
 @dataclass(frozen=True)
@@ -40,7 +43,8 @@ def execution_for(
     mode : str
         ``"EFS"`` inference or ``"training"`` workload.
     variant : str or None, optional
-        Opt into ``"fastf32"`` for native UMA EFS; defaults preserve existing curves.
+        Opt into FastF32 for native UMA EFS, or an AIMNet2
+        comparison route for native AIMNet2 EFS.
 
     Returns
     -------
@@ -59,12 +63,16 @@ def execution_for(
         raise ValueError(f"unsupported implementation: {implementation}")
     if mode not in MODES:
         raise ValueError(f"unsupported capacity mode: {mode}")
-    if variant is not None:
-        if variant != "fastf32":
-            raise ValueError(f"unsupported capacity variant: {variant}")
+    if variant in AIMNET2_COMPARISON_VARIANTS:
+        if (family, implementation, mode) != ("aimnet2", "native", "EFS"):
+            raise ValueError("AIMNet2 route comparison supports native AIMNet2 EFS only")
+        return Execution(implementation, mode, "compiled", variant)
+    if variant == "fastf32":
         if (family, implementation, mode) != ("uma", "native", "EFS"):
             raise ValueError("FastF32 capacity supports native UMA EFS inference only")
         return Execution(implementation, mode, "compiled", variant)
+    if variant is not None:
+        raise ValueError(f"unsupported capacity variant: {variant}")
     if family == "uma":
         if implementation == "upstream":
             return Execution(implementation, mode, "eager", "upstream")

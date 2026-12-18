@@ -27,7 +27,16 @@ from tools._checkpoints import (
 
 from ._child import child_main, run_child_batch
 from ._common import progress, runtime_versions
-from ._protocol import MODES, BenchmarkRequest, Execution, Timing, execution_for
+from ._protocol import (
+    AIMNET2_COMPARISON_VARIANTS,
+    AIMNET2_NSE_MODEL,
+    AIMNET2_SAME_SIZE_PARITY_ATOMS,
+    MODES,
+    BenchmarkRequest,
+    Execution,
+    Timing,
+    execution_for,
+)
 from ._validation import tolerances_for
 
 __all__ = (
@@ -52,6 +61,8 @@ _UMA_M_MODEL = "uma-m-1p1-omat"
 
 def _model_modes(spec: CheckpointSpec) -> tuple[str, ...]:
     """Return only modes supported by the selected checkpoint representation."""
+    if spec.model == AIMNET2_NSE_MODEL:
+        return ("EFS",)
     if spec.family == "uma":
         if spec.model == _UMA_M_MODEL:
             return ("EFS",)
@@ -92,6 +103,11 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
         "--force", action="store_true", help="replace an existing output after a complete run"
     )
     parser.add_argument("--models", help="comma-separated manifest model IDs")
+    parser.add_argument(
+        "--aimnet2-cute",
+        action="store_true",
+        help="compare native canonical and CuTe AIMNet2 EFS and probe a new neighbor capacity",
+    )
     parser.add_argument(
         "--fastf32", action="store_true", help="add the optimized native UMA EFS series"
     )
@@ -203,12 +219,17 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
     timing = Timing(arguments.warmups, arguments.samples, arguments.min_elapsed_ms)
     if timing.warmups < 0 or timing.samples < 1 or timing.min_elapsed_ms < 0:
         raise ValueError("timing values must be non-negative and --samples must be positive")
-    selected = select_models(parse_models(arguments.models), manifest=load_manifest())
+    models = parse_models(arguments.models)
+    selected = select_models(models, manifest=load_manifest())
+    aimnet2_cute = bool(getattr(arguments, "aimnet2_cute", False))
+    if aimnet2_cute and not any(spec.family == "aimnet2" for spec in selected):
+        raise ValueError("--aimnet2-cute requires at least one AIMNet2 model")
     fastf32 = bool(getattr(arguments, "fastf32", False))
     if fastf32 and not any(spec.family == "uma" for spec in selected):
         raise ValueError("--fastf32 requires at least one selected UMA model")
     atoms = parse_atoms(arguments.atoms)
-    cache_dir = resolve_cache_dir(arguments.cache_dir)
+    # Both source and native checkpoint paths are passed to children run from ROOT.
+    cache_dir = resolve_cache_dir(arguments.cache_dir).absolute()
     upstream_python = parse_upstream_pythons(
         arguments.upstream_python, {spec.family for spec in selected}
     )
@@ -217,6 +238,11 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
     )
     rows: list[dict[str, Any]] = []
     for model_index, spec in enumerate(selected, start=1):
+        compare_aimnet2 = aimnet2_cute and spec.family == "aimnet2"
+        canonical_variant, cute_variant = (
+            AIMNET2_COMPARISON_VARIANTS if compare_aimnet2 else (None, None)
+        )
+        sizes = tuple(sorted({576, *atoms})) if compare_aimnet2 else atoms
         prefix = f"model {model_index}/{len(selected)} {spec.model}"
         progress(f"{prefix}: preparing source and native checkpoints")
         try:
@@ -235,7 +261,15 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
         ) as error:
             reason = _artifact_error_message(error)
             progress(f"{prefix}: unavailable: {reason}")
-            rows.extend(_unavailable_rows(spec, atoms, reason, arguments.device))
+            if compare_aimnet2:
+                for variant in AIMNET2_COMPARISON_VARIANTS:
+                    rows.extend(
+                        _unavailable_rows(
+                            spec, sizes, reason, arguments.device, mode="EFS", variant=variant
+                        )
+                    )
+            else:
+                rows.extend(_unavailable_rows(spec, atoms, reason, arguments.device))
             if fastf32 and spec.family == "uma":
                 rows.extend(
                     _unavailable_rows(
@@ -250,8 +284,16 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
             continue
         native_checkpoint_status = resolved.native_cache_status
         provenance = _provenance(resolved, native_checkpoint_status=native_checkpoint_status)
+        if compare_aimnet2:
+            provenance["conditioning"] = {"charge": 0, "spin_multiplicity": 1}
+            provenance["measurement_order"] = {
+                "sessions": ["upstream_reference", *AIMNET2_COMPARISON_VARIANTS],
+                "native_atom_counts": list(sizes),
+                "padding_probe_after": 576,
+                "cache_scope": "inherited and potentially shared across sessions",
+            }
         native_qualified = True
-        for mode in _model_modes(spec):
+        for mode in ("EFS",) if compare_aimnet2 else _model_modes(spec):
             upstream = BenchmarkRequest(
                 spec.model,
                 spec.family,
@@ -268,11 +310,11 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
             native = replace(
                 upstream,
                 checkpoint_path=str(resolved.native),
-                execution=execution_for(spec.family, "native", mode),
+                execution=execution_for(spec.family, "native", mode, variant=canonical_variant),
             )
             progress(f"{prefix}: upstream correctness reference {mode}")
             upstream_outcomes = run_child_batch(upstream_python[spec.family], [upstream.point(576)])
-            if spec.family == "uma" and upstream_outcomes:
+            if (compare_aimnet2 or spec.family == "uma") and upstream_outcomes:
                 source_runtime = upstream_outcomes[0].get("versions")
                 if isinstance(source_runtime, dict):
                     provenance["source_runtime"] = dict(source_runtime)
@@ -289,13 +331,26 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 rows.extend(
                     _unavailable_rows(
                         spec,
-                        atoms,
+                        sizes,
                         _reference_failure_reason(candidate),
                         arguments.device,
                         mode=mode,
                         provenance=provenance,
+                        variant=canonical_variant,
                     )
                 )
+                if compare_aimnet2:
+                    rows.extend(
+                        _unavailable_rows(
+                            spec,
+                            sizes,
+                            _reference_failure_reason(candidate),
+                            arguments.device,
+                            mode="EFS",
+                            provenance=provenance,
+                            variant=cute_variant,
+                        )
+                    )
                 if fastf32 and spec.family == "uma" and mode == "EFS":
                     rows.extend(_fastf32_rows(spec, native, atoms, [], provenance))
                 continue
@@ -318,11 +373,11 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
             native_outcomes = _measure(
                 Path(sys.executable),
                 native,
-                atoms,
+                sizes,
                 expected=candidate["validation_outputs"],
                 tolerances=tolerances_for(spec),
             )
-            rows.extend(_rows(spec, native, atoms, native_outcomes, provenance))
+            rows.extend(_rows(spec, native, sizes, native_outcomes, provenance))
             progress(f"{prefix}: native candidate {mode}: {_outcome_summary(native_outcomes)}")
             if mode == "EFS" and (
                 not native_outcomes or native_outcomes[0].get("status") != "PASS"
@@ -330,8 +385,81 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 native_qualified = False
             if fastf32 and spec.family == "uma" and mode == "EFS":
                 rows.extend(_fastf32_rows(spec, native, atoms, native_outcomes, provenance))
+            if compare_aimnet2:
+                rows.extend(_aimnet2_cute_rows(spec, native, sizes, native_outcomes, provenance))
     progress(f"finished: collected {len(rows)} result row(s)")
     return rows
+
+
+def _aimnet2_cute_rows(
+    spec: CheckpointSpec,
+    canonical: BenchmarkRequest,
+    atoms: tuple[int, ...],
+    canonical_outcomes: list[dict[str, Any]],
+    provenance: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Qualify AIMNet2 CuTe against the same checkpoint's compiled canonical EFS."""
+    variant = "aimnet2-cute"
+    references = dict(zip(atoms, canonical_outcomes, strict=False))
+    reference = _aimnet2_reference(references.get(576, {}), 576)
+    if reference["status"] != "PASS":
+        return _unavailable_rows(
+            spec,
+            atoms,
+            reference["reason"],
+            canonical.device,
+            mode="EFS",
+            provenance=provenance,
+            variant=variant,
+        )
+    request = replace(
+        canonical, execution=execution_for(spec.family, "native", "EFS", variant=variant)
+    )
+    same_size = AIMNET2_SAME_SIZE_PARITY_ATOMS
+    same_size_reference = (
+        _aimnet2_reference(references.get(same_size, {}), same_size) if same_size in atoms else None
+    )
+    progress(f"{spec.model}: CuTe candidate EFS (compiled)")
+    outcomes = _measure(
+        Path(sys.executable),
+        request,
+        atoms,
+        expected=reference["outputs"],
+        tolerances=tolerances_for(spec),
+        same_size_reference=same_size_reference,
+    )
+    progress(f"{spec.model}: CuTe candidate EFS: {_outcome_summary(outcomes)}")
+    rows = _rows(spec, request, atoms, outcomes, provenance)
+    if rows:
+        qualification = rows[0]["cute_qualification"]
+        if qualification["status"] != "PASS":
+            progress(f"{spec.model}: CuTe qualification: {qualification['reason']}")
+    return rows
+
+
+def _aimnet2_reference(outcome: Mapping[str, Any], atom_count: int) -> dict[str, Any]:
+    """Validate the single-system canonical E/F/S payload before sharing it."""
+    status = outcome.get("status", "MISSING")
+    if status != "PASS":
+        return {
+            "status": status,
+            "reason": f"canonical {atom_count}-atom E/F/S reference unavailable ({status})",
+        }
+    outputs = outcome.get("validation_outputs")
+    if isinstance(outputs, dict) and all(
+        isinstance(values := outputs.get(name), list)
+        and len(values) == count
+        and all(
+            type(value) in {int, float} and -sys.float_info.max <= value <= sys.float_info.max
+            for value in values
+        )
+        for name, count in (("energy", 1), ("forces", 3 * atom_count), ("stress", 9))
+    ):
+        return {"status": "PASS", "outputs": outputs}
+    return {
+        "status": "INVALID",
+        "reason": f"canonical {atom_count}-atom E/F/S reference is missing or malformed",
+    }
 
 
 def _fastf32_tolerances(atom_count: int) -> dict[str, dict[str, float]]:
@@ -439,6 +567,7 @@ def _measure(
     *,
     expected: Mapping[str, Any] | None = None,
     tolerances: Mapping[str, Any] | None = None,
+    same_size_reference: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run one native measurement session over the mandatory reference and selected sizes.
 
@@ -455,6 +584,8 @@ def _measure(
         Reference outputs used to qualify the first point.
     tolerances : collections.abc.Mapping[str, Any] or None, optional
         Per-output parity thresholds for that reference comparison.
+    same_size_reference : collections.abc.Mapping[str, Any] or None, optional
+        Additional canonical AIMNet2 reference at 1125 atoms.
 
     Returns
     -------
@@ -462,6 +593,14 @@ def _measure(
         One child outcome per attempted request.
     """
     points = [request.point(576), *(request.point(atom) for atom in atoms if atom != 576)]
+    if same_size_reference is not None:
+        return run_child_batch(
+            python,
+            points,
+            expected=expected,
+            tolerances=tolerances,
+            same_size_reference=same_size_reference,
+        )
     return run_child_batch(python, points, expected=expected, tolerances=tolerances)
 
 
@@ -530,12 +669,27 @@ def _rows(
     """
     points = (576, *(atom for atom in atoms if atom != 576))
     rows = []
+    comparison = request.execution.variant in AIMNET2_COMPARISON_VARIANTS
+    first_outcome = outcomes[0] if outcomes else {}
     for index, outcome in enumerate(outcomes):
         atom_count = points[index]
         if atom_count in atoms or index == 0 and outcome.get("status") != "PASS":
-            validation = outcome.get("validation") or {
-                "status": "REFERENCE" if index == 0 else "PASS"
-            }
+            if comparison:
+                outcome = {
+                    **{
+                        name: first_outcome[name]
+                        for name in ("versions", "benchmark_runtime")
+                        if name in first_outcome
+                    },
+                    **outcome,
+                }
+            validation = outcome.get("validation")
+            if not validation:
+                if comparison and index != 0:
+                    status = outcome.get("status", "FAIL")
+                    validation = {"status": "NOT_RUN" if status == "PASS" else status}
+                else:
+                    validation = {"status": "REFERENCE" if index == 0 else "PASS"}
             rows.append(
                 _row(
                     spec,
@@ -584,6 +738,8 @@ def _row(
     dict[str, Any]
         JSON-compatible capacity result row.
     """
+    comparison = request.execution.variant in AIMNET2_COMPARISON_VARIANTS
+    versions = outcome.get("versions") or ({} if comparison else runtime_versions(request.device))
     row = {
         "schema_version": 1,
         "model": spec.model,
@@ -604,7 +760,7 @@ def _row(
         "baseline_allocated_bytes": outcome.get("baseline_allocated_bytes"),
         "peak_allocated_bytes": outcome.get("peak_allocated_bytes"),
         "incremental_allocated_bytes": outcome.get("incremental_allocated_bytes"),
-        "versions": outcome.get("versions") or runtime_versions(request.device),
+        "versions": versions,
         "provenance": dict(provenance),
         "error": outcome.get("error"),
         "reason": outcome.get("reason"),
@@ -613,7 +769,68 @@ def _row(
         row["representation_proof"] = dict(representation_proof)
     if isinstance(outcome.get("execution_proof"), Mapping):
         row["execution_proof"] = dict(outcome["execution_proof"])
+    if comparison:
+        if isinstance(outcome.get("benchmark_runtime"), Mapping):
+            row["provenance"]["measurement_runtime"] = dict(outcome["benchmark_runtime"])
+        row["first_shape_wall_ms"] = outcome.get("first_shape_wall_ms")
+        if isinstance(outcome.get("neighbor_capacity_probe"), Mapping):
+            row["neighbor_capacity_probe"] = dict(outcome["neighbor_capacity_probe"])
+        _set_aimnet2_validation_metadata(row)
     return row
+
+
+def _set_aimnet2_validation_metadata(row: dict[str, Any]) -> None:
+    """Keep same-size cross-route parity distinct from larger finite checks."""
+    atoms, variant, validation = row["atom_count"], row["variant"], row["validation"]
+    parity = {"status": "NOT_RUN"}
+    if variant == "aimnet2-cute" and atoms == 576:
+        row["cute_qualification"] = _cute_qualification(row)
+        if validation.get("kind") == "candidate":
+            parity = {"status": validation["status"], "reference_atom_count": atoms}
+    if atoms == AIMNET2_SAME_SIZE_PARITY_ATOMS:
+        if validation.get("kind") == "canonical_reference":
+            parity = {"status": "REFERENCE", "reference_atom_count": atoms}
+        elif validation.get("kind") == "cross_route_parity":
+            parity = {"status": validation["status"], "reference_atom_count": atoms}
+    validation["cross_route_parity"] = parity
+    if variant == "aimnet2-cute" and "reference_atom_count" in parity:
+        row["provenance"]["validation_reference"] = {
+            "implementation": "native",
+            "variant": "aimnet2-canonical",
+            "execution": "compiled",
+            "compile_derivatives": True,
+            "atom_count": atoms,
+        }
+
+
+def _cute_qualification(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Require CuTe evidence at the original and padded 576-atom shapes."""
+    if row["status"] != "PASS":
+        return {"status": row["status"], "reason": row.get("reason") or "base measurement failed"}
+    if row["validation"]["status"] != "PASS":
+        return {"status": "FAIL", "reason": "576-atom cross-route parity failed"}
+    probe = row.get("neighbor_capacity_probe") or {}
+    if probe.get("status") != "PASS":
+        return {
+            "status": probe.get("status", "FAIL"),
+            "reason": probe.get("reason") or "576-atom padding probe failed",
+        }
+    base = row.get("execution_proof") or {}
+    padded = probe.get("execution_proof") or {}
+    backends = (base.get("backend"), padded.get("backend"))
+    if backends == ("cute", "cute") and (base.get("fallback"), padded.get("fallback")) == (
+        False,
+        False,
+    ):
+        return {"status": "PASS"}
+    if all(backend in {"cute", "canonical_warp"} for backend in backends) and (
+        "canonical_warp" in backends
+    ):
+        return {
+            "status": "UNAVAILABLE",
+            "reason": f"observed Warp fallback at 576 atoms (base={backends[0]}, padded={backends[1]})",
+        }
+    return {"status": "FAIL", "reason": "missing observed backend for the base or padded shape"}
 
 
 def _unavailable_rows(
@@ -643,7 +860,7 @@ def _unavailable_rows(
     provenance : collections.abc.Mapping[str, Any] or None, optional
         Additional source provenance; minimal manifest provenance is used if absent.
     variant : str or None, optional
-        Identify an unavailable optional FastF32 series separately from canonical execution.
+        Identify an unavailable benchmark route.
 
     Returns
     -------
@@ -684,13 +901,18 @@ def _unavailable_rows(
                 "baseline_allocated_bytes": None,
                 "peak_allocated_bytes": None,
                 "incremental_allocated_bytes": None,
-                "versions": runtime_versions(device),
+                "versions": {}
+                if variant in AIMNET2_COMPARISON_VARIANTS
+                else runtime_versions(device),
                 "provenance": dict(base_provenance),
                 "error": reason,
                 "reason": reason,
             }
             for atom_count in points
         )
+    if variant in AIMNET2_COMPARISON_VARIANTS:
+        for row in rows:
+            _set_aimnet2_validation_metadata(row)
     return rows
 
 
@@ -833,12 +1055,15 @@ def main(arguments: list[str] | None = None) -> int:
     Returns
     -------
     int
-        One if a required native 576-atom E/F/S qualification failed, otherwise
-        zero after writing the result JSONL file.
+        One if native 576-atom qualification failed or an AIMNet2 comparison
+        failed, otherwise zero after writing the result JSONL file.
     """
     args = parse_args(arguments)
     if args._child is not None:
-        return child_main(args._child)
+        payload = args._child
+        if payload.startswith("@"):
+            payload = Path(payload[1:]).read_text(encoding="utf-8")
+        return child_main(payload)
     _require_new_output_path(args.output, force=args.force)
     rows = run(args)
     _write_rows(args.output, rows, force=args.force)
@@ -847,21 +1072,45 @@ def main(arguments: list[str] | None = None) -> int:
 
 
 def _native_qualification_failed(rows: list[Mapping[str, Any]]) -> bool:
-    """Return whether an existing native 576-atom EFS row fails its gate.
-
-    Missing rows are not detected by this helper.
-    """
-    return any(
-        row.get("implementation") == "native"
-        and row.get("mode") == "EFS"
-        and row.get("atom_count") == 576
-        and (
-            row.get("status") != "PASS"
-            or not isinstance(row.get("validation"), Mapping)
-            or row["validation"].get("status") != "PASS"
-        )
-        for row in rows
-    )
+    """Check native EFS gates and unexpected failures anywhere in an AIMNet2 comparison."""
+    for row in rows:
+        if (row.get("implementation"), row.get("mode")) != ("native", "EFS"):
+            continue
+        comparison = row.get("variant") in AIMNET2_COMPARISON_VARIANTS
+        validation = row.get("validation")
+        valid = isinstance(validation, Mapping) and validation.get("status") == "PASS"
+        status = row.get("status")
+        atoms = row.get("atom_count")
+        cute = row.get("variant") == "aimnet2-cute"
+        if atoms == 576:
+            if status != "PASS" or not valid:
+                return True
+            if comparison:
+                check = "cute_qualification" if cute else "neighbor_capacity_probe"
+                result = row.get(check)
+                if not isinstance(result, Mapping) or result.get("status") != "PASS":
+                    return True
+            continue
+        if not comparison or status in {"OOM", "SKIPPED_AFTER_OOM"}:
+            continue
+        if atoms != AIMNET2_SAME_SIZE_PARITY_ATOMS:
+            if status != "PASS" or not valid or validation.get("kind") != "finite_efs":
+                return True
+            continue
+        if cute and status == "UNAVAILABLE" and isinstance(validation, Mapping):
+            if validation.get("reference_status") in {"OOM", "SKIPPED_AFTER_OOM"}:
+                continue
+        kind = "cross_route_parity" if cute else "canonical_reference"
+        if status != "PASS" or not valid or validation.get("kind") != kind:
+            return True
+        if cute:
+            proof = row.get("execution_proof")
+            if not isinstance(proof, Mapping) or (proof.get("backend"), proof.get("fallback")) != (
+                "cute",
+                False,
+            ):
+                return True
+    return False
 
 
 if __name__ == "__main__":

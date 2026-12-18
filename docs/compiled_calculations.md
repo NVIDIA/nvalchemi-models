@@ -150,6 +150,13 @@ The private trace copy preserves registered tensor layouts and supported aliases
 Replay reads the original live state without cloning parameters on each call.
 A sliced parameter therefore retains the reshape or copy its actual layout needs.
 
+## CPython performance
+
+For `torch.compile` workloads, prefer CPython 3.13.13 or newer in the 3.13
+series, or CPython 3.14.4 or newer. These releases fix a slowdown in repeated
+calls at certain stack depths. See
+[CPython issue #142183](https://github.com/python/cpython/issues/142183).
+
 ## Match the requested derivative route
 
 The compiler checks every registered native participant, including a child that

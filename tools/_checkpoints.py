@@ -42,6 +42,9 @@ class CheckpointSpec:
         Contained cache filename for the source artifact.
     conversion : str
         Family-specific conversion route, required to equal ``family``.
+    selection : str
+        ``default`` entries participate in unfiltered selection; ``explicit``
+        entries require their model ID to be named.
     """
 
     model: str
@@ -51,6 +54,7 @@ class CheckpointSpec:
     source_sha256: str
     source_filename: str
     conversion: str
+    selection: str = "default"
 
 
 @dataclass(frozen=True)
@@ -164,7 +168,7 @@ def select_models(
     Parameters
     ----------
     models : Iterable[str] or None
-        Requested model IDs, or ``None`` to select every manifest entry.
+        Requested model IDs, or ``None`` to select default entries.
     manifest : tuple[CheckpointSpec, ...]
         Validated checkpoint manifest.
 
@@ -179,7 +183,7 @@ def select_models(
         If the selection is empty, contains duplicate IDs, or includes an unknown ID.
     """
     if models is None:
-        return manifest
+        return tuple(spec for spec in manifest if spec.selection == "default")
     requested = tuple(models)
     if not requested or len(set(requested)) != len(requested):
         raise ValueError("--models must name one or more unique manifest model IDs")
@@ -344,7 +348,11 @@ def _parse_spec(value: Any) -> CheckpointSpec:
         "source",
         "conversion",
     }
-    if not isinstance(value, dict) or set(value) != expected:
+    if (
+        not isinstance(value, dict)
+        or set(value) - (expected | {"selection"})
+        or not expected <= set(value)
+    ):
         raise ValueError("checkpoint entry has an invalid field set")
     source = value["source"]
     if not isinstance(source, dict) or set(source) != {
@@ -369,6 +377,9 @@ def _parse_spec(value: Any) -> CheckpointSpec:
         raise ValueError("checkpoint entry has an unknown conversion")
     if value["conversion"] != value["family"]:
         raise ValueError("checkpoint conversion must match its family")
+    selection = value.get("selection", "default")
+    if not isinstance(selection, str) or selection not in {"default", "explicit"}:
+        raise ValueError("checkpoint selection must be 'default' or 'explicit'")
     if family == "uma":
         if source_url is not None:
             raise ValueError("UMA checkpoint sources must be local-only")
@@ -395,4 +406,5 @@ def _parse_spec(value: Any) -> CheckpointSpec:
         source_sha256=digest,
         source_filename=source["filename"],
         conversion=value["conversion"],
+        selection=selection,
     )

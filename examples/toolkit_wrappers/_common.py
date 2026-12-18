@@ -21,11 +21,16 @@ from nvalchemi.models.base import (
 from torch import nn
 
 from nvalchemi_models.derivatives import resolve_outputs
-from nvalchemi_models.execution import validate_execution
 from nvalchemi_models.geometry import coo_geometry, matrix_geometry
 from nvalchemi_models.inputs import prepare_inputs
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.specs import ForcesFromEnergy, ModelSpec, StressFromEnergy
+
+from ..combined_calculation import (
+    _validate_active_outputs,
+    _validate_live_execution,
+    _validate_pipeline_recipes,
+)
 
 _INTEGER_DTYPES = {
     torch.int8,
@@ -40,26 +45,6 @@ _INTEGER_DTYPES = {
 _INT32_MIN = torch.iinfo(torch.int32).min
 _INT32_MAX = torch.iinfo(torch.int32).max
 _CONDITIONING_FIELDS = ("charge", "spin", "task_index")
-
-
-def _validate_live_execution(
-    native: nn.Module,
-    request: PotentialRequest,
-    execution: Callable[..., Mapping[str, torch.Tensor]] | None,
-    *,
-    training: bool,
-) -> None:
-    """Check public execution capabilities and require the registered live state."""
-    live = execution is None or getattr(getattr(execution, "report", None), "state", None) == "live"
-    if not live:
-        # Check association through the public API before rejecting ownership;
-        # final derivative capabilities cannot make specialized state live.
-        validate_execution(native, PotentialRequest(("energy",)), execution=execution)
-        raise ValueError(
-            "Toolkit wrappers require live execution; prepare_execution(native, state='live') "
-            "or pass the plain native model. Specialized execution is supported by Models runners."
-        )
-    validate_execution(native, request, execution=execution, training=training)
 
 
 class ToolkitWrapper(nn.Module, BaseModelMixin):
@@ -169,57 +154,8 @@ class ToolkitWrapper(nn.Module, BaseModelMixin):
             active_outputs=set(selected),
         )
 
-    @staticmethod
-    def _validate_pipeline_recipes(spec: ModelSpec) -> None:
-        """Require pipeline force and stress recipes derived directly from energy.
-
-        Parameters
-        ----------
-        spec : ModelSpec
-            Public family specification inspected when the wrapper is built.
-
-        Raises
-        ------
-        ValueError
-            If forces or stress are direct, have contributions, or derive from a source
-            other than ``energy``. The Toolkit pipeline would otherwise
-            differentiate the wrong quantity or count a contribution twice.
-        """
-        for name, recipe in spec.outputs.items():
-            if name == "forces":
-                supported = isinstance(recipe, ForcesFromEnergy) and recipe.source == "energy"
-            elif name == "stress":
-                supported = isinstance(recipe, StressFromEnergy) and recipe.source == "energy"
-            else:
-                continue
-            if not supported or recipe.contribution is not None:
-                raise ValueError(
-                    f"Toolkit pipeline examples support only uncorrected {name} "
-                    "derived from energy; use CombinedCalculation and ToolkitCombinedWrapper "
-                    "in a direct group for this recipe"
-                )
-
-    @staticmethod
-    def _validate_active_outputs(active: Iterable[str], spec: ModelSpec) -> None:
-        """Require a nonempty selection of names declared by the native model.
-
-        Parameters
-        ----------
-        active : iterable of str
-            Output names requested for the current wrapper call.
-        spec : ModelSpec
-            Specification containing the model's declared output names.
-
-        Raises
-        ------
-        ValueError
-            If ``active`` is empty or includes an undeclared output name.
-        """
-        if not active:
-            raise ValueError("active_outputs must select at least one declared output")
-        invalid = set(active) - spec.outputs.keys()
-        if invalid:
-            raise ValueError(f"unsupported active outputs: {sorted(invalid)}")
+    _validate_pipeline_recipes = staticmethod(_validate_pipeline_recipes)
+    _validate_active_outputs = staticmethod(_validate_active_outputs)
 
     @property
     def embedding_shapes(self) -> dict[str, tuple[int, ...]]:

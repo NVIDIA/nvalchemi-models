@@ -315,6 +315,31 @@ def test_matrix_padding_nan_shifts_empty_and_singleton_geometry() -> None:
         assert torch.count_nonzero(result["forces"]) == 0
 
 
+def test_matrix_single_system_repeated_shift_stress_matches_direct_reference() -> None:
+    n = 60_000
+    cell = torch.eye(3, dtype=torch.float32).unsqueeze(0)
+    lattice_shift = torch.tensor([0, 0, 1], dtype=torch.int32)
+    vector_gradient = torch.tensor([0.001, -0.0701, 0.023], dtype=torch.float32)
+    data = {
+        "atomic_numbers": torch.ones(n, dtype=torch.int32),
+        "batch_idx": torch.zeros(n, dtype=torch.int32),
+        "batch_ptr": torch.tensor([0, n], dtype=torch.int32),
+        "positions": torch.zeros(n, 3),
+        "cell": cell,
+        "neighbor_matrix": torch.arange(n, dtype=torch.int32)[:, None],
+        "num_neighbors": torch.ones(n, dtype=torch.int32),
+        "neighbor_matrix_shifts": lattice_shift.expand(n, 1, 3),
+    }
+    inputs, geometry = matrix_geometry(data, stress=True)
+    energy = (inputs["matrix_vectors"] * vector_gradient).sum().reshape(1, 1) / n
+    actual = derive(energy, geometry, forces=False, stress=True, create_graph=False)["stress"]
+
+    shifted_vector = lattice_shift.double() @ cell[0].double()
+    virial = shifted_vector[:, None] * vector_gradient.double()[None, :]
+    expected = ((virial + virial.mT) * 0.5 / torch.linalg.det(cell[0].double()).abs())[None]
+    torch.testing.assert_close(actual.double(), expected, rtol=2e-6, atol=1e-6)
+
+
 def test_nonleaf_periodic_pair_preserves_chain_gradients_and_absolute_volume() -> None:
     data = batch(dtype=torch.float64)
     source = data["positions"].clone().requires_grad_()

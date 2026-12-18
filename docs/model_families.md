@@ -187,12 +187,46 @@ interior invalid entry within `num_neighbors`.
 Total `charge` is required as native float32 `[B]`; fractional charge is supported.
 NSE additionally requires float32 `[B]` public `spin = 2S = alpha - beta`; its
 charge channels are `(charge + spin)/2` and `(charge - spin)/2`. Declared `[B,1]`
-and integer or real source dtypes require `auto_convert_inputs=True`. Base AIMNet2 ignores optional spin and rejects a request
-for `spin_charges`.
+and integer or real source dtypes require `auto_convert_inputs=True`. Base AIMNet2
+ignores optional spin conditioning.
 
-Raw outputs include float32 `charges [N]` and `spin_charges [N]`. The base model's
-raw spin-charge tensor is zero, but only NSE declares it as a selectable output.
-NSE's regularized charge redistribution need not match conditioning totals exactly.
+Both variants expose float32 `charges [N]` and `spin_charges [N]` as selectable
+outputs. Base AIMNet2 returns zeros for `spin_charges`. AIMNet2-NSE predicts
+them. The charge correction is regularized, so predicted charge totals and NSE
+spin totals can differ from their conditioning values.
+
+### Optimized inference
+
+Both variants support [optimized execution](running_models.md#run-aimnet2-with-matrix-neighbors)
+with 16 feature channels, 16 shifted-Gaussian radial functions, 12 vector
+combinations, a cosine cutoff, and three interactions. Use contiguous FP32
+state and FP32 floating-point inputs with CUDA autocast disabled. Use a
+[CUDA environment](installation.md) with NVIDIA CUTLASS DSL.
+
+Dispatch accepts compute capabilities 8.0, 8.6, 8.9, 9.0, 10.0, 10.3 and 12.0.
+It selects a device-specific profile where available and otherwise uses the
+compute-capability profile. The H100 80 GB HBM3 profile requires 132 SMs.
+To check accuracy and performance on your stack, see the
+[qualification guide](release_operations.md#qualify-aimnet2-optimized-inference).
+
+The optimized execution is a frozen snapshot for inference with first input
+derivatives, including forces and stress. Pass `compile_derivatives=True` to
+`make_predictor` to compile the derivatives with the forward. Use canonical
+execution for parameter training or when optimized preparation is unavailable.
+
+CuTe stages one padded neighbor row in shared memory. With a 48 KiB per-block
+limit, the maximum neighbor matrix width is 576 slots for the standard profile
+and 523 for the wider NSE profile used on Hopper and data-center Blackwell.
+Empty matrices and shapes that exceed the shared-memory or CUDA launch limits
+use the canonical kernels for that batch while retaining the frozen snapshot.
+The [capacity runner](benchmarks.md#compare-aimnet2-canonical-and-cute-efs)
+records the backend observed for each measured batch.
+
+Compiled CuTe kernels can be reused as the atom count changes. A new neighbor
+matrix width can trigger compilation. For variable batches, choose a few
+padded widths, use the smallest one that fits each batch, and keep
+`num_neighbors` equal to the actual counts. PyTorch can still select a new
+[compiled variant](compiled_calculations.md#understand-state-and-variants).
 
 ### AIMNet2 citations
 
@@ -205,8 +239,10 @@ Reference implementation: [Isayev Lab/AIMNetCentral](https://github.com/isayevla
   [AIMNet2-NSE: A Transferable Reactive Neural Network Potential for Open-Shell Chemistry](https://doi.org/10.1002/anie.202516763).
   Cite this additional reference when using the NSE architecture or checkpoints.
 
-The catalog contains the base wB97M-D3 member 0 checkpoint; it does not contain
-an NSE checkpoint entry. Consult the
+The checkpoint catalog includes wB97M member 0 for both variants. Select NSE
+explicitly when running catalog tools. See
+[checkpoint conversion](converting_models.md#convert-aimnet2-and-aimnet2-nse)
+for both identifiers. Consult the
 [base model card](https://huggingface.co/isayevlab/aimnet2-wb97m-d3) and the
 [upstream model guide](https://isayevlab.github.io/aimnetcentral/models/guide/)
 for model-specific sources, ensemble members, citations, and weight terms.

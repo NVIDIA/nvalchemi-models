@@ -235,6 +235,42 @@ def test_manifest_cli_routes_each_family_through_the_maintained_recipe(
     assert capsys.readouterr().out == f"{(cache / f'{spec.model}.safetensors').resolve()}\n"
 
 
+def test_manifest_cli_routes_explicit_nse_catalog_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools import conversion
+
+    spec = next(
+        item for item in _checkpoints.load_manifest() if item.model == "aimnet2-nse-wB97M-member-0"
+    )
+    source = tmp_path / spec.source_filename
+    source.touch()
+    cache = tmp_path / "cache"
+    upstream_python = tmp_path / "upstream-python"
+    upstream_python.touch()
+    recipe = object()
+    seen: list[tuple[object, ...]] = []
+
+    def convert_checkpoint(source_path: Path, output_path: Path, **kwargs: object) -> Path:
+        seen.append((source_path, output_path, kwargs["recipe"], kwargs["options"]))
+        return output_path.resolve()
+
+    monkeypatch.setattr(_checkpoints, "download_verified", lambda _spec, _cache: source)
+    monkeypatch.setattr(_checkpoints, "resolve_cache_dir", lambda _cache: cache)
+    monkeypatch.setattr(
+        conversion,
+        "get_recipe",
+        lambda family: recipe if family == "aimnet2" else None,
+    )
+    monkeypatch.setattr(conversion_api, "convert_checkpoint", convert_checkpoint)
+
+    assert convert.main(["--model", spec.model, "--upstream-python", str(upstream_python)]) == 0
+    assert seen == [(source, cache / f"{spec.model}.safetensors", recipe, {})]
+    assert capsys.readouterr().out == f"{(cache / f'{spec.model}.safetensors').resolve()}\n"
+
+
 def test_custom_cli_imports_native_module_and_loads_local_recipe(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

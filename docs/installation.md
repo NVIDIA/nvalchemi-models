@@ -8,6 +8,9 @@ The package requires Python 3.12 or newer. Numerical model execution uses CUDA
 operators; select a dependency set that is supported by your GPU and driver.
 The `cu12` and `cu13` extras are mutually exclusive.
 
+For `torch.compile` workloads, see the
+[CPython performance note](compiled_calculations.md#cpython-performance).
+
 ## Choose a CUDA environment
 
 For CUDA 13 dependencies:

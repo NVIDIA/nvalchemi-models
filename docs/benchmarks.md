@@ -1,10 +1,9 @@
 # Measure native capacity and execution cost
 
-The capacity runner measures native executions on alpha-quartz structures and
-checks their numerical results against one upstream 576-atom reference per
-model and mode. It records no upstream timing or memory measurements. Results
-apply to the recorded checkpoint, source revision, runtime, input size and
-execution route.
+The capacity runner measures native executions on alpha-quartz structures.
+Its upstream 576-atom reference checks numerical results per model and mode.
+Results apply to the recorded checkpoint, source revision, runtime, input size
+and execution route.
 
 ## Prepare and run
 
@@ -59,17 +58,18 @@ The benchmark restores AdamW state saved before the optimizer allocated its
 state tensors. Each timed update therefore allocates that state again. Report
 this setup when comparing against a continuously running training loop.
 
-The upstream model is the numerical reference for native qualification. A failed
-reference prevents native qualification for that mode, and its failure reason is
-retained in the native unavailable row. Upstream reference outputs and runtime
-provenance are used for qualification; no upstream benchmark rows are written.
+Canonical results are checked against upstream. Optional accelerated comparisons
+use the qualified native canonical result for the same checkpoint. If a reference
+fails, the native unavailable row retains the reason.
 
 ## Native execution routes
 
+EFS means energy, forces and stress.
+
 | Model/route | Execution measured |
 | --- | --- |
-| Native AIMNet2, MACE and SevenNet EFS | Compiled energy forward, derivatives outside the compiled call |
-| Native UMA EFS | Compiled forward and requested first derivatives |
+| Native AIMNet2, MACE and SevenNet EFS (default) | Compiled energy forward, derivatives outside the compiled call |
+| Native UMA EFS, FastF32 EFS, and both `--aimnet2-cute` routes | Compiled forward and requested first derivatives |
 | Native training | Compiled forward and first derivatives with graph retention; loss backward forms required parameter derivatives |
 
 Native compilation uses PyTorch's selected backend; failures are recorded instead
@@ -81,6 +81,62 @@ is frozen. Both use neutral charge and native `spin=0`, corresponding to FairChe
 multiplicity one. Merge preparation is outside native timing. UMA native training
 admission checks physical outputs, finite force/stress-loss parameter gradients
 and a finite optimizer update before sampling.
+
+Use `--fastf32` to add an optimized EFS result for UMA-S or UMA-M OMAT.
+
+## Compare AIMNet2 canonical and CuTe EFS
+
+Use `--aimnet2-cute` for an inference comparison on the same converted
+checkpoint. Both the canonical Warp and CuTe routes compile the forward and
+first derivatives with TF32 and CUDA Graphs disabled. The benchmark measures
+the standalone native model, so the results exclude external Coulomb and
+D3(BJ). This example uses the
+[AIMNet2 interpreter and checkpoint cache](converting_models.md#convert-aimnet2-and-aimnet2-nse).
+
+```bash
+uv run --no-sync python -m tools.capacity.run \
+  --aimnet2-cute --models aimnet2-wB97M-member-0,aimnet2-nse-wB97M-member-0 \
+  --atoms 576,1125 --upstream-python "aimnet2=$PWD/.venvs/upstream/aimnet2/bin/python" \
+  --cache-dir checkpoints --output outputs/capacity/aimnet2.jsonl
+uv run --no-sync --with-requirements tools/bench_requirements.txt \
+  python -m tools.capacity.plot \
+  --input outputs/capacity/aimnet2.jsonl --output-dir outputs/capacity/aimnet2-plots
+```
+
+To start with empty compiler caches, set these variables before running the
+commands above. The benchmark subprocesses can reuse caches within the same run.
+
+```bash
+capacity_cache="$(mktemp -d)"
+export TORCHINDUCTOR_CACHE_DIR="$capacity_cache/inductor"
+export TRITON_CACHE_DIR="$capacity_cache/triton"
+export WARP_CACHE_PATH="$capacity_cache/warp"
+export CUTE_DSL_CACHE_DIR="$capacity_cache/cute"
+export CUDA_CACHE_PATH="$capacity_cache/cuda"
+```
+
+At 576 atoms, the runner checks canonical EFS against upstream and CuTe EFS
+against canonical. It includes that size even when omitted from `--atoms`. The
+padding probe adds 16 slots with geometry and valid neighbors held fixed and
+checks each route against its original padding. At 1,125 atoms, when requested,
+it compares CuTe EFS against same-size canonical EFS before CuTe sampling.
+Subsequent ladder points require finite outputs before sampling.
+
+Widening the padding can trigger compilation even with the valid neighbors
+held fixed. The runner measures synchronized first-call wall time at the new
+width after running the original shape. That call includes dispatch, any cache
+loading or compilation, and execution. Compare steady-state performance using
+the warmed CUDA-event timings at the same width. Keep the reported cache
+configuration with any first-call comparison.
+
+JSONL records profiled operators and the observed backend. Plots label timed
+Warp fallback on the requested CuTe route. CuTe qualification requires matching
+results and observed CuTe at both 576-atom paddings. A sampled 1,125-atom CuTe
+result also requires both checks. An unmet check or unexpected failure returns
+a nonzero exit status with results retained in JSONL. OOM above 576 atoms is a
+capacity result. Run
+[trained checkpoint qualification](release_operations.md#qualify-aimnet2-optimized-inference)
+locally for release evidence alongside these workload measurements.
 
 ## Interpret memory
 
@@ -101,11 +157,10 @@ the incremental value so resident weights remain visible.
 
 ## Read qualification and plots
 
-At the 576-atom qualification point, force acceptance uses relative RMS error
-`RMS(native - upstream) / RMS(upstream) <= 1e-3`. Maximum absolute error is also
-recorded. Energy and stress have their own absolute/RMS tolerances, with an
-energy relative allowance; MACE has a separate energy absolute threshold.
-Consult the native row's validation result for the exact applied limits.
+Upstream parity at 576 atoms and the CuTe cross-route comparisons require a
+force relative RMS error of `RMS(candidate - reference) / RMS(reference)` of at
+most `1e-3`. Other limits depend on the model, route and output. JSONL validation
+entries report the measured maximum absolute and RMS errors.
 
 JSONL rows identify the model, mode, route, workload, atom count,
 status, samples, memory and runtime/checkpoint provenance. Handled model failures

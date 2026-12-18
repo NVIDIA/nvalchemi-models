@@ -17,6 +17,7 @@ from __future__ import annotations
 __all__ = ("AIMNet2Model", "make_spec")
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -27,11 +28,22 @@ from nvalchemi_models._runtime.model import (
     NativeModelBase,
     resolve_default_device,
 )
-from nvalchemi_models.execution import DerivativeSupport, TransformSupport
+from nvalchemi_models.execution import (
+    DerivativeSupport,
+    OperationBinding,
+    OperationCandidate,
+    TransformSupport,
+)
 from nvalchemi_models.models.aimnet2._charge import NSE
 from nvalchemi_models.models.aimnet2._conditioning import (
     normalize_charge_spin,
     validate_native_field,
+)
+from nvalchemi_models.models.aimnet2._interaction_input import (
+    _norms_first_columns,
+    _norms_first_interaction_input,
+    _NormsFirstLinear,
+    portable_interaction_input,
 )
 from nvalchemi_models.models.aimnet2._local_environment import scalar_vector_invariants
 from nvalchemi_models.models.aimnet2._neighbor_matrix import (
@@ -290,6 +302,7 @@ class AIMNet2Model(NativeModelBase):
         vector_combinations = config.num_vector_combinations
         charge_channels = 1 if config.variant == "aimnet2" else 2
         self.charge_channels = charge_channels
+        self._nse_norm_width = 0
         self.nse = NSE()
 
         if config.element_table_size is None:
@@ -661,9 +674,9 @@ class AIMNet2Model(NativeModelBase):
 
         Notes
         -----
-        Structural validation always runs. Value checks are skipped during
-        symbolic capture and do not extract tensor scalars when diagnostics are
-        disabled.
+        Structural validation always runs. The caller must supply valid neighbor
+        indices in the contiguous prefix specified by ``num_neighbors``, even
+        when eager value checks are disabled or skipped during symbolic capture.
         """
         if not isinstance(inputs, Mapping):
             raise TypeError("AIMNet2 inputs must be a tensor mapping")
@@ -762,6 +775,133 @@ class AIMNet2Model(NativeModelBase):
                 if not torch.allclose(valid_distances, vector_norms, rtol=1e-5, atol=1e-6):
                     raise ValueError("matrix_distances must match matrix_vectors norms")
 
+    def _prepare_optimized_execution(
+        self, *, example_inputs: Mapping[str, torch.Tensor] | None
+    ) -> AIMNet2Model:
+        # The preparation hook runs on the independently reconstructed frozen
+        # model. Derived interaction weights are local to that snapshot.
+        if any(module.training for module in self.modules()):
+            raise ValueError("AIMNet2 optimized execution requires model.eval()")
+        config = self.config
+        basis, cutoff = self.radial_embedding.basis, self.radial_embedding.cutoff
+        if (
+            config.variant not in ("aimnet2", "aimnet2-nse")
+            or config.feature_channels != 16
+            or config.num_radial_basis != 16
+            or config.num_vector_combinations != 12
+            or len(self.interactions) != 3
+            or not isinstance(basis, ShiftedGaussianBasis)
+            or not isinstance(cutoff, CosineCutoff)
+            or basis.centers.shape != (16,)
+            or basis.width.numel() != 1
+            or cutoff.cutoff.numel() != 1
+        ):
+            raise ValueError(
+                "AIMNet2 optimized execution requires the C16/R16/V12 radial configuration "
+                "with three interactions"
+            )
+        if self.device.type != "cuda":
+            raise ValueError("AIMNet2 optimized execution requires a CUDA device")
+        if any(
+            tensor.dtype != torch.float32
+            or tensor.device != self.device
+            or not tensor.is_contiguous()
+            for tensor in (*self.parameters(), basis.centers, basis.width, cutoff.cutoff)
+        ):
+            raise ValueError("AIMNet2 optimized execution requires contiguous FP32 model state")
+
+        from ._cute._dispatch import _AIMNet2OptimizedRouteUnavailable, select_route
+
+        properties = torch.cuda.get_device_properties(self.device)
+        capability = (properties.major, properties.minor)
+        route = select_route(
+            properties.name,
+            capability,
+            self.charge_channels,
+            multiprocessor_count=properties.multi_processor_count,
+        )
+        if route is None:
+            raise _AIMNet2OptimizedRouteUnavailable(
+                f"AIMNet2 optimized execution has no CUDA route for "
+                f"{properties.name!r} with capability {capability}"
+            )
+        from nvalchemi_models._kernels.fastf32.runtime import require_cute_runtime
+
+        require_cute_runtime(self.device)
+
+        from ._cute._backend import _CuTeEnvironments
+
+        if self.charge_channels == 2:
+            self._pack_nse_interactions()
+        self._cute_environments = _CuTeEnvironments(
+            route, properties.shared_memory_per_block
+        ).eval()
+        return self
+
+    def _pack_nse_interactions(self) -> None:
+        """Prepare the leading-norm input order on the frozen NSE snapshot."""
+        norm_width = self.charge_channels * self.config.num_vector_combinations
+        scalar_width = self.charge_channels * self.config.num_radial_basis
+        for interaction in self.interactions[1:]:
+            interaction[0] = _NormsFirstLinear(interaction[0], norm_width, scalar_width)
+        self._nse_norm_width = norm_width
+
+    def _validate_optimized_context(self) -> None:
+        if torch.is_autocast_enabled("cuda"):
+            raise RuntimeError("CUDA autocast is unsupported for AIMNet2 optimized execution")
+
+    def _build_execution_operations(
+        self, *, mode: str, state: str, example_inputs: Mapping[str, torch.Tensor] | None
+    ) -> tuple[OperationBinding, ...]:
+        if mode != "optimized":
+            return ()
+        backend = self._cute_environments
+        derivatives = DerivativeSupport(
+            forward=True,
+            input_adjoints=True,
+            parameter_gradients=False,
+            force_stress_parameter_gradients=False,
+        )
+        transforms = replace(self.canonical_transforms, fullgraph_derivatives_required=True)
+        return (
+            OperationBinding(
+                path="initial_environment",
+                canonical=self._environment,
+                canonical_name="warp",
+                alternatives=(
+                    OperationCandidate(
+                        name="cute",
+                        operation=backend.initial,
+                        eligibility="eligible",
+                        group="aimnet2_environment",
+                        derivatives=derivatives,
+                        transforms=transforms,
+                        numerical_policy="cute",
+                        restrictions=(
+                            "CuTe supports first input adjoints",
+                            "zero-size and out-of-envelope matrix shapes use native Warp",
+                        ),
+                    ),
+                ),
+            ),
+            OperationBinding(
+                path="paired_environment",
+                canonical=self._packed_paired_environment,
+                canonical_name="warp",
+                alternatives=(
+                    OperationCandidate(
+                        name="cute",
+                        operation=backend.paired,
+                        eligibility="eligible",
+                        group="aimnet2_environment",
+                        derivatives=derivatives,
+                        transforms=transforms,
+                        numerical_policy="cute",
+                    ),
+                ),
+            ),
+        )
+
     def _charge_targets(self, charge: torch.Tensor, spin: torch.Tensor) -> torch.Tensor:
         """Build AIMNet2 charge or charge-spin conservation targets.
 
@@ -807,7 +947,7 @@ class AIMNet2Model(NativeModelBase):
             self.atomic_projection,
         )
 
-    def _packed_atomic_charge_environment(
+    def _packed_charge_moments(
         self,
         channels: torch.Tensor,
         neighbors: torch.Tensor,
@@ -827,12 +967,59 @@ class AIMNet2Model(NativeModelBase):
         Returns
         -------
         torch.Tensor
-            Per-atom invariant charge-environment features.
+            Per-atom scalar/vector charge moments.
         """
         expanded = channels[..., None].expand(-1, -1, self.config.num_radial_basis).contiguous()
-        return scalar_vector_invariants(
-            conv_sv_2d_sp(expanded, neighbors, packed_basis),
-            self.charge_projection,
+        return conv_sv_2d_sp(expanded, neighbors, packed_basis)
+
+    def _packed_paired_environment(
+        self,
+        features: torch.Tensor,
+        channels: torch.Tensor,
+        neighbors: torch.Tensor,
+        packed_basis: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            self._environment(features, neighbors, packed_basis),
+            self._packed_charge_moments(channels, neighbors, packed_basis),
+        )
+
+    def _paired_interaction_input(
+        self,
+        features: torch.Tensor,
+        channels: torch.Tensor,
+        neighbors: torch.Tensor,
+        packed_basis: torch.Tensor | None,
+        operation_table: Mapping[str, Callable] | None,
+        cute_inputs: tuple[torch.Tensor, ...] | None,
+    ) -> torch.Tensor:
+        if cute_inputs is None:
+            atomic, charge_moments = self._packed_paired_environment(
+                features, channels, neighbors, packed_basis
+            )
+        else:
+            atomic, charge_moments = operation_table["paired_environment"](
+                features, channels, *cute_inputs
+            )
+        if self.charge_channels == 2:
+            norm_width = self._nse_norm_width
+            if cute_inputs is None and features.is_cuda and skip_eager_validation():
+                # Canonical and shape-fallback capture keep the portable boundary.
+                assembled = portable_interaction_input(
+                    features, atomic, channels, charge_moments, self.charge_projection
+                )
+                if norm_width:
+                    return _norms_first_columns(
+                        assembled, norm_width, charge_moments.shape[1:-1].numel()
+                    )
+                return assembled
+            if norm_width:
+                return _norms_first_interaction_input(
+                    features, atomic, channels, charge_moments, self.charge_projection
+                )
+        charge_environment = scalar_vector_invariants(charge_moments, self.charge_projection)
+        return torch.cat(
+            (features.flatten(start_dim=1), atomic, channels, charge_environment), dim=-1
         )
 
     def forward(
@@ -874,6 +1061,15 @@ class AIMNet2Model(NativeModelBase):
         neighbor gathers. Base AIMNet2 ignores optional spin and returns zero
         spin charges; AIMNet2-NSE requires spin and returns both charge channels.
         """
+        return self._forward_with_operations(inputs, operation_table=None, halo=halo)
+
+    def _forward_with_operations(
+        self,
+        inputs: Mapping[str, torch.Tensor],
+        *,
+        operation_table: Mapping[str, Callable] | None,
+        halo: object | None,
+    ) -> PotentialOutputs:
         if halo is not None:
             raise ValueError("AIMNet2 canonical execution does not support halo contexts")
         self.validate_prepared_inputs(inputs, check_values=self.validate_inputs)
@@ -914,21 +1110,47 @@ class AIMNet2Model(NativeModelBase):
         )
         unit_vectors = vectors / vector_norms.clamp_min(torch.finfo(vectors.dtype).eps)[..., None]
         unit_vectors = torch.where(valid[..., None], unit_vectors, torch.zeros_like(unit_vectors))
-        scalar_basis, _ = self.radial_embedding(distances)
-        scalar_basis = scalar_basis * valid[..., None]
-        packed_basis = torch.cat(
-            (
-                scalar_basis[..., None],
-                scalar_basis[..., None] * unit_vectors[..., None, :],
-            ),
-            dim=-1,
-        )
+        cute_inputs = None
+        packed_basis = None
+        if operation_table is not None and self._cute_environments.supports_shape(neighbor_matrix):
+            # CuTe expects valid indices in the counted prefix. For the
+            # uncounted route, mark an invalid interior slot inactive (-1) so
+            # only the trailing padding sentinel stops traversal.
+            if not self._cute_environments.route.paired_counted:
+                padded_cute_neighbors = torch.where(valid_prefix & ~valid, -1, padded_neighbors)
+            else:
+                padded_cute_neighbors = padded_neighbors
+            cute_inputs = (
+                padded_cute_neighbors.contiguous(),
+                distances.contiguous(),
+                unit_vectors.contiguous(),
+                valid.contiguous(),
+                num_neighbors.contiguous(),
+                self.radial_embedding.basis.centers,
+                self.radial_embedding.basis.width,
+                self.radial_embedding.cutoff.cutoff,
+                self.atomic_projection,
+            )
+        else:
+            scalar_basis, _ = self.radial_embedding(distances)
+            scalar_basis = scalar_basis * valid[..., None]
+            packed_basis = torch.cat(
+                (
+                    scalar_basis[..., None],
+                    scalar_basis[..., None] * unit_vectors[..., None, :],
+                ),
+                dim=-1,
+            )
         features = self.embedding(atomic_numbers).reshape(
             num_atoms, self.config.feature_channels, self.config.num_radial_basis
         )
         targets = self._charge_targets(charge, spin)
 
-        atomic_environment = self._environment(features, padded_neighbors, packed_basis)
+        atomic_environment = (
+            self._environment(features, padded_neighbors, packed_basis)
+            if cute_inputs is None
+            else operation_table["initial_environment"](features, *cute_inputs)
+        )
         initial = self.interactions[0](
             torch.cat((features.flatten(start_dim=1), atomic_environment), dim=-1)
         )
@@ -941,21 +1163,10 @@ class AIMNet2Model(NativeModelBase):
         features = features + delta_features.reshape_as(features)
 
         for interaction in self.interactions[1:-1]:
-            atomic_environment = self._environment(features, padded_neighbors, packed_basis)
-            charge_environment = self._packed_atomic_charge_environment(
-                channels, padded_neighbors, packed_basis
+            interaction_input = self._paired_interaction_input(
+                features, channels, padded_neighbors, packed_basis, operation_table, cute_inputs
             )
-            update = interaction(
-                torch.cat(
-                    (
-                        features.flatten(start_dim=1),
-                        atomic_environment,
-                        channels,
-                        charge_environment,
-                    ),
-                    dim=-1,
-                )
-            )
+            update = interaction(interaction_input)
             delta_charge, flexibility, delta_features = torch.split(
                 update,
                 (
@@ -968,21 +1179,10 @@ class AIMNet2Model(NativeModelBase):
             channels = self.nse(targets, channels + delta_charge, flexibility, batch_idx)
             features = features + delta_features.reshape_as(features)
 
-        atomic_environment = self._environment(features, padded_neighbors, packed_basis)
-        charge_environment = self._packed_atomic_charge_environment(
-            channels, padded_neighbors, packed_basis
+        interaction_input = self._paired_interaction_input(
+            features, channels, padded_neighbors, packed_basis, operation_table, cute_inputs
         )
-        representation = self.interactions[-1](
-            torch.cat(
-                (
-                    features.flatten(start_dim=1),
-                    atomic_environment,
-                    channels,
-                    charge_environment,
-                ),
-                dim=-1,
-            )
-        )
+        representation = self.interactions[-1](interaction_input)
         learned_energy = self.energy(representation).squeeze(-1)
         if self.config.variant == "aimnet2":
             charges = channels.squeeze(-1)

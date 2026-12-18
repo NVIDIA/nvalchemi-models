@@ -25,7 +25,13 @@ Separately follow the [fresh pip installation route](installation.md#install-a-s
 
 ## Check the candidate source
 
-Run lint and the candidate test selection on the required hardware. A test skipped for architecture does not qualify that architecture's behavior. Keep one numerical thread per test process and choose the process count for the available CPUs. For example:
+Run lint and the candidate test selection on the required hardware. A test
+skipped for architecture does not qualify that architecture's behavior.
+If Toolkit is installed, export
+`NVALCHEMI_TOOLKIT_D3_PARAMETERS` as described in
+[Toolkit qualification](#qualify-composition-with-toolkit-physics) before running
+the full suite with `--require-cuda`. Keep one numerical thread per test process
+and choose the process count for the available CPUs.
 
 ```bash
 uv run --no-sync ruff check .
@@ -55,6 +61,73 @@ uv run --no-sync python -m tools.e2e --models mace-mpa-0 \
 This command qualifies only the selected MACE entry. Select the remaining
 network-backed catalog entries and provide their family interpreters for broader
 candidate coverage. UMA local artifacts use the dedicated checks below.
+
+## Qualify AIMNet2 optimized inference
+
+Run trained-checkpoint qualification locally on the target CUDA device after
+[converting both pinned wB97M member 0 checkpoints](converting_models.md#convert-aimnet2-and-aimnet2-nse).
+The qualifier checks the upstream digests, the passed conversion qualification,
+and the fingerprint of each native payload.
+
+```bash
+mkdir -p outputs
+uv run --no-sync python -m tools.qualify_aimnet2 \
+  --base checkpoints/aimnet2-wB97M-member-0.safetensors \
+  --nse checkpoints/aimnet2-nse-wB97M-member-0.safetensors \
+  --device cuda:0 --output outputs/aimnet2-qualification.json
+```
+
+For each input, the qualifier compares the first call and warmed replay of
+both compiled predictors against eager canonical energy, forces, stress,
+charges and spin charges. Cases include neutral and charged inputs, a single
+system, widened padding, and empty and oversized fallback shapes.
+
+The JSON report records checkpoint and source identity, compiler provenance,
+numerical differences and the backend observed during replay. For each case,
+`first_call_metrics` describes the initial call and `metrics` describes replay.
+A failed check returns a nonzero exit status.
+The [capacity runner](benchmarks.md#compare-aimnet2-canonical-and-cute-efs) checks
+the benchmark workloads and measures runtime separately.
+
+### Diagnose AIMNet2-NSE compilation
+
+On Hopper, `ptxas` 12.9.86 can miscompile fused NSE feature assembly and read
+the wrong vector components. The interaction layout and protected assembly
+operation in the
+[implementation](../nvalchemi_models/models/aimnet2/_interaction_input.py)
+avoid that code generation. Run the regressions with the locked compiler
+environment on a supported CUDA GPU.
+
+```bash
+uv run --no-sync pytest --require-cuda -q \
+  tests/integration/test_aimnet2_optimized_inference.py::test_optimized_aimnet2_predictor_reuses_route_across_matrix_batches \
+  tests/contracts/test_aimnet2_interaction_input.py::test_compiled_nse_interaction_preserves_762_columns_and_adjoints \
+  tests/integration/test_aimnet2_cuda_graphs.py::test_nse_compiled_predictor_replays_cuda_graph_with_changed_inputs
+```
+
+Use fresh caches when checking code generation. Retain the numerical results
+and observed backend from the qualifier or capacity report.
+
+### Qualify composition with Toolkit physics
+
+Run these checks locally in the development CUDA environment with Toolkit
+revision `58a6ecae2f6e624a7b01489bd98e96347fa7787c` and Ops `0.5.0`.
+They compare seeded AIMNet2-NSE composition with Ewald and D3 references.
+Supply the local Toolkit D3 parameter file. See the
+[Toolkit example setup](../examples/toolkit_wrappers/README.md).
+
+```bash
+mkdir -p outputs
+NVALCHEMI_TOOLKIT_D3_PARAMETERS="$HOME/.cache/nvalchemiops/dftd3_parameters.pt" \
+  uv run --no-sync pytest --require-cuda -q --junitxml=outputs/aimnet2-toolkit.xml \
+  tests/integration/test_toolkit_composition.py::test_actual_aimnet2_optimized_specialized_ewald_composition \
+  tests/integration/test_toolkit_composition.py::test_actual_aimnet2_optimized_specialized_composition
+```
+
+Replace the default parameter path if Toolkit uses a different location.
+With `--require-cuda`, the CUDA D3 tests fail if the variable is unset. An explicit
+path must name an existing file. Verify that all three cases passed and
+retain the JUnit report.
 
 ## Qualify UMA outputs and training gradients
 

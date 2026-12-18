@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from nvalchemi_models import runners
+from nvalchemi_models import compilation, runners
 from nvalchemi_models.geometry import matrix_geometry
 from nvalchemi_models.models.aimnet2 import AIMNet2Config, AIMNet2Model
 from nvalchemi_models.potentials import PotentialRequest
@@ -620,6 +620,8 @@ def _assert_gradients_match(
     model: AIMNet2Model,
     actual_loss: torch.Tensor,
     expected_loss: torch.Tensor,
+    *,
+    require_charge_projection: bool = False,
 ) -> None:
     """Check runner parameter gradients against the eager mapping reference.
 
@@ -629,6 +631,9 @@ def _assert_gradients_match(
         Model whose trainable parameters are compared.
     actual_loss, expected_loss : torch.Tensor
         Scalar losses from the runner and eager prepared-core paths.
+    require_charge_projection : bool, default False
+        Require finite, nonzero charge-projection gradients and compare them
+        with a tighter absolute tolerance.
 
     Notes
     -----
@@ -638,12 +643,20 @@ def _assert_gradients_match(
     named_parameters = tuple(
         (name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad
     )
+    if require_charge_projection:
+        assert any(name == "charge_projection" for name, _ in named_parameters)
     parameters = tuple(parameter for _, parameter in named_parameters)
     actual_gradients = torch.autograd.grad(actual_loss, parameters, allow_unused=True)
     expected_gradients = torch.autograd.grad(expected_loss, parameters, allow_unused=True)
     for (name, _), actual, expected in zip(
         named_parameters, actual_gradients, expected_gradients, strict=True
     ):
+        if require_charge_projection and name == "charge_projection":
+            assert actual is not None and expected is not None
+            for gradient in (actual, expected):
+                assert torch.isfinite(gradient).all() and torch.count_nonzero(gradient)
+            torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-9)
+            continue
         if actual is None and expected is None:
             continue
         if actual is None:
@@ -738,3 +751,61 @@ def test_matrix_training_runner_handles_dynamic_sizes_and_parameter_gradients() 
         + grown_reference[2].square().mean()
     )
     _assert_gradients_match(model, loss, reference_loss)
+
+
+@pytest.mark.cuda
+@pytest.mark.compile
+def test_nse_training_runner_preserves_mixed_charge_projection_gradients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = torch.device("cuda")
+    original, batches = _dynamic_matrix_batches(device)
+    config = AIMNet2Config(
+        atomic_numbers=(1, 8),
+        element_table_size=16,
+        cutoff=3.0,
+        short_range_coulomb_cutoff=2.5,
+        radial_start=0.5,
+        interaction_mlp_hidden_channels=((4,), (4,), (4,)),
+        aim_channels=3,
+        readout_mlp_hidden_channels=(2,),
+    )
+    model = AIMNet2Model(config, device=device).eval()
+    for batch in batches:
+        batch["atomic_numbers"][1] = 8
+        batch["charge"].fill_(0.3)
+        batch["spin"].fill_(0.4)
+
+    original_compile = compilation.create_compiled_runner
+    operator = torch.ops.nvalchemi_models.aimnet2_portable_interaction_input.default
+    forward_counts = []
+
+    def compile_fullgraph(graph, **kwargs):
+        forward_counts.append(sum(node.target == operator for node in graph.graph.nodes))
+        return original_compile(graph, **{**kwargs, "fullgraph": True})
+
+    monkeypatch.setattr(compilation, "create_compiled_runner", compile_fullgraph)
+    request = PotentialRequest(("energy", "forces", "stress"))
+    runner = model.make_training_runner(original, request)
+    grown_outputs: dict[str, torch.Tensor] | None = None
+    grown_reference: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    for batch in batches:
+        actual = runner(batch)
+        expected = _eager_efs(model, batch)
+        for name, reference in zip(("energy", "forces", "stress"), expected, strict=True):
+            # The network's per-atom energies are FP32 before graph reduction.
+            tolerances = {"rtol": 1e-5, "atol": 1e-6} if name == "energy" else {}
+            torch.testing.assert_close(actual[name].reshape_as(reference), reference, **tolerances)
+        if batch["positions"].shape[0] > original["positions"].shape[0]:
+            grown_outputs = actual
+            grown_reference = expected
+
+    assert grown_outputs is not None
+    assert grown_reference is not None
+    assert set(forward_counts) == {2}
+
+    # A derivative-only loss exercises the mixed geometry/parameter graph.
+    loss = grown_outputs["forces"].square().mean() + grown_outputs["stress"].square().mean()
+    reference_loss = grown_reference[1].square().mean() + grown_reference[2].square().mean()
+    _assert_gradients_match(model, loss, reference_loss, require_charge_projection=True)

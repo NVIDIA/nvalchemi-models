@@ -334,7 +334,12 @@ def _shifts(
     _integer(supplied, "lattice shifts with cell")
     if single_system:
         return supplied.to(torch.float32) @ cell[0]
-    selected = cell.index_select(0, _index(groups).reshape(-1)).reshape(*shape[:-1], 3, 3)
+    if len(shape) == 3 and cell.shape[0] == 1:
+        # Broadcast one cell across the matrix. Gathering it per slot would
+        # scatter-add millions of FP32 contributions into one stress tensor.
+        selected = cell.expand(*shape[:-1], 3, 3)
+    else:
+        selected = cell.index_select(0, _index(groups).reshape(-1)).reshape(*shape[:-1], 3, 3)
     return torch.einsum("...i,...ij->...j", supplied.to(torch.float32), selected)
 
 

@@ -13,11 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import _process
-from tools._checkpoints import CheckpointSpec
+from tools import _process, _runtime_metadata
+from tools._checkpoints import CheckpointSpec, ResolvedCheckpoint
 from tools.capacity import _child, _common, _validation, run
 from tools.capacity._outcomes import is_cuda_oom
-from tools.capacity._protocol import BenchmarkRequest, Execution, Timing
+from tools.capacity._protocol import AIMNET2_NSE_MODEL, BenchmarkRequest, Execution, Timing
 
 
 def _row(*, status: str) -> dict[str, object]:
@@ -99,6 +99,296 @@ def test_force_replaces_output_only_after_a_complete_result_set(
 
     assert run.main(["--output", str(output), "--force"]) == 0
     assert json.loads(output.read_text(encoding="utf-8")) == _row(status="PASS")
+
+
+@pytest.mark.parametrize(
+    (
+        "base_backend",
+        "probe_backend",
+        "probe_status",
+        "later_status",
+        "canonical_status",
+        "qualification",
+        "exit_code",
+    ),
+    [
+        ("cute", "cute", "PASS", "PASS", "PASS", "PASS", 0),
+        ("cute", "cute", "COMPILE_FAILED", "PASS", "PASS", "COMPILE_FAILED", 1),
+        ("canonical_warp", "canonical_warp", "PASS", "PASS", "PASS", "UNAVAILABLE", 1),
+        ("cute", "canonical_warp", "PASS", "PASS", "PASS", "UNAVAILABLE", 1),
+        ("canonical_warp", "cute", "PASS", "PASS", "PASS", "UNAVAILABLE", 1),
+        (None, "cute", "PASS", "PASS", "PASS", "FAIL", 1),
+        ("cute", "cute", "PASS", "FAIL", "PASS", "PASS", 1),
+        ("cute", "cute", "PASS", "COMPILE_FAILED", "PASS", "PASS", 1),
+        ("cute", "cute", "PASS", "OOM", "PASS", "PASS", 0),
+        ("cute", "cute", "PASS", "UNAVAILABLE", "PASS", "PASS", 1),
+        ("cute", "cute", "PASS", "UNAVAILABLE", "OOM", "PASS", 0),
+        ("cute", "cute", "PASS", "UNAVAILABLE", "MALFORMED", "PASS", 1),
+        ("cute", "cute", "PASS", "UNAVAILABLE", "MISSING", "PASS", 1),
+        (None, None, None, None, "PASS", "UNAVAILABLE", 1),
+    ],
+)
+def test_aimnet2_comparison_qualification_and_ladder_results(
+    monkeypatch,
+    tmp_path,
+    base_backend,
+    probe_backend,
+    probe_status,
+    later_status,
+    canonical_status,
+    qualification,
+    exit_code,
+) -> None:
+    source = tmp_path / "source.pt"
+    native = tmp_path / "native.safetensors"
+    interpreter = tmp_path / "upstream-python"
+    output = tmp_path / "results.jsonl"
+    source.touch()
+    native.write_bytes(b"one native checkpoint")
+    interpreter.touch()
+    upstream = {"energy": [1.0], "forces": [0.0] * (576 * 3), "stress": [0.0] * 9}
+    canonical_base = {**upstream, "energy": [1.0001]}
+    canonical_next = {"energy": [2.0], "forces": [0.1] * (1125 * 3), "stress": [0.2] * 9}
+    calls = []
+
+    def ensure(spec: CheckpointSpec, **kwargs) -> ResolvedCheckpoint:
+        assert spec.model == AIMNET2_NSE_MODEL
+        assert spec.source_filename == "aimnet2nse_wb97m_0.pt"
+        assert spec.source_sha256 == (
+            "b98b3449b2a3765de6a188edff9344a38cc72df75f9d9bf68f4b898a253c5864"
+        )
+        return ResolvedCheckpoint(spec, source, native)
+
+    def child(python, requests, *, expected=None, tolerances=None, same_size_reference=None):
+        seed = requests[0]
+        variant = seed["variant"]
+        calls.append(variant)
+        assert seed["atom_count"] == 576
+        assert seed["mode"] == "EFS"
+        if variant == "upstream":
+            assert len(requests) == 1
+            assert seed["checkpoint_path"] == str(source)
+            return [{"status": "PASS", "validation_outputs": upstream}]
+        assert seed["checkpoint_path"] == str(native)
+        assert seed["timing"] == {"warmups": 1, "samples": 2, "min_elapsed_ms": 0.0}
+        assert [point["atom_count"] for point in requests] == [576, 1125, 2268]
+        assert tolerances == _validation.TOLERANCES
+        cute = variant == "aimnet2-cute"
+        assert expected == (canonical_base if cute else upstream)
+        reference_status = {"MALFORMED": "INVALID", "MISSING": "INVALID"}.get(
+            canonical_status, canonical_status
+        )
+        if not cute:
+            assert same_size_reference is None
+        elif reference_status == "PASS":
+            assert same_size_reference == {"status": "PASS", "outputs": canonical_next}
+        else:
+            assert same_size_reference["status"] == reference_status
+            assert "outputs" not in same_size_reference
+        if cute and later_status is None:
+            return [{"status": "UNAVAILABLE", "reason": "use canonical preparation"}]
+
+        def proof(backend):
+            return {"backend": backend, "fallback": cute and backend == "canonical_warp"}
+
+        observed_base = base_backend if cute else "canonical_warp"
+        observed_probe = probe_backend if cute else "canonical_warp"
+        passed = {
+            "status": "PASS",
+            "median_ms": 2.0,
+            "validation": {"status": "PASS", "kind": "finite_efs"},
+        }
+        if not cute:
+            candidate = {
+                **passed,
+                "validation": {"status": "PASS", "kind": "canonical_reference"},
+                "validation_outputs": canonical_next,
+            }
+            if canonical_status == "MALFORMED":
+                candidate["validation_outputs"] = {"energy": [2.0]}
+            elif canonical_status == "MISSING":
+                del candidate["validation_outputs"]
+            elif canonical_status == "OOM":
+                candidate = {"status": "OOM"}
+        elif later_status == "PASS":
+            candidate = {
+                **passed,
+                "validation": {"status": "PASS", "kind": "cross_route_parity"},
+                "execution_proof": proof("cute"),
+            }
+        elif reference_status != "PASS":
+            candidate = {
+                "status": "UNAVAILABLE",
+                "validation": {"status": "UNAVAILABLE", "reference_status": reference_status},
+                "reason": same_size_reference["reason"],
+            }
+        else:
+            candidate = {"status": later_status}
+
+        return [
+            {
+                "status": "PASS",
+                "median_ms": 1.5,
+                "first_shape_wall_ms": 1200.0,
+                "validation": {"status": "PASS", "kind": "candidate"},
+                "validation_outputs": canonical_base,
+                "versions": {"torch": f"child-{variant}"},
+                "benchmark_runtime": {
+                    "configured_nse_interaction_input": "norms_first" if cute else "protected"
+                },
+                "execution_proof": proof(observed_base),
+                "neighbor_capacity_probe": {
+                    "status": probe_status if cute else "PASS",
+                    "first_call_wall_ms": 370.0,
+                    "execution_proof": proof(observed_probe),
+                },
+            },
+            candidate,
+            {"status": "SKIPPED_AFTER_OOM"} if candidate["status"] == "OOM" else passed,
+        ]
+
+    monkeypatch.setattr(run, "ensure_artifacts", ensure)
+    monkeypatch.setattr(run, "run_child_batch", child)
+    status = run.main(
+        [
+            "--aimnet2-cute",
+            "--models",
+            AIMNET2_NSE_MODEL,
+            "--atoms",
+            "2268,1125",
+            "--device",
+            "cpu",
+            "--warmups",
+            "1",
+            "--samples",
+            "2",
+            "--min-elapsed-ms",
+            "0",
+            "--cache-dir",
+            str(tmp_path),
+            "--upstream-python",
+            f"aimnet2={interpreter}",
+            "--output",
+            str(output),
+        ]
+    )
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert status == exit_code
+    assert calls == ["upstream", "aimnet2-canonical", "aimnet2-cute"]
+    assert [row["atom_count"] for row in rows[:3]] == [576, 1125, 2268]
+    if canonical_status == "OOM":
+        assert [row["status"] for row in rows[:3]] == ["PASS", "OOM", "SKIPPED_AFTER_OOM"]
+    else:
+        assert all(row["status"] == "PASS" for row in rows[:3])
+        assert rows[1]["validation"] == {
+            "status": "PASS",
+            "kind": "canonical_reference",
+            "cross_route_parity": {"status": "REFERENCE", "reference_atom_count": 1125},
+        }
+        assert rows[2]["validation"]["kind"] == "finite_efs"
+        assert rows[2]["validation"]["cross_route_parity"] == {"status": "NOT_RUN"}
+    assert rows[1]["versions"] == {"torch": "child-aimnet2-canonical"}
+    assert rows[1]["provenance"]["measurement_runtime"] == {
+        "configured_nse_interaction_input": "protected"
+    }
+    assert rows[1]["provenance"]["measurement_order"]["native_atom_counts"] == [576, 1125, 2268]
+    assert len({row["provenance"]["native_sha256"] for row in rows}) == 1
+    cute = rows[3]
+    assert cute["cute_qualification"]["status"] == qualification
+    if later_status is None:
+        assert cute["status"] == "UNAVAILABLE"
+        assert cute["cute_qualification"]["reason"] == "use canonical preparation"
+        return
+    assert cute["status"] == "PASS"
+    assert cute["provenance"]["validation_reference"]["variant"] == "aimnet2-canonical"
+    assert cute["provenance"]["measurement_runtime"] == {
+        "configured_nse_interaction_input": "norms_first"
+    }
+    assert cute["median_ms"] == 1.5
+    assert cute["first_shape_wall_ms"] == 1200.0
+    assert cute["execution_proof"]["fallback"] == (base_backend == "canonical_warp")
+    probe = cute["neighbor_capacity_probe"]
+    assert probe["status"] == probe_status
+    assert probe["first_call_wall_ms"] == 370.0
+    assert probe["execution_proof"]["fallback"] == (probe_backend == "canonical_warp")
+    assert [row["atom_count"] for row in rows[3:]] == [576, 1125, 2268]
+    assert rows[4]["status"] == later_status
+    if later_status == "PASS":
+        assert rows[4]["validation"]["cross_route_parity"] == {
+            "status": "PASS",
+            "reference_atom_count": 1125,
+        }
+        assert rows[4]["provenance"]["validation_reference"]["atom_count"] == 1125
+    else:
+        assert rows[4]["validation"]["cross_route_parity"] == {"status": "NOT_RUN"}
+        assert rows[4]["median_ms"] is None
+    if later_status == "OOM":
+        assert rows[5]["status"] == "SKIPPED_AFTER_OOM"
+
+
+@pytest.mark.parametrize("cache_from_env", [False, True])
+def test_capacity_resolves_relative_paths_before_running_from_checkout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache_from_env: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cache = tmp_path / "checkpoints"
+    cache.mkdir()
+    python = tmp_path / "runtime" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    output = tmp_path / "capacity.jsonl"
+    monkeypatch.setenv(
+        "NVALCHEMI_MODELS_CHECKPOINT_CACHE", "checkpoints" if cache_from_env else "ignored"
+    )
+
+    def ensure(spec: CheckpointSpec, *, cache_dir: Path, **kwargs: object) -> ResolvedCheckpoint:
+        source = cache_dir / spec.source_filename
+        native = cache_dir / f"{spec.model}.safetensors"
+        source.write_bytes(b"upstream")
+        native.write_bytes(b"native")
+        return ResolvedCheckpoint(spec, source, native)
+
+    def launch(command: list[str], *, cwd: Path) -> SimpleNamespace:
+        assert cwd == _child.ROOT
+        requests = json.loads(command[4])["requests"]
+        for request in requests:
+            checkpoint = Path(request["checkpoint_path"])
+            assert checkpoint.is_absolute(), f"relative checkpoint sent to child: {checkpoint}"
+            assert checkpoint.parent == cache
+            expected = request["implementation"]
+            assert (cwd / checkpoint).read_bytes() == expected.encode()
+            if expected == "upstream":
+                assert command[0] == str(python)
+        outcome = {
+            "status": "PASS",
+            "validation": {"status": "PASS"},
+            "validation_outputs": {"energy": [1.0], "forces": [0.0], "stress": [0.0]},
+        }
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps([outcome] * len(requests)), stderr=""
+        )
+
+    monkeypatch.setattr(run, "ensure_artifacts", ensure)
+    monkeypatch.setattr(_child, "run_with_bounded_stderr", launch)
+    cache_args = [] if cache_from_env else ["--cache-dir", "checkpoints"]
+    assert (
+        run.main(
+            [
+                "--output",
+                str(output),
+                "--models",
+                AIMNET2_NSE_MODEL,
+                "--atoms",
+                "576",
+                "--device",
+                "cpu",
+                "--upstream-python",
+                "aimnet2=runtime/bin/python",
+                *cache_args,
+            ]
+        )
+        == 0
+    )
 
 
 def test_conversion_failure_marks_only_that_model_and_preserves_jsonl(
@@ -480,6 +770,31 @@ def test_child_batch_keeps_json_stdout_clean_when_child_writes_stderr(
     outcomes = _child.run_child_batch(Path("python"), [_request()])
 
     assert outcomes == [{"status": "PASS"}]
+
+
+def test_child_batch_transports_same_size_reference_outside_argv() -> None:
+    first = {
+        **_request(),
+        "family": "aimnet2",
+        "execution": "compiled",
+        "variant": "aimnet2-cute",
+        "device": "cpu",
+    }
+    reference = {"energy": [1.0], "forces": [0.5] * 50_000, "stress": [0.25] * 9}
+
+    outcomes = _child.run_child_batch(
+        Path(sys.executable),
+        [first, {**first, "atom_count": 1125}],
+        expected=reference,
+        tolerances=_validation.TOLERANCES,
+        same_size_reference={"status": "PASS", "outputs": reference},
+    )
+
+    (outcome,) = outcomes
+    assert outcome["status"] == "UNAVAILABLE"
+    assert outcome["reason"] == "AIMNet2 capacity execution requires CUDA"
+    assert outcome["versions"]["torch"] != "unavailable"
+    assert outcome["benchmark_runtime"]["configured_nse_interaction_input"] is None
 
 
 def test_bounded_subprocess_pump_keeps_json_and_tails_unterminated_stderr(
@@ -1054,7 +1369,7 @@ def test_unavailable_device_metadata_does_not_replace_original_row_failure(
 ) -> None:
     monkeypatch.setattr(_common.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(
-        _common.subprocess,
+        _runtime_metadata.subprocess,
         "run",
         lambda *args, **kwargs: pytest.fail("unavailable CUDA must not invoke nvidia-smi"),
     )

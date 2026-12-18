@@ -178,7 +178,7 @@ def _e2e_qualifier(family: str):
             name: torch.tensor(value) for name, value in reference_document["outputs"].items()
         }
         policy = _e2e_policy(family)
-        details, failures = e2e._compare(
+        details, failures = e2e.compare_outputs(
             reference,
             observed,
             tolerances=dict(policy.tolerances),

@@ -14,6 +14,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
+from ._protocol import AIMNET2_COMPARISON_VARIANTS, AIMNET2_NSE_MODEL
+
 _MODEL_STYLE = {
     "sevennet-omni-i8": ("SevenNet-Omni-I8", "*", "#3b3d7f"),
     "sevennet-omni-i12": ("SevenNet-Omni-I12", "h", "#22b8c7"),
@@ -28,6 +30,7 @@ _MODEL_STYLE = {
     "sevennet-nano-5.0": ("SevenNet-Nano-5.0", "D", "#9467bd"),
     "sevennet-nano-4.5": ("SevenNet-Nano-4.5", "v", "#d62728"),
     "aimnet2-wB97M-member-0": ("AIMNet2", "h", "#6a3d9a"),
+    AIMNET2_NSE_MODEL: ("AIMNet2-NSE", "H", "#b159a4"),
     "uma-s-1p2p1-omat": ("UMA-S-1.2.1 OMAT", "d", "#164a41"),
     "uma-m-1p1-omat": ("UMA-M-1.1 OMAT", "d", "#228b68"),
 }
@@ -42,6 +45,9 @@ _EXECUTION_PATHS = {
     ("native", "eager"): ("Eager", "-"),
     ("native", "compiled"): ("Compiled", "-."),
     ("fastf32", "compiled"): ("FastF32 (compiled)", "-"),
+    ("aimnet2-canonical", "compiled"): ("AIMNet2 canonical Warp", "--"),
+    ("aimnet2-cute", "compiled"): ("AIMNet2 CuTe", "-"),
+    ("aimnet2-fallback", "compiled"): ("AIMNet2 CuTe → Warp fallback", ":"),
 }
 
 
@@ -158,6 +164,8 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
         path = "upstream" if row.get("implementation") == "upstream" else "native"
         if row.get("variant") == "fastf32":
             path = "fastf32"
+        elif row.get("variant") in AIMNET2_COMPARISON_VARIANTS:
+            path = _aimnet2_path(row)
         key = (*identity, path)
         observations: dict[tuple[str, str], object] = {
             ("row", name): row[name]
@@ -187,6 +195,7 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
                             "git_commit",
                             "git_dirty",
                             "conditioning",
+                            "measurement_runtime",
                         }
                     }
                 )
@@ -206,6 +215,9 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
         peak = _number(row.get("peak_allocated_bytes"))
         if peak is not None and peak >= 0:
             point["peak_memory_gib"] = peak / 1024**3
+        first_call = _number(row.get("first_call_wall_ms"))
+        if first_call is not None and first_call > 0:
+            point["first_call_wall_ms"] = first_call
         grouped[key].append(point)
 
     series = []
@@ -219,6 +231,29 @@ def successful_series(rows: Iterable[dict[str, object]]) -> list[dict[str, objec
             }
         )
     return series
+
+
+def _aimnet2_path(row: dict[str, object]) -> str:
+    """Label the observed AIMNet2 backend and distinguish fallback requests."""
+    proof = row.get("execution_proof")
+    if (
+        row.get("family") != "aimnet2"
+        or row.get("implementation") != "native"
+        or row.get("execution") != "compiled"
+        or row.get("mode") != "EFS"
+        or not isinstance(proof, dict)
+        or proof.get("compile_derivatives") is not True
+        or proof.get("cuda_graphs") is not False
+    ):
+        raise ValueError("AIMNet2 plot rows require observed backend and matched compiled EFS")
+    route = (row["variant"], proof.get("backend"), proof.get("fallback"))
+    if route == ("aimnet2-canonical", "canonical_warp", False):
+        return "aimnet2-canonical"
+    if route == ("aimnet2-cute", "cute", False):
+        return "aimnet2-cute"
+    if route == ("aimnet2-cute", "canonical_warp", True):
+        return "aimnet2-fallback"
+    raise ValueError("AIMNet2 plot row has inconsistent backend or fallback metadata")
 
 
 def _representation(row: dict[str, object]) -> str:
@@ -327,7 +362,7 @@ def _plot_metric(
     series: list[dict[str, object]],
     *,
     mode: Literal["EFS", "training"],
-    metric: Literal["time_us_per_atom", "memory_gib", "peak_memory_gib"],
+    metric: Literal["time_us_per_atom", "memory_gib", "peak_memory_gib", "first_call_wall_ms"],
     output: Path,
     model_styles: dict[str, tuple[str, str, str]],
 ) -> None:
@@ -389,6 +424,10 @@ def _plot_metric(
             axis.set_yscale("log")
             axis.set_ylabel("Time (µs/atom)", fontsize=16)
             title = f"{_MODE_TITLE[mode]} Time"
+        elif metric == "first_call_wall_ms":
+            axis.set_yscale("log")
+            axis.set_ylabel("Synchronized first call (ms)", fontsize=16)
+            title = "AIMNet2 New Padded Neighbor Capacity"
         elif metric == "peak_memory_gib":
             axis.set_ylabel("Peak allocated GPU memory (GiB)", fontsize=16)
             title = f"{_MODE_TITLE[mode]} Peak Memory"
@@ -453,6 +492,10 @@ def _plot_metric(
             borderaxespad=0,
         )
         caption = "Execution paths are shown in the legend."
+        if any(str(item["path"]).startswith("aimnet2-") for item in selected):
+            caption = "AIMNet2 series show the backend observed in a separate warmed replay."
+        if metric == "first_call_wall_ms":
+            caption = "The first call uses 16 extra padded slots at unchanged geometry and includes any compilation."
         if has_fastf32:
             caption = (
                 "FastF32 uses the same native checkpoint and is qualified against canonical E/F/S."
@@ -486,7 +529,8 @@ def plot_benchmark(input_path: Path, output_dir: Path) -> list[Path]:
     OSError
         If the input or output paths cannot be accessed.
     """
-    series = successful_series(read_rows(input_path))
+    rows = read_rows(input_path)
+    series = successful_series(rows)
     if not series:
         raise ValueError("no successful rows with timing and memory metrics to plot")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -511,6 +555,32 @@ def plot_benchmark(input_path: Path, output_dir: Path) -> list[Path]:
             series,
             mode=mode,
             metric=metric,
+            output=output,
+            model_styles=model_styles,
+        )
+        outputs.append(output)
+    probe_rows = []
+    for row in rows:
+        probe = row.get("neighbor_capacity_probe")
+        if (
+            row.get("status") == "PASS"
+            and isinstance(probe, dict)
+            and probe.get("status") == "PASS"
+        ):
+            probe_rows.append(
+                {
+                    **row,
+                    "execution_proof": probe["execution_proof"],
+                    "first_call_wall_ms": probe["first_call_wall_ms"],
+                    "median_ms": probe["warm_median_ms"],
+                }
+            )
+    if probe_rows:
+        output = output_dir / "aimnet2_neighbor_capacity_first_call.png"
+        _plot_metric(
+            successful_series(probe_rows),
+            mode="EFS",
+            metric="first_call_wall_ms",
             output=output,
             model_styles=model_styles,
         )

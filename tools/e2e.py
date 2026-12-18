@@ -24,7 +24,7 @@ from tools._checkpoints import (
     select_models,
     sha256_file,
 )
-from tools._e2e import _compare, _native_outputs
+from tools._e2e import _native_outputs, compare_outputs
 from tools._qualification_policy import (
     qualification_tolerances,
 )
@@ -216,7 +216,7 @@ def _result(
         spec=spec, source=resolved.source, python=upstream_python, device=device
     )
     observed = _native_outputs(spec, resolved.native, torch.device(device))
-    metrics, failures = _compare(reference, observed, tolerances=_tolerances(spec))
+    metrics, failures = compare_outputs(reference, observed, tolerances=_tolerances(spec))
     return {
         "model": spec.model,
         "family": spec.family,

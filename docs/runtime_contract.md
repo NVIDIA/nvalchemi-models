@@ -158,7 +158,7 @@ several relations, but a caller-owned calculation must prepare those relations.
 | `atomic_energies` | `[N]` | eV | Declared by the architecture |
 | Derived `forces` | `[N,3]` | eV/Å | float32 |
 | Derived `stress` | `[B,3,3]` | eV/Å³ | float32 |
-| AIMNet2 `charges`, NSE `spin_charges` | `[N]` | elementary charge | float32 |
+| AIMNet2 `charges` and `spin_charges` (zero spin charges for the base variant) | `[N]` | elementary charge | float32 |
 
 Conservative forces are `-dE/dpositions`. Stress is tensile-positive: the energy
 derivative under symmetric affine deformation of positions and cell, divided by
