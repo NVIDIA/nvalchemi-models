@@ -557,9 +557,10 @@ def prepare_neighbor_data(
     cutoff_factors = torch.where(
         valid & paired, switch(distances, cutoff, cutoff_width), torch.zeros_like(distances)
     )
-    # The central token always has weight one.
-    center_factors = cutoff_factors.new_ones((cutoff_factors.shape[0], 1))
-    token_factors = torch.cat((center_factors, cutoff_factors), dim=1)
+    # The central token always has weight one. Padding keeps Inductor from
+    # writing cutoff_factors into a wider cat buffer with a different row stride
+    # than the compiled backward expects for this saved tensor.
+    token_factors = torch.nn.functional.pad(cutoff_factors, (1, 0), value=1.0)
     attention_bias = torch.log(token_factors.clamp_min(_ATTENTION_BIAS_FLOOR))
     attention_bias = attention_bias.masked_fill(token_factors <= 0.0, float("-inf"))
     attention_bias = attention_bias[:, None, None, :]

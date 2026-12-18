@@ -551,6 +551,20 @@ class TestPETModel:
         with pytest.raises(ValueError, match="parameter gradients"):
             make_training_runner(model, raw, request)
 
+    @pytest.mark.compile
+    def test_exact_adaptive_energy_training_backward(self):
+        positions, cell, atomic_numbers = _adaptive_structure()
+        raw = _raw_periodic_batch(positions, cell, atomic_numbers, cutoff=4.5)
+        model = PETModel(_adaptive_config(), adaptive_sizing="exact", device="cpu")
+        runner = make_training_runner(model, raw, PotentialRequest(("energy",)))
+
+        runner(raw)["energy"].sum().backward()
+
+        gradient = model.node_embedder.weight.grad
+        assert gradient is not None
+        assert bool(torch.isfinite(gradient).all())
+        assert bool(gradient.ne(0).any())
+
     def test_adaptive_overflow_raises_with_eager_validation(self):
         torch.manual_seed(0)
         config = _adaptive_config()
