@@ -27,6 +27,12 @@ on:
   schedule:
     - cron: "0 7 * * *" # Runs at 7 AM UTC daily
   workflow_dispatch:
+    inputs:
+      qualify_trained_mace:
+        description: "Run the pinned trained MACE parity qualification on A100 and H100"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -156,8 +162,89 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+  qualify-trained-mace:
+    needs: lint
+    if: github.event_name == 'workflow_dispatch' && inputs.qualify_trained_mace
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - gpu: h100
+            runner: linux-amd64-gpu-h100-latest-1
+            expected-gpu: "*H100*"
+            capability: "9.0"
+            architecture: sm90
+          - gpu: a100
+            runner: linux-amd64-gpu-a100-latest-1
+            expected-gpu: "*A100*"
+            capability: "8.0"
+            architecture: sm80
+    name: qualify-trained-mace (${{ matrix.gpu }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    container:
+      image: nvcr.io/nvidia/cuda:13.1.0-runtime-ubuntu24.04
+      options: --gpus all
+    env:
+      EXPECTED_GPU: ${{ matrix.expected-gpu }}
+      EXPECTED_CAPABILITY: ${{ matrix.capability }}
+      CUDA_EXTRA: cu12
+      NVALCHEMI_MACE_GPU_CHECKPOINT_URL: ${{ vars.NVALCHEMI_MACE_GPU_CHECKPOINT_URL }}
+      NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256: ${{ vars.NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256 }}
+      NVALCHEMI_MACE_GPU_CHECKPOINT: /tmp/mace-mpa-0.safetensors
+      MACE_QUALIFICATION_JUNIT: report-mace-trained-${{ matrix.gpu }}.xml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install apt requirements
+        env:
+          DEBIAN_FRONTEND: "noninteractive"
+          TZ: "Etc/UTC"
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential
+
+      - name: Download and verify the trained native checkpoint
+        run: |
+          [[ "$NVALCHEMI_MACE_GPU_CHECKPOINT_URL" == https://* ]] || {
+            echo "NVALCHEMI_MACE_GPU_CHECKPOINT_URL must be an HTTPS URL" >&2
+            exit 2
+          }
+          [[ "$NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256 must be lowercase SHA256 hex" >&2
+            exit 2
+          }
+          curl --fail --location --silent --show-error \
+            --proto '=https' --proto-redir '=https' \
+            --output "$NVALCHEMI_MACE_GPU_CHECKPOINT" \
+            "$NVALCHEMI_MACE_GPU_CHECKPOINT_URL"
+          actual="$(sha256sum -- "$NVALCHEMI_MACE_GPU_CHECKPOINT" | cut -d ' ' -f 1)"
+          [[ "$actual" == "$NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256" ]] || {
+            echo "downloaded trained MACE checkpoint digest does not match the repository variable" >&2
+            exit 1
+          }
+          echo "checkpoint_sha256=$actual"
+
+      - name: Check the GPU, install the locked environment, and qualify MACE
+        run: |
+          bash tools/ci/gpu_check.sh
+          source tools/ci/install_env.sh
+          bash tools/ci/gpu_check.sh --torch
+          bash tools/ci/qualify_mace_gpu.sh \
+            --architecture "${{ matrix.architecture }}" \
+            --junitxml "$MACE_QUALIFICATION_JUNIT"
+
+      - name: Upload the trained MACE JUnit report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-mace-trained-${{ matrix.gpu }}
+          path: report-mace-trained-${{ matrix.gpu }}.xml
+          retention-days: 30
+          if-no-files-found: ignore
+
   verify-status:
-    needs: [lint, test-cpu, test-gpu]
+    needs: [lint, test-cpu, test-gpu, qualify-trained-mace]
     runs-on: ubuntu-latest
     if: always()
     steps:

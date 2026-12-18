@@ -27,7 +27,7 @@ from tools._checkpoints import (
 
 from ._child import child_main, run_child_batch
 from ._common import progress, runtime_versions
-from ._protocol import MODES, BenchmarkRequest, Execution, Timing, execution_for
+from ._protocol import FASTF32_MODELS, MODES, BenchmarkRequest, Execution, Timing, execution_for
 from ._validation import tolerances_for
 
 __all__ = (
@@ -93,7 +93,9 @@ def parse_args(arguments: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--models", help="comma-separated manifest model IDs")
     parser.add_argument(
-        "--fastf32", action="store_true", help="add the optimized native UMA EFS series"
+        "--fastf32",
+        action="store_true",
+        help="add optimized native EFS for supported UMA and MACE models",
     )
     parser.add_argument("--atoms", help="comma-separated alpha-quartz atom counts")
     parser.add_argument("--cache-dir", type=Path, help="checkpoint cache directory")
@@ -205,8 +207,8 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
         raise ValueError("timing values must be non-negative and --samples must be positive")
     selected = select_models(parse_models(arguments.models), manifest=load_manifest())
     fastf32 = bool(getattr(arguments, "fastf32", False))
-    if fastf32 and not any(spec.family == "uma" for spec in selected):
-        raise ValueError("--fastf32 requires at least one selected UMA model")
+    if fastf32 and not any(spec.model in FASTF32_MODELS for spec in selected):
+        raise ValueError("--fastf32 requires at least one supported UMA or MACE model")
     atoms = parse_atoms(arguments.atoms)
     cache_dir = resolve_cache_dir(arguments.cache_dir)
     upstream_python = parse_upstream_pythons(
@@ -217,6 +219,7 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
     )
     rows: list[dict[str, Any]] = []
     for model_index, spec in enumerate(selected, start=1):
+        measure_fastf32 = fastf32 and spec.model in FASTF32_MODELS
         prefix = f"model {model_index}/{len(selected)} {spec.model}"
         progress(f"{prefix}: preparing source and native checkpoints")
         try:
@@ -236,7 +239,7 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
             reason = _artifact_error_message(error)
             progress(f"{prefix}: unavailable: {reason}")
             rows.extend(_unavailable_rows(spec, atoms, reason, arguments.device))
-            if fastf32 and spec.family == "uma":
+            if measure_fastf32:
                 rows.extend(
                     _unavailable_rows(
                         spec,
@@ -296,7 +299,7 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                         provenance=provenance,
                     )
                 )
-                if fastf32 and spec.family == "uma" and mode == "EFS":
+                if measure_fastf32 and mode == "EFS":
                     rows.extend(_fastf32_rows(spec, native, atoms, [], provenance))
                 continue
             if mode == "training" and not native_qualified:
@@ -328,14 +331,23 @@ def run(arguments: argparse.Namespace) -> list[dict[str, Any]]:
                 not native_outcomes or native_outcomes[0].get("status") != "PASS"
             ):
                 native_qualified = False
-            if fastf32 and spec.family == "uma" and mode == "EFS":
+            if measure_fastf32 and mode == "EFS":
                 rows.extend(_fastf32_rows(spec, native, atoms, native_outcomes, provenance))
     progress(f"finished: collected {len(rows)} result row(s)")
     return rows
 
 
-def _fastf32_tolerances(atom_count: int) -> dict[str, dict[str, float]]:
-    """Apply maximum E/atom, force and stress limits without relative allowance."""
+def _fastf32_tolerances(atom_count: int, *, family: str) -> dict[str, dict[str, float]]:
+    """Return the model family's parity limits against its canonical EFS."""
+    if family == "mace":
+        energy = 1e-5 * atom_count
+        return {
+            "energy": {"max_abs": energy, "rms": energy},
+            "forces": {"max_abs": 1e-5, "rms": 1e-5, "relative_rms": 5e-5},
+            "stress": {"max_abs": 1e-6, "rms": 1e-6, "relative_rms": 2e-4},
+        }
+    if family != "uma":
+        raise ValueError(f"unsupported FastF32 capacity family: {family}")
     return {
         name: {
             "max_abs": 5e-5 * (atom_count if name == "energy" else 1),
@@ -354,7 +366,9 @@ def _fastf32_rows(
     provenance: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Qualify one optimized series against this checkpoint's canonical EFS."""
-    request = replace(canonical, execution=execution_for("uma", "native", "EFS", variant="fastf32"))
+    request = replace(
+        canonical, execution=execution_for(spec.family, "native", "EFS", variant="fastf32")
+    )
     if (
         not canonical_outcomes
         or canonical_outcomes[0].get("status") != "PASS"
@@ -375,21 +389,22 @@ def _fastf32_rows(
         request,
         atoms,
         expected=canonical_outcomes[0]["validation_outputs"],
-        tolerances=_fastf32_tolerances(576),
+        tolerances=_fastf32_tolerances(576, family=spec.family),
     )
-    proof = {
-        **provenance,
-        "validation_reference": {
-            "implementation": "native",
-            "variant": "nvalchemi_models",
-            "execution": "compiled",
-            "compile_derivatives": True,
-            "precision": "strict_fp32",
-            "atom_count": 576,
-        },
-    }
+    if spec.family == "uma":
+        provenance = {
+            **provenance,
+            "validation_reference": {
+                "implementation": "native",
+                "variant": "nvalchemi_models",
+                "execution": "compiled",
+                "compile_derivatives": True,
+                "precision": "strict_fp32",
+                "atom_count": 576,
+            },
+        }
     progress(f"{spec.model}: FastF32 candidate EFS: {_outcome_summary(outcomes)}")
-    return _rows(spec, request, atoms, outcomes, proof)
+    return _rows(spec, request, atoms, outcomes, provenance)
 
 
 def parse_upstream_pythons(values: list[str] | None, families: set[str]) -> dict[str, Path]:

@@ -45,9 +45,9 @@ The factory reuses its setup across calls. This input choice is separate from
 [live or specialized model state](prepared_execution.md), an advanced option
 for explicit ownership or sharing. Reports are optional diagnostics.
 
-The factory currently uses canonical execution. Backend selection will be added
-with a supported accelerated implementation so the factory can prepare it once
-and reuse that state; there is no `mode` argument today.
+Passing a model to `make_predictor` selects canonical execution. To opt in to
+acceleration, pass an explicitly prepared execution as in the
+[optimized MACE example](prepared_execution.md#use-optimized-mace-execution).
 
 `edge_index` has shape `[2,E]`: row 0 is the sender and row 1 is the receiver.
 The two columns above include both directed edges. Positions are in Å, energy

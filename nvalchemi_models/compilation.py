@@ -1193,6 +1193,20 @@ def _variant_key(batch: Mapping[str, torch.Tensor]) -> tuple[Any, ...]:
     return metadata, identity_pattern
 
 
+def _specialized_compile_kwargs(owners: tuple[nn.Module, ...]) -> dict[str, Any]:
+    """Apply owner-specific Inductor options at compile setup, not replay."""
+    if not owners:
+        return {}
+    kwargs: dict[str, Any] = {"preserve_setup_rng": True}
+    for owner in owners:
+        options = getattr(owner, "_inductor_compile_options", ())
+        if options:
+            if len(owners) != 1:
+                raise ValueError("owner-specific Inductor options require one specialized owner")
+            kwargs["compile_options"] = dict(options)
+    return kwargs
+
+
 def _trace_variant(
     calculation: nn.Module,
     example_batch: Mapping[str, torch.Tensor],
@@ -1356,7 +1370,7 @@ def _trace_variant(
     runner = create_compiled_runner(
         graph,
         fullgraph=requested_fullgraph or requires_fullgraph,
-        **({"preserve_setup_rng": True} if specialized_owners else {}),
+        **_specialized_compile_kwargs(specialized_owners),
     )
     if specialized_owners:
         runner = _SpecializedPlanRunner(runner, specialized_owners)
