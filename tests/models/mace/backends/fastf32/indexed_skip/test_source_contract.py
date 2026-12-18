@@ -79,7 +79,7 @@ def test_all_mace_cute_compile_sites_use_cold_compile_logging() -> None:
             if call == "compile_kernel":
                 assert ast.unparse(node.args[0]) == "cute.compile"
                 logged_sites += 1
-    assert logged_sites == 13
+    assert logged_sites == 14
 
 
 def test_mace_uses_the_shared_fastf32_validation_interfaces() -> None:

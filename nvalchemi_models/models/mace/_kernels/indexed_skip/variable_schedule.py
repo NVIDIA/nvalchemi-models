@@ -33,10 +33,6 @@ def _build_skip_tables(
     counts: list[int],
     groups: list[int],
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    import triton
-
-    from .variable_schedule_kernel import emit_tasks
-
     route_count = boundaries.numel() - 1
     torch._assert_async(
         ((species >= 0) & (species < route_count)).all(), "unknown variable MACE species"
@@ -48,19 +44,10 @@ def _build_skip_tables(
     # Separate allocations ensure 16-byte bases. Inactive CTAs use a legal
     # group but have zero valid rows; the stock kernels skip their I/O stores.
     tables = tuple(species.new_zeros((capacity * count, 5)) for count in counts)
-    block = 32
-    emit_tasks[(route_count, 4, triton.cdiv(species.numel(), TILE_ROWS * block))](
-        offsets,
-        components,
-        *tables,
-        route_count,
-        triton.next_power_of_2(route_count),
-        TILE_ROWS,
-        block,
-        tuple(counts),
-        tuple(groups),
-        components.shape[1],
-    )
+    if species.numel():
+        from .variable_schedule_kernel import emit_tasks
+
+        emit_tasks(offsets, components, tables, species.numel(), tuple(counts), tuple(groups))
     return permutation, *tables
 
 
