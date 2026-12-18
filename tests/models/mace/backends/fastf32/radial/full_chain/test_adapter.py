@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from types import MethodType, SimpleNamespace
 from typing import Any
 
@@ -493,6 +495,7 @@ def test_second_descriptor_plan_failure_leaves_all_sources_installed(
         ),
     ),
 )
+@pytest.mark.parametrize("requested_predicated_rows", (False, True))
 def test_companion_schedule_failure_is_atomic_and_retry_prewarms_both(
     monkeypatch: pytest.MonkeyPatch,
     kernel: Any,
@@ -500,8 +503,9 @@ def test_companion_schedule_failure_is_atomic_and_retry_prewarms_both(
     width: int,
     input_width: int,
     operation_name: str,
+    requested_predicated_rows: bool,
 ) -> None:
-    """A failed tail warmup must not leave a misleading partial cache hit."""
+    """Either first request atomically warms both schedules and retries cleanly."""
     compile_calls: list[bool] = []
     fail_companion_once = True
 
@@ -514,7 +518,185 @@ def test_companion_schedule_failure_is_atomic_and_retry_prewarms_both(
             raise KeyboardInterrupt
         return object()
 
-    monkeypatch.setattr(kernel, "_CACHE", {})
+    cache = kernel._CACHE
+    kernel._get_compiled_pair.clear()
+    _install_fake_radial_compiler(monkeypatch, kernel, operation_name, fake_compile)
+    key = kernel._CompileKey(
+        device_index=0,
+        architecture=(9, 0),
+        input_width=input_width,
+        layouts=((1,),) * 9,
+        **{width_name: width},
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        kernel._get_compiled(key, predicated_rows=requested_predicated_rows)
+
+    assert kernel._CACHE is cache
+    assert cache == {}
+
+    compiled = kernel._get_compiled(key, predicated_rows=requested_predicated_rows)
+    pair = cache[key]
+    assert compiled is pair[int(requested_predicated_rows)]
+    assert (
+        kernel._get_compiled(key, predicated_rows=not requested_predicated_rows)
+        is pair[int(not requested_predicated_rows)]
+    )
+    assert len(cache) == 1
+    assert kernel.compiled_artifact_count() == 2
+    assert compile_calls == [False, True, False, True]
+    kernel._get_compiled_pair.clear()
+
+
+@pytest.mark.parametrize(
+    ("kernel", "width_name", "width", "operation_name"),
+    (
+        (_forward_cute, "output_width", 512, "_Sm90FullRadialForwardBF16x6"),
+        (_backward_cute, "grad_width", 512, "_Sm90FullRadialDxBF16x6"),
+    ),
+)
+def test_same_key_concurrent_requests_compile_and_publish_one_pair(
+    monkeypatch: pytest.MonkeyPatch,
+    kernel: Any,
+    width_name: str,
+    width: int,
+    operation_name: str,
+) -> None:
+    compile_calls: list[bool] = []
+    compile_started = Event()
+    release_compile = Event()
+
+    def fake_compile(operation: Any, *_args: Any, **_kwargs: Any) -> object:
+        predicated_rows = bool(operation.predicated_rows)
+        compile_calls.append(predicated_rows)
+        if len(compile_calls) == 1:
+            compile_started.set()
+            if not release_compile.wait(timeout=10.0):
+                raise TimeoutError("bounded fake compile was not released")
+        return object()
+
+    _install_fake_radial_compiler(monkeypatch, kernel, operation_name, fake_compile)
+    cache = kernel._CACHE
+    kernel._get_compiled_pair.clear()
+    key = kernel._CompileKey(
+        device_index=0,
+        architecture=(9, 0),
+        input_width=8,
+        layouts=((1,),) * 9,
+        **{width_name: width},
+    )
+    requests_ready = Barrier(3)
+    request_started = {False: Event(), True: Event()}
+
+    def request(predicated_rows: bool) -> object:
+        requests_ready.wait(timeout=5.0)
+        request_started[predicated_rows].set()
+        return kernel._get_compiled(key, predicated_rows=predicated_rows)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            full_request = executor.submit(request, False)
+            tail_request = executor.submit(request, True)
+            requests_ready.wait(timeout=5.0)
+            try:
+                assert compile_started.wait(timeout=5.0)
+                assert request_started[False].wait(timeout=5.0)
+                assert request_started[True].wait(timeout=5.0)
+                assert not full_request.done()
+                assert not tail_request.done()
+            finally:
+                release_compile.set()
+            full = full_request.result(timeout=2.0)
+            tail = tail_request.result(timeout=2.0)
+
+        assert cache[key] == (full, tail)
+        assert len(cache) == 1
+        assert compile_calls == [False, True]
+        assert kernel.compiled_artifact_count() == 2
+    finally:
+        release_compile.set()
+        kernel._get_compiled_pair.clear()
+
+
+@pytest.mark.parametrize(
+    ("kernel", "width_name", "width", "operation_name"),
+    (
+        (_forward_cute, "output_width", 512, "_Sm90FullRadialForwardBF16x6"),
+        (_backward_cute, "grad_width", 512, "_Sm90FullRadialDxBF16x6"),
+    ),
+)
+def test_unrelated_warm_pair_hit_does_not_wait_for_cold_compile(
+    monkeypatch: pytest.MonkeyPatch,
+    kernel: Any,
+    width_name: str,
+    width: int,
+    operation_name: str,
+) -> None:
+    compile_calls: list[bool] = []
+    compile_started = Event()
+    release_compile = Event()
+
+    def fake_compile(operation: Any, *_args: Any, **_kwargs: Any) -> object:
+        predicated_rows = bool(operation.predicated_rows)
+        compile_calls.append(predicated_rows)
+        if len(compile_calls) == 1:
+            compile_started.set()
+            if not release_compile.wait(timeout=10.0):
+                raise TimeoutError("bounded fake compile was not released")
+        return object()
+
+    _install_fake_radial_compiler(monkeypatch, kernel, operation_name, fake_compile)
+    cache = kernel._CACHE
+    kernel._get_compiled_pair.clear()
+    cold_key = kernel._CompileKey(
+        device_index=0,
+        architecture=(9, 0),
+        input_width=8,
+        layouts=((1,),) * 9,
+        **{width_name: width},
+    )
+    warm_key = kernel._CompileKey(
+        device_index=0,
+        architecture=(9, 0),
+        input_width=10,
+        layouts=((1,),) * 9,
+        **{width_name: width},
+    )
+    warm_pair = (object(), object())
+    cache[warm_key] = warm_pair
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            cold_request = executor.submit(
+                kernel._get_compiled,
+                cold_key,
+                predicated_rows=False,
+            )
+            try:
+                assert compile_started.wait(timeout=5.0)
+                warm_request = executor.submit(
+                    kernel._get_compiled,
+                    warm_key,
+                    predicated_rows=True,
+                )
+                assert warm_request.result(timeout=5.0) is warm_pair[1]
+            finally:
+                release_compile.set()
+            assert cold_request.result(timeout=2.0) is cache[cold_key][0]
+
+        assert compile_calls == [False, True]
+        assert kernel.compiled_artifact_count() == 4
+    finally:
+        release_compile.set()
+        kernel._get_compiled_pair.clear()
+
+
+def _install_fake_radial_compiler(
+    monkeypatch: pytest.MonkeyPatch,
+    kernel: Any,
+    operation_name: str,
+    fake_compile: Any,
+) -> None:
     monkeypatch.setattr(
         kernel,
         "cute",
@@ -545,32 +727,6 @@ def test_companion_schedule_failure_is_atomic_and_retry_prewarms_both(
         lambda **kwargs: SimpleNamespace(**kwargs),
         raising=False,
     )
-    key = kernel._CompileKey(
-        device_index=0,
-        architecture=(9, 0),
-        predicated_rows=False,
-        input_width=input_width,
-        layouts=((1,),) * 9,
-        **{width_name: width},
-    )
-
-    with pytest.raises(KeyboardInterrupt):
-        kernel._get_compiled(key)
-
-    assert kernel._CACHE == {}
-
-    compiled = kernel._get_compiled(key)
-    companion = kernel._CompileKey(
-        device_index=0,
-        architecture=(9, 0),
-        predicated_rows=True,
-        input_width=input_width,
-        layouts=((1,),) * 9,
-        **{width_name: width},
-    )
-    assert kernel._CACHE[key] is compiled
-    assert companion in kernel._CACHE
-    assert compile_calls == [False, True, False, True]
 
 
 @pytest.mark.parametrize(
@@ -584,7 +740,6 @@ def test_compile_key_separates_k8_and_k10_artifacts(
     common = {
         "device_index": 0,
         "architecture": (9, 0),
-        "predicated_rows": False,
         "layouts": ((1,),) * 9,
         width_name: 512,
     }

@@ -13,12 +13,16 @@ derivative, and consumed immediately by the three-layer hidden adjoint.  No
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from nvalchemi_models._kernels.fastf32.runtime import compile_kernel, current_cuda_stream_handle
+from nvalchemi_models._kernels.fastf32.runtime import (
+    cached_kernel,
+    compile_kernel,
+    current_cuda_stream_handle,
+)
 from nvalchemi_models._kernels.fastf32.validation import (
     INT32_MAX as _INT32_MAX,
 )
@@ -67,16 +71,17 @@ else:
 
 @dataclass(frozen=True, slots=True)
 class _CompileKey:
+    """Device, widths, and layouts defining one full/tail schedule pair."""
+
     device_index: int
     architecture: tuple[int, int]
-    predicated_rows: bool
     input_width: int
     grad_width: int
     layouts: tuple[tuple[int, ...], ...]
 
 
 _LOCK = threading.RLock()
-_CACHE: dict[_CompileKey, Any] = {}
+_CACHE: dict[_CompileKey, tuple[Any, Any]] = {}
 
 
 if CUTE_AVAILABLE:
@@ -727,83 +732,80 @@ def _compile_key(
     return _CompileKey(
         device_index=index,
         architecture=torch.cuda.get_device_capability(index),
-        predicated_rows=bool(tensors[0].shape[0] % _TILE_M),
         input_width=input_width,
         grad_width=grad_width,
         layouts=tuple(tuple(int(stride) for stride in tensor.stride()) for tensor in tensors),
     )
 
 
-def _get_compiled(key: _CompileKey) -> Any:
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None:
-            return cached
-        dynamic_rows = cute.sym_int32()
-        fake_grad = make_fake_tensor(
-            cutlass.Float32,
-            (dynamic_rows, key.grad_width, 1),
-            key.layouts[0],
+def _compile_schedule(key: _CompileKey, *, predicated_rows: bool) -> Any:
+    dynamic_rows = cute.sym_int32()
+    fake_grad = make_fake_tensor(
+        cutlass.Float32,
+        (dynamic_rows, key.grad_width, 1),
+        key.layouts[0],
+        assumed_align=_ALIGNMENT,
+    )
+    fake_derivative = make_fake_tensor(
+        cutlass.Float32,
+        (dynamic_rows, _HIDDEN_WIDTH, _HIDDEN_LAYERS),
+        key.layouts[1],
+        assumed_align=_ALIGNMENT,
+    )
+    fake_exact = tuple(
+        make_fake_tensor(
+            cutlass.BFloat16,
+            (_HIDDEN_WIDTH, key.grad_width, 1),
+            layout,
             assumed_align=_ALIGNMENT,
         )
-        fake_derivative = make_fake_tensor(
-            cutlass.Float32,
-            (dynamic_rows, _HIDDEN_WIDTH, _HIDDEN_LAYERS),
-            key.layouts[1],
+        for layout in key.layouts[2:5]
+    )
+    fake_hidden = tuple(
+        make_fake_tensor(
+            cutlass.BFloat16,
+            (_HIDDEN_WIDTH, _HIDDEN_WIDTH, _HIDDEN_LAYERS),
+            layout,
             assumed_align=_ALIGNMENT,
         )
-        fake_exact = tuple(
-            make_fake_tensor(
-                cutlass.BFloat16,
-                (_HIDDEN_WIDTH, key.grad_width, 1),
-                layout,
-                assumed_align=_ALIGNMENT,
-            )
-            for layout in key.layouts[2:5]
-        )
-        fake_hidden = tuple(
-            make_fake_tensor(
-                cutlass.BFloat16,
-                (_HIDDEN_WIDTH, _HIDDEN_WIDTH, _HIDDEN_LAYERS),
-                layout,
-                assumed_align=_ALIGNMENT,
-            )
-            for layout in key.layouts[5:8]
-        )
-        fake_output = make_fake_tensor(
-            cutlass.Float32,
-            (dynamic_rows, key.input_width, 1),
-            key.layouts[8],
-            assumed_align=_ALIGNMENT,
-        )
-        operation = _Sm90FullRadialDxBF16x6(
-            predicated_rows=key.predicated_rows,
-            input_width=key.input_width,
-            grad_width=key.grad_width,
-        )
-        compiled = compile_kernel(
-            cute.compile,
-            operation,
-            fake_grad,
-            fake_derivative,
-            *fake_exact,
-            *fake_hidden,
-            fake_output,
-            stream=make_fake_stream(use_tvm_ffi_env_stream=False),
-            options="--enable-tvm-ffi",
-        )
-        _CACHE[key] = compiled
-        # Prepare both symbolic-M boundary schedules during initial warmup.
-        # Later neighbor-list changes can then switch divisibility without a
-        # new CuTe compilation or capacity padding.
-        companion = replace(key, predicated_rows=not key.predicated_rows)
-        try:
-            if companion not in _CACHE:
-                _get_compiled(companion)
-        except BaseException:
-            _CACHE.pop(key, None)
-            raise
-        return compiled
+        for layout in key.layouts[5:8]
+    )
+    fake_output = make_fake_tensor(
+        cutlass.Float32,
+        (dynamic_rows, key.input_width, 1),
+        key.layouts[8],
+        assumed_align=_ALIGNMENT,
+    )
+    operation = _Sm90FullRadialDxBF16x6(
+        predicated_rows=predicated_rows,
+        input_width=key.input_width,
+        grad_width=key.grad_width,
+    )
+    return compile_kernel(
+        cute.compile,
+        operation,
+        fake_grad,
+        fake_derivative,
+        *fake_exact,
+        *fake_hidden,
+        fake_output,
+        stream=make_fake_stream(use_tvm_ffi_env_stream=False),
+        options="--enable-tvm-ffi",
+    )
+
+
+@cached_kernel(_CACHE, _LOCK)
+def _get_compiled_pair(key: _CompileKey) -> tuple[Any, Any]:
+    """Compile and publish both symbolic-row schedules as one cache value."""
+    full = _compile_schedule(key, predicated_rows=False)
+    tail = _compile_schedule(key, predicated_rows=True)
+    return full, tail
+
+
+def _get_compiled(key: _CompileKey, *, predicated_rows: bool) -> Any:
+    """Return the requested schedule from the eagerly prepared pair."""
+    pair = _get_compiled_pair(key)
+    return pair[int(predicated_rows)]
 
 
 def run_dx_into(
@@ -857,7 +859,7 @@ def run_dx_into(
     )
     key = _compile_key(runtime, input_width, grad_width)
     with torch.cuda.device(grad_output.device):
-        compiled = _get_compiled(key)
+        compiled = _get_compiled(key, predicated_rows=bool(rows % _TILE_M))
         stream = current_cuda_stream_handle(grad_output.device)
         compiled(*runtime, CUstream(stream))
     return grad_input
@@ -898,8 +900,7 @@ def run_dx(
 
 def compiled_artifact_count() -> int:
     """Return the number of process-local dX schedule artifacts."""
-    with _LOCK:
-        return len(_CACHE)
+    return 2 * _get_compiled_pair.cache_info().currsize
 
 
 __all__ = (
