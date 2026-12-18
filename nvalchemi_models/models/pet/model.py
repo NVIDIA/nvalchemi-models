@@ -266,8 +266,9 @@ class PETModel(NativeModelBase):
         every call, ignoring both limits above. It costs one device-to-host
         read per call, which rules out CUDA graphs, and does not support
         rotational averaging yet. ``"capped"`` uses the two limits, which
-        keeps shapes static. No effect without adaptive cutoffs. Saved in
-        checkpoints.
+        keeps shapes static for prediction. Training runners require exact
+        sizing with adaptive cutoffs. This setting has no effect without
+        adaptive cutoffs and is saved in checkpoints.
     device : torch.device or str or None, optional
         Parameter device. ``None`` selects the current CUDA device.
     validate_inputs : bool, optional
@@ -318,11 +319,12 @@ class PETModel(NativeModelBase):
         self._adaptive_edge_budget = adaptive_edge_budget
         self._adaptive_sizing: AdaptiveSizing = adaptive_sizing
         self._spec = make_spec(config)
+        supports_training = config.num_neighbors_adaptive is None or self._exact_sizing
         self._canonical_derivatives = DerivativeSupport(
             forward=True,
             input_adjoints=True,
-            parameter_gradients=True,
-            force_stress_parameter_gradients=True,
+            parameter_gradients=supports_training,
+            force_stress_parameter_gradients=supports_training,
         )
         self._canonical_transforms = TransformSupport(
             dynamic_fx=True,
@@ -783,28 +785,12 @@ class PETModel(NativeModelBase):
 
         Raises
         ------
-        RuntimeError
-            With capped adaptive sizing, when a batch keeps more edges than
-            ``max_adaptive_neighbors`` or ``adaptive_edge_budget`` allow.
-
-        Notes
-        -----
-        With adaptive cutoffs, training uses exact sizing by default. Capped
-        sizing reads the overflow flag back after every step.
+        ValueError
+            If adaptive cutoffs are enabled with capped sizing.
         """
-        if self.config.num_neighbors_adaptive is None or self._exact_sizing:
-            return make_training_runner(
-                self, example_batch, request, auto_convert_inputs=auto_convert_inputs
-            )
-        runner = make_training_runner(
-            self,
-            example_batch,
-            PotentialRequest(request.outputs | {"neighbor_overflow"}),
-            auto_convert_inputs=auto_convert_inputs,
+        return make_training_runner(
+            self, example_batch, request, auto_convert_inputs=auto_convert_inputs
         )
-        checked = _OverflowCheckedRunner(runner, keep_flag=request.requires("neighbor_overflow"))
-        checked.adaptive_limits = self._adaptive_limits()
-        return checked
 
     def validate_prepared_inputs(
         self, inputs: Mapping[str, torch.Tensor], *, check_values: bool = False

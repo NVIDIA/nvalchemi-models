@@ -20,6 +20,7 @@ from nvalchemi_models.models.pet.model import (
     default_max_adaptive_neighbors,
 )
 from nvalchemi_models.potentials import PotentialRequest
+from nvalchemi_models.runners import make_training_runner
 from nvalchemi_models.specs import DirectOutput, ForcesFromEnergy, StressFromEnergy
 
 ATOMIC_NUMBERS = (1, 6, 8)
@@ -516,31 +517,16 @@ class TestPETModel:
         with pytest.raises(RuntimeError, match="max_adaptive_neighbors=2"):
             checked.run(raw)
 
-    @pytest.mark.slow
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_training_runner_raises_on_overflow(self):
-        torch.manual_seed(0)
+    @pytest.mark.parametrize("outputs", [("energy",), ("energy", "forces", "stress")])
+    def test_training_runners_reject_capped_adaptive_sizing(self, outputs):
         positions, cell, atomic_numbers = _adaptive_structure()
-        raw = {
-            key: value.cuda()
-            for key, value in _raw_periodic_batch(
-                positions, cell, atomic_numbers, cutoff=4.5
-            ).items()
-        }
-        request = PotentialRequest(("energy", "forces"))
-        small = PETModel(
-            _adaptive_config(), max_adaptive_neighbors=2, adaptive_sizing="capped", device="cuda"
-        ).train()
-        with pytest.raises(RuntimeError, match="max_adaptive_neighbors=2"):
-            small.make_training_runner(raw, request)(raw)
-        ample = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cuda").train()
-        outputs = ample.make_training_runner(raw, request)(raw)
-        assert set(outputs) == {"energy", "forces"}
-        assert outputs["energy"].requires_grad
-        flagged = ample.make_training_runner(
-            raw, PotentialRequest(("energy", "neighbor_overflow"))
-        )(raw)
-        assert flagged["neighbor_overflow"].tolist() == [False]
+        raw = _raw_periodic_batch(positions, cell, atomic_numbers, cutoff=4.5)
+        request = PotentialRequest(outputs)
+        model = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cpu")
+        with pytest.raises(ValueError, match="parameter gradients"):
+            model.make_training_runner(raw, request)
+        with pytest.raises(ValueError, match="parameter gradients"):
+            make_training_runner(model, raw, request)
 
     def test_adaptive_overflow_raises_with_eager_validation(self):
         torch.manual_seed(0)

@@ -250,7 +250,9 @@ batch. Later batches that exceed the limits lose edges. Request
 `neighbor_overflow [B]` to find affected systems, or pass
 `raise_on_overflow=True` to the predictor factory to raise instead.
 
-Without adaptive cutoffs, `adaptive_sizing` has no effect.
+Training runners require `adaptive_sizing="exact"` when adaptive cutoffs are
+enabled. Capped predictors can still compute forces and stress. Without
+adaptive cutoffs, `adaptive_sizing` has no effect.
 
 ### PET citations
 
