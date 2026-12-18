@@ -158,6 +158,108 @@ task selector. `lmax_node` and `lmax_edge` may be `-1` to inherit the model angu
 limit, or a supported nonnegative value. The cutoff configuration is stored as part of `SevenNetConfig`; its default is
 a polynomial of order six. The helper type used internally is private.
 
+### Optimized execution on CuTe kernels
+
+On CUDA devices of compute capability 8.x (Ampere) and 9.x (Hopper),
+`prepare_execution(model, mode="optimized")` evaluates a frozen snapshot of the
+model with CuTe DSL kernels instead of cuEquivariance. Pass the prepared execution
+to `make_predictor` in place of the model. The model's own `forward`, and
+predictors built from the model, are unchanged and keep the cuEquivariance route.
+
+```python
+from nvalchemi_models.execution import prepare_execution
+from nvalchemi_models.runners import make_predictor
+
+execution = prepare_execution(model, mode="optimized")
+predict = make_predictor(execution, batch, PotentialRequest(("energy", "forces", "stress")))
+```
+
+The optimized route uses the same weights, inputs and outputs: it returns `energy`
+and `atomic_energies`, and the shared runners derive forces and stress from the
+energy gradient with respect to `edge_vectors`, which the kernels compute in the
+same call. Preparation raises `ValueError` with the reason when the route is
+unavailable:
+
+- the configuration must be supported: `lmax_edge` 2 or 3, eight radial basis
+  functions, an XPLOR or polynomial cutoff, irrep multiplicities divisible by 32,
+  a task-independent energy scale and a fixed message denominator. SevenNet-Omni,
+  SevenNet-0 and SevenNet-l3i5 qualify;
+- the model must be on a CUDA device of compute capability 8.x or 9.x.
+
+The route returns first derivatives with respect to `edge_vectors` only, and it
+has no parameter gradients. It differentiates atomic energies through their
+system totals, so a backward pass whose atomic-energy cotangent varies within a
+system raises `NotImplementedError`, as does a second derivative. It does not read
+`edge_distances`. Use canonical execution for those cases, for training and on CPU.
+
+`NVALCHEMI_SEVENNET_CUTE_PRECISION=accurate` (default `fast`), read when the
+execution is prepared, forms edge geometry from float64 vectors, gives pairs
+shorter than 2 Å float64 radial weights and accumulates per-edge gradients in
+float64. It costs a few percent more time and removes the largest force errors at
+near-collision bonds. Both settings stay within the float32 reference's error on
+typical structures.
+
+Deviation of the optimized route from canonical execution with the same weights
+and inputs, on an H100: a batch of rattled Si (216 atoms), Cu/Ni (108), Si/O (64)
+and a water molecule, energy, forces and stress from one predictor call each.
+Canonical execution is itself float32, so these are differences between two
+float32 evaluations (the largest force component in the batch is 3.4 to 3.8 eV/Å).
+
+| Checkpoint | Precision | Energy, max per atom | Forces, max | Forces, RMS | Stress, max |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SevenNet-Omni | `fast` | 0.55 µeV | 2.4 µeV/Å | 0.6 µeV/Å | 0.11 µeV/Å³ |
+| SevenNet-Omni | `accurate` | 0.55 µeV | 4.3 µeV/Å | 1.0 µeV/Å | 0.10 µeV/Å³ |
+| SevenNet-0 | `fast` | 0.20 µeV | 2.9 µeV/Å | 0.7 µeV/Å | 0.06 µeV/Å³ |
+| SevenNet-0 | `accurate` | 0.21 µeV | 4.5 µeV/Å | 1.0 µeV/Å | 0.06 µeV/Å³ |
+| SevenNet-l3i5 | `fast` | 0.14 µeV | 6.7 µeV/Å | 1.6 µeV/Å | 0.06 µeV/Å³ |
+| SevenNet-l3i5 | `accurate` | 0.11 µeV | 7.4 µeV/Å | 1.6 µeV/Å | 0.05 µeV/Å³ |
+
+`accurate` is not closer to the float32 canonical route on such structures: it
+moves toward the float64 result, which canonical float32 execution does not
+reproduce either. `NVALCHEMI_SEVENNET_CUTE_CUDA_GRAPH=0`, read at preparation,
+keeps a repeated neighbor list on eager kernel launches instead of a CUDA Graph
+replay.
+
+The route plans its kernels once per neighbor list and reuses the plan while the
+list is unchanged. A predictor recognizes an unchanged list by the tensors it is
+given: pass the same `edge_index`, `edge_shifts`, `atomic_numbers`, `batch_idx`,
+`batch_ptr` and `task_index` tensors between neighbor-list rebuilds, and replace
+them (or update them in place) when the list changes. The plan is then reused
+without comparing the lists and, with `fast` precision, without reading anything
+back from the GPU. New tensors with equal values are compared once with the
+cached plan. `accurate` precision reads back one flag per call, which confirms
+that the pairs shorter than 2 Å still fit the float64 set of the plan; otherwise
+the plan is rebuilt before the call is evaluated. `validate_inputs=True` compares
+the list on every call.
+
+The kernels that process an edge together with its reverse need the exact
+periodic image of every edge, which a predictor has when it forms the edge
+vectors from positions and `edge_shifts`. With caller-supplied `edge_vectors`,
+and when the execution is called directly, the route uses its per-edge kernels.
+
+The first call compiles the kernels for the model architecture, which takes about
+2 minutes for SevenNet-Omni on an H100. Compiled kernels are cached on disk, so
+only the first process on a machine compiles them; a later process loads them in
+under a second. The cache is `compiled/sevennet` under
+`NVALCHEMI_MODELS_CACHE_DIR` (default: the platform cache directory of
+`nvalchemi_models`). Its entries are machine code that the process runs, so the
+directory must belong to you and must not be writable by group or others;
+otherwise the cache is off for the process and a `RuntimeWarning` says why.
+`NVALCHEMI_MODELS_COMPILE_CACHE=0` turns it off, and
+`NVALCHEMI_MODELS_COMPILE_CACHE_MAX_GB` (default 2) bounds its size. A new source
+tree, DSL or torch version, or GPU model gets new entries.
+
+A prepared execution owns its snapshot: later updates of the source model do not
+reach it, and a new preparation folds the new weights (a few seconds). A repeated
+neighbor list is replayed from a CUDA Graph when a second copy of the call's
+working memory fits on the device. Large systems use more GPU memory than the
+cuEquivariance route, and very large systems are processed in node chunks to bound
+it. Neighbor lists need not be symmetric, but the fastest kernels pair each edge
+with its reverse. Edges at or beyond the cutoff contribute nothing. The order of
+the atoms and edges in the input does not affect the speed: from 100,000 edges on,
+the engine processes edges along a space-filling curve through the receiving
+atoms, which it derives from the edge vectors.
+
 ### SevenNet citations
 
 Reference implementation: [MDIL-SNU/SevenNet](https://github.com/MDIL-SNU/SevenNet).

@@ -14,7 +14,11 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_cutlass_layout_notice_is_in_the_source_and_wheel_manifests() -> None:
     attribution_path = ".licenses/source-attributions.json"
     manifest = json.loads((ROOT / attribution_path).read_text(encoding="utf-8"))
-    (component,) = (item for item in manifest["components"] if item["license"] == "BSD-3-Clause")
+    (component,) = (
+        item
+        for item in manifest["components"]
+        if item["name"] == "CUTLASS Ampere shared-memory B layout"
+    )
     notice_path = component["notice"]
     notice = (ROOT / notice_path).read_text(encoding="utf-8")
     assert component["copyright"] in notice
