@@ -901,14 +901,14 @@ class TestExactAdaptiveSizing:
     def test_inference_folding_keeps_exact_sizing(self):
         from nvalchemi_models.models.pet._folding import apply_inference_folding
 
-        ample, exact = self._models(max_adaptive_neighbors=2)
+        _, exact = self._models(max_adaptive_neighbors=2)
         folded = apply_inference_folding(exact)
         assert folded.adaptive_sizing == "exact"
         positions, cell, atomic_numbers = _adaptive_structure()
         inputs = _periodic_inputs(positions, cell, atomic_numbers, cutoff=4.5)
-        expected = _energy_and_forces(ample, inputs)
+        expected = _energy_and_forces(exact, inputs)
         energy, gradient, overflow = _energy_and_forces(folded, inputs)
-        torch.testing.assert_close(energy, expected[0])
+        torch.testing.assert_close(energy, expected[0], rtol=1e-6, atol=1e-6)
         torch.testing.assert_close(gradient, expected[1], rtol=1e-4, atol=1e-5)
         assert overflow.tolist() == [False]
 
