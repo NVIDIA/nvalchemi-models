@@ -64,8 +64,8 @@ def _matches_fixed_batch(owner, batch):
     """Authenticate fixed metadata by identity/version, never by GPU readback."""
     if not isinstance(batch, Mapping):
         return False
-    if "num_systems" in batch:
-        count = batch["num_systems"]
+    count = batch.get("num_systems")
+    if count is not None:
         if type(count) is not int or count != owner.batch_ptr.shape[0] - 1:
             return False
     for name in _FIXED_SYSTEM_FIELDS:

@@ -26,16 +26,25 @@ def authenticated_batch():
     return owner, batch
 
 
-def test_same_versioned_inputs_route_without_value_reads(authenticated_batch, monkeypatch):
+@pytest.mark.parametrize("trailing_empty", (False, True), ids=("occupied", "trailing-empty"))
+def test_same_versioned_inputs_route_without_value_reads(
+    authenticated_batch, monkeypatch, trailing_empty
+):
     from nvalchemi_models.models.mace._backends.fastf32.variable_batch import _matches_fixed_batch
 
     owner, batch = authenticated_batch
+    if trailing_empty:
+        pointer = torch.tensor([0, 2, 4, 4], dtype=torch.int32)
+        batch["batch_ptr"] = pointer
+        owner.batch_ptr = pointer.clone()
+        owner._input_contracts["batch_ptr"] = (pointer, _tensor_signature(pointer))
 
     def unexpected_equal(*args):
         pytest.fail("the versioned identity route must not compare tensor values")
 
     monkeypatch.setattr(torch, "equal", unexpected_equal)
-    assert _matches_fixed_batch(owner, {**batch, "num_systems": 2})
+    assert _matches_fixed_batch(owner, {**batch, "num_systems": 3 if trailing_empty else 2})
+    assert _matches_fixed_batch(owner, {**batch, "num_systems": None})
     assert _matches_fixed_batch(owner, {k: v for k, v in batch.items() if k != "batch_ptr"})
 
 

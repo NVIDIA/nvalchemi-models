@@ -431,14 +431,25 @@ def test_bound_callable_schedule_tensors_are_registered(backend):
     assert any(value is schedule for value in predictor._model.buffers())
 
 
-def test_omitted_batch_pointer_is_resolved_at_binding(backend):
+@pytest.mark.parametrize(
+    "validate_inputs", (False, True), ids=("diagnostics-off", "diagnostics-on")
+)
+def test_omitted_batch_pointer_and_none_system_count_keep_fixed_predictor(backend, validate_inputs):
     batch = _batch()
     batch.pop("batch_ptr")
     predictor = make_predictor(
-        _prepare(), batch, PotentialRequest(("energy",)), auto_convert_inputs=True
+        _prepare(validate_inputs=validate_inputs),
+        batch,
+        PotentialRequest(("energy",)),
+        auto_convert_inputs=True,
     )
     assert predictor._model.batch_ptr.tolist() == [0, 2]
-    predictor(batch)
+    live = {**batch, "num_systems": None}
+    predictor(live)
+    predictor(live)
+    assert predictor._model.batch_ptr.tolist() == [0, 2]
+    with pytest.raises(TypeError, match="batch_ptr must be an int32 or int64 tensor"):
+        predictor({**live, "batch_ptr": None})
 
 
 def test_int32_hot_path_uses_metadata_not_value_synchronization(backend, monkeypatch):

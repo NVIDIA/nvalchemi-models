@@ -391,7 +391,8 @@ class _MACEBoundOwner(nn.Module):
                 raise ValueError(f"MACE optimized fixed {name} shape or device changed")
             if self.validate_inputs and not torch.equal(raw, expected):
                 raise ValueError("MACE optimized fixed species/system ordering changed")
-        if "num_systems" in batch and batch["num_systems"] != self.batch_ptr.numel() - 1:
+        count = batch.get("num_systems")
+        if count is not None and (type(count) is not int or count != self.batch_ptr.numel() - 1):
             raise ValueError("MACE optimized fixed system count changed")
 
     def _prepare_optimized_batch(self, batch):
