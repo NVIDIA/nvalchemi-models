@@ -205,7 +205,7 @@ class _MACEVariableOwner(_MACEBoundOwner):
         return (replace(binding, alternatives=(replace(candidate, restrictions=restrictions),)),)
 
 
-class _MACEVariableBatchPredictor:
+class _MACEBatchPredictor:
     def __init__(
         self,
         prepared,

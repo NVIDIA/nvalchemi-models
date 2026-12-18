@@ -80,7 +80,7 @@ def test_variable_runner_is_published_only_after_success_and_reused(
         def __call__(self, batch, *, halo=None):
             return "fixed"
 
-    class RecordingPredictor(variable_batch._MACEVariableBatchPredictor):
+    class RecordingPredictor(variable_batch._MACEBatchPredictor):
         builds = 0
 
         def _make_variable(self, batch):
@@ -183,7 +183,7 @@ def test_authenticated_fixed_batch_bypasses_dynamic_marking(authenticated_batch,
         pytest.fail("the authenticated fixed route must not mark dynamic axes")
 
     monkeypatch.setattr(variable_batch, "_mark_variable_system_axes", unexpected_marking)
-    predictor = variable_batch._MACEVariableBatchPredictor(
+    predictor = variable_batch._MACEBatchPredictor(
         None, FixedRunner(), None, compile_derivatives=True
     )
     assert predictor(batch) == "fixed"

@@ -207,9 +207,9 @@ class _MACEStaticOwner(nn.Module):
         # The live scheduler uses the actual installed MACE skip descriptors.
         if not isinstance(self.model, MACEModel):
             return fixed
-        from .variable_batch import _MACEVariableBatchPredictor
+        from .variable_batch import _MACEBatchPredictor
 
-        return _MACEVariableBatchPredictor(
+        return _MACEBatchPredictor(
             preparation,
             fixed,
             request,
