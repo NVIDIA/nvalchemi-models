@@ -25,6 +25,29 @@
       ]
     },
     {
+      "name": "CUTLASS Hopper persistent dense GEMM",
+      "repository": "https://github.com/NVIDIA/cutlass",
+      "release": "v4.8.0-11-g91843b71",
+      "revision": "91843b71d90737e0a9b86f7d9df213cff5a3526f",
+      "license": "BSD-3-Clause",
+      "notice": ".licenses/CUTLASS-BSD-3-Clause.txt",
+      "copyright": "Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+      "upstream_files": [
+        {
+          "path": "examples/python/CuTeDSL/cute/hopper/kernel/dense_gemm/dense_gemm_persistent.py",
+          "url": "https://github.com/NVIDIA/cutlass/blob/91843b71d90737e0a9b86f7d9df213cff5a3526f/examples/python/CuTeDSL/cute/hopper/kernel/dense_gemm/dense_gemm_persistent.py",
+          "git_blob_sha": "a8119c8a2139f9891f0b68bdbe56981c3e0a5fcc",
+          "local_files": [
+            "nvalchemi_models/models/sevennet/_kernels/_dense_gemm_persistent.py"
+          ],
+          "portions": [
+            "HopperWgmmaGemmPersistentKernel (vendored kernel class)"
+          ],
+          "adaptation": "Command-line parser, reference runner and __main__ block removed; the shared storage of the pipeline barriers is allocated with cutlass.memory.SmemAllocator (CuTe DSL 4.9) instead of cutlass.utils.SmemAllocator; builtin-generic type hints and repository formatting."
+        }
+      ]
+    },
+    {
       "name": "FairChem quaternion helpers",
       "repository": "https://github.com/facebookresearch/fairchem",
       "release": "fairchem_core-2.22.0",

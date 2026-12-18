@@ -36,3 +36,16 @@ provide complete CUDA 12 and CUDA 13 routes in separate fresh environments. They
 pass the exact Torch build directly with the Models wheel, replacing the
 temporary constraint file. Dependency declarations and checkout locks are
 unchanged.
+
+### SevenNet optimized execution on CuTe kernels
+
+`prepare_execution(model, mode="optimized")` now supports SevenNet on Ampere and
+Hopper GPUs: a frozen snapshot of the model runs on CuTe DSL kernels for
+supported configurations, including SevenNet-Omni, SevenNet-0 and
+SevenNet-l3i5. Pass the prepared execution to `make_predictor`; inputs, outputs
+and derivative recipes are the same. The model's `forward`, training, CPU
+execution and unsupported configurations keep the cuEquivariance route.
+`NVALCHEMI_SEVENNET_CUTE_PRECISION=accurate` selects the float64-assisted
+variant. Compiled kernels are cached on disk (`NVALCHEMI_MODELS_CACHE_DIR`), so
+only the first process on a machine compiles them. See
+[SevenNet](model_families.md#optimized-execution-on-cute-kernels).

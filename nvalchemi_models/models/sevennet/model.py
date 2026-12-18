@@ -786,6 +786,28 @@ class SevenNetModel(NativeModelBase):
         )
         return {"energy": total_energy.unsqueeze(-1), "atomic_energies": atomic_energy}
 
+    def _prepare_optimized_execution(
+        self, *, example_inputs: Mapping[str, torch.Tensor] | None
+    ) -> nn.Module:
+        """Prepare the CuTe engine owner on the runtime-owned captured snapshot.
+
+        Parameters
+        ----------
+        example_inputs : mapping of str to torch.Tensor or None
+            Optional model-shape evidence; not used.
+
+        Returns
+        -------
+        torch.nn.Module
+            Private owner that evaluates this frozen snapshot through the CuTe
+            kernels. The canonical forward of this model is unchanged.
+        """
+        from nvalchemi_models.models.sevennet._backends.cute.execution import (
+            prepare_optimized_sevennet,
+        )
+
+        return prepare_optimized_sevennet(self, example_inputs=example_inputs)
+
     def _forward_internal(
         self,
         atomic_numbers: torch.Tensor,

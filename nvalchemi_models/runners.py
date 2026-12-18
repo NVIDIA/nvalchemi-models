@@ -947,6 +947,28 @@ class _ModelRunner:
         self._compiled_core: Callable[[Mapping[str, torch.Tensor]], Mapping[str, torch.Tensor]]
         self._signature = _state_signature(self._model)
         self._rebuild_execution(example_batch)
+        self._direct = self._direct_route()
+
+    def _direct_route(self) -> Callable[..., PotentialOutputs | None] | None:
+        """An optimized owner's whole-call route for plain predictor calls, if it offers one.
+
+        Owners may implement ``_direct_predictor(request, *, forces, stress)`` returning a callable
+        that evaluates a prepared position-mode batch end to end (or ``None`` for a batch outside
+        its contract). It is used only where the generic route adds nothing the owner could not
+        reproduce: inference, position geometry, no input diagnostics, no derivative scaling.
+        """
+        if (
+            self._training
+            or not self._optimized
+            or self._geometry_mode != "positions"
+            or self._diagnostics
+            or self._derivative_scale is not None
+        ):
+            return None
+        factory = getattr(self._model, "_direct_predictor", None)
+        if not callable(factory):
+            return None
+        return factory(self._request, forces=self._forces, stress=self._stress)
 
     @property
     def report(self) -> _ExecutionReport:
@@ -1265,6 +1287,10 @@ class _ModelRunner:
             # structure or metadata. Recompile from the live model and this call's
             # batch so aliases and compiler state are rediscovered together.
             self._rebuild_execution(batch)
+        if self._direct is not None and halo is None:
+            outputs = self._direct(runner_batch)
+            if outputs is not None:
+                return outputs
         normalization = self._derivative_scale
         if normalization is not None:
             normalization.validate()
