@@ -51,6 +51,7 @@ from nvalchemi_models._kernels.fastf32.validation import (
     packed_parameter_guard_inputs,
     register_guarded_packed_op,
     register_packed_parameter_guards,
+    validate_frozen_linear,
 )
 
 _LIB = "nvalchemi_models"
@@ -412,21 +413,16 @@ class FP16x3GatedFeedForward(nn.Module):
             Packed module for the source layers' device backend.
         """
         _activation(activation)
-        if type(w_in) is not nn.Linear or type(w_out) is not nn.Linear:
-            raise TypeError("w_in/w_out must be exactly nn.Linear")
-        if w_in.training or w_out.training:
-            raise RuntimeError("source w_in/w_out must be in eval mode")
-        params = [p for p in (w_in.weight, w_in.bias, w_out.weight, w_out.bias) if p is not None]
-        if any(p.requires_grad for p in params):
-            raise RuntimeError("source parameters must be frozen (requires_grad=False)")
-        if any(p.dtype != torch.float32 or p.device.type != "cuda" for p in params):
-            raise TypeError("source parameters must be float32 on CUDA")
-        if not all(torch.isfinite(w).all() for w in (w_in.weight, w_out.weight)):
+        weight_in, _ = validate_frozen_linear(w_in)
+        weight_out, _ = validate_frozen_linear(w_out)
+        if weight_in.device != weight_out.device:
+            raise ValueError("source w_in and w_out must share a CUDA device")
+        if not all(torch.isfinite(weight).all() for weight in (weight_in, weight_out)):
             raise ValueError("FP16x3 needs finite weights")
         d_model, d_ff = w_out.out_features, w_out.in_features
         if w_in.in_features != d_model or w_in.out_features != 2 * d_ff:
             raise ValueError("w_in must map d_model -> 2 * d_ff")
-        reason = fp16x3_swiglu_unsupported_reason(d_model, d_ff, w_in.weight.device)
+        reason = fp16x3_swiglu_unsupported_reason(d_model, d_ff, weight_in.device)
         if reason is not None:
             raise RuntimeError(reason)
         return cls(w_in, w_out, activation)

@@ -39,6 +39,7 @@ from nvalchemi_models._kernels.fastf32.validation import (
     packed_parameter_guard_inputs,
     register_guarded_packed_op,
     register_packed_parameter_guards,
+    validate_frozen_linear,
 )
 
 _LIB = "nvalchemi_models"
@@ -416,6 +417,7 @@ class FP16x3Linear(nn.Module):
             for suffix, tensor in zip(("hi", "lo", "inv"), planes, strict=True):
                 self.register_buffer(f"{prefix}_{suffix}", tensor, persistent=False)
         self._record_parameter_bindings()
+        self.training = False  # inference only
 
     def _record_parameter_bindings(self) -> None:
         self._parameter_binding = ParameterBinding.capture(self.weight, self.bias)
@@ -468,15 +470,7 @@ class FP16x3Linear(nn.Module):
         FP16x3Linear
             Wrapper sharing the source parameters and holding packed weights for both passes.
         """
-        if type(module) is not nn.Linear:
-            raise TypeError("module must be exactly torch.nn.Linear")
-        if module.training:
-            raise RuntimeError("source nn.Linear must be in eval mode")
-        weight = module.weight
-        if weight.requires_grad or (module.bias is not None and module.bias.requires_grad):
-            raise RuntimeError("source nn.Linear parameters must be frozen")
-        if weight.dtype != torch.float32 or weight.device.type != "cuda":
-            raise TypeError("source nn.Linear weight must be FP32 on CUDA")
+        weight, bias = validate_frozen_linear(module)
         if module.in_features % _WIDTH_MULTIPLE or module.out_features % _WIDTH_MULTIPLE:
             raise ValueError(
                 f"FP16x3 needs in/out features divisible by {_WIDTH_MULTIPLE}, got "
@@ -487,7 +481,7 @@ class FP16x3Linear(nn.Module):
         reason = fp16x3_unsupported_reason(weight.device)
         if reason is not None:
             raise RuntimeError(reason)
-        return cls(weight, module.bias)
+        return cls(weight, bias)
 
     @property
     def backend(self) -> str:

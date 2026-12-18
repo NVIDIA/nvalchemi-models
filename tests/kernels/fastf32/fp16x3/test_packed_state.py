@@ -4,6 +4,7 @@
 """CPU coverage for the adapters around upstream frozen-state validation."""
 
 import copy
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,49 @@ from torch import nn
 
 from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear, gated_feed_forward
 from nvalchemi_models._kernels.fastf32.fp16x3 import linear as fp16x3
+from nvalchemi_models._kernels.fastf32.validation import validate_frozen_linear
+
+
+@pytest.fixture
+def allow_cpu_conversion(monkeypatch):
+    # Exercise the real structural checks without a CUDA device.
+    validate = partial(validate_frozen_linear, require_cuda_tensor=lambda name, tensor: None)
+    monkeypatch.setattr(fp16x3, "validate_frozen_linear", validate)
+    monkeypatch.setattr(gated_feed_forward, "validate_frozen_linear", validate)
+
+
+def test_linear_conversion_starts_in_eval_mode(allow_cpu_conversion, monkeypatch):
+    monkeypatch.setattr(fp16x3, "fp16x3_unsupported_reason", lambda device: None)
+    source = nn.Linear(32, 32).eval().requires_grad_(False)
+    converted = FP16x3Linear.from_linear(source)
+    assert not converted.training
+    assert converted.weight is source.weight
+    assert converted.bias is source.bias
+
+
+def test_linear_conversion_rejects_forward_hook():
+    source = nn.Linear(32, 32).eval().requires_grad_(False)
+    source.register_forward_hook(lambda module, args, output: output + 1)
+    with pytest.raises(ValueError, match="module or state-dict hooks"):
+        FP16x3Linear.from_linear(source)
+
+
+@pytest.mark.parametrize("projection", [0, 1], ids=["input", "output"])
+def test_gated_conversion_rejects_forward_hook(allow_cpu_conversion, projection):
+    layers = (
+        nn.Linear(32, 64).eval().requires_grad_(False),
+        nn.Linear(32, 32).eval().requires_grad_(False),
+    )
+    layers[projection].register_forward_hook(lambda module, args, output: output + 1)
+    with pytest.raises(ValueError, match="module or state-dict hooks"):
+        gated_feed_forward.FP16x3GatedFeedForward.from_linears(*layers)
+
+
+def test_gated_conversion_requires_common_device(allow_cpu_conversion):
+    w_in = nn.Linear(32, 64).eval().requires_grad_(False)
+    w_out = nn.Linear(32, 32, device="meta").eval().requires_grad_(False)
+    with pytest.raises(ValueError, match="w_in and w_out must share a CUDA device"):
+        gated_feed_forward.FP16x3GatedFeedForward.from_linears(w_in, w_out)
 
 
 def _packed_module(kind):

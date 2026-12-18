@@ -21,6 +21,88 @@ _DEFAULT_PATH_WIDTH = 128
 _SUPPORTED_BLOCK_K = frozenset({32, 64})
 TENSOR_ALIGNMENT = 16
 
+_HOOK_REGISTRIES = (
+    "_forward_pre_hooks",
+    "_forward_pre_hooks_with_kwargs",
+    "_forward_hooks",
+    "_forward_hooks_with_kwargs",
+    "_forward_hooks_always_called",
+    "_backward_pre_hooks",
+    "_backward_hooks",
+    "_state_dict_pre_hooks",
+    "_state_dict_hooks",
+    "_load_state_dict_pre_hooks",
+    "_load_state_dict_post_hooks",
+)
+
+
+def _require_cuda_tensor(name: str, tensor: torch.Tensor) -> None:
+    """Reject tensors that cannot be consumed by the CUDA-only backend."""
+    if tensor.device.type != "cuda":
+        raise ValueError(f"{name} must be a CUDA tensor")
+
+
+def validate_frozen_linear(
+    module: nn.Module,
+    *,
+    require_cuda_tensor: Callable[[str, torch.Tensor], None] = _require_cuda_tensor,
+) -> tuple[nn.Parameter, nn.Parameter | None]:
+    """Return the frozen CUDA parameters of a plain linear layer in eval mode."""
+    if type(module) is not nn.Linear:
+        raise TypeError(
+            "module must be exactly torch.nn.Linear; subclasses cannot be "
+            "converted without knowing their forward semantics"
+        )
+    if module.training:
+        raise RuntimeError("source nn.Linear must be in eval mode before conversion")
+    if "forward" in module.__dict__:
+        raise ValueError("source nn.Linear must not have a monkey-patched forward")
+    if set(module._parameters) != {"weight", "bias"}:
+        raise ValueError("source nn.Linear must register only weight and bias")
+    if module._buffers:
+        raise ValueError("source nn.Linear must not have registered buffers")
+    if module._modules:
+        raise ValueError("source nn.Linear must not have child modules")
+    if any(getattr(module, name, None) for name in _HOOK_REGISTRIES):
+        raise ValueError(
+            "source nn.Linear must not have module or state-dict hooks; "
+            "conversion would discard their semantics"
+        )
+
+    weight = module.weight
+    if not isinstance(weight, nn.Parameter):
+        raise TypeError("source nn.Linear weight must be an nn.Parameter")
+    if weight.requires_grad:
+        raise RuntimeError("source nn.Linear weight must be frozen (requires_grad=False)")
+    if weight.dtype != torch.float32:
+        raise TypeError("source nn.Linear weight must have dtype torch.float32")
+    if weight.ndim != 2 or tuple(weight.shape) != (
+        module.out_features,
+        module.in_features,
+    ):
+        raise ValueError("source nn.Linear weight shape does not match its feature sizes")
+    if module.in_features <= 0 or module.out_features <= 0:
+        raise ValueError("source nn.Linear feature sizes must be positive")
+    if any(stride <= 0 for stride in weight.stride()):
+        raise ValueError("source nn.Linear weight must have positive strides")
+    require_cuda_tensor("source nn.Linear weight", weight)
+
+    bias = module.bias
+    if bias is not None:
+        if not isinstance(bias, nn.Parameter):
+            raise TypeError("source nn.Linear bias must be an nn.Parameter or None")
+        if bias.requires_grad:
+            raise RuntimeError("source nn.Linear bias must be frozen (requires_grad=False)")
+        if bias.dtype != torch.float32:
+            raise TypeError("source nn.Linear bias must have dtype torch.float32")
+        if bias.ndim != 1 or tuple(bias.shape) != (module.out_features,):
+            raise ValueError("source nn.Linear bias shape does not match out_features")
+        if bias.device != weight.device:
+            raise ValueError("source nn.Linear weight and bias must share a CUDA device")
+        require_cuda_tensor("source nn.Linear bias", bias)
+
+    return weight, bias
+
 
 def require_plain_int(name: str, value: object, *, positive: bool = False) -> int:
     """Validate an ordinary Python integer used by a kernel plan."""
