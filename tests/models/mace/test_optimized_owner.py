@@ -20,7 +20,11 @@ from nvalchemi_models._kernels.fastf32.linear._validation import (
     _check_parameter_binding,
     _parameter_binding_metadata,
 )
-from nvalchemi_models.execution import _specialized_execution_for_compilation, prepare_execution
+from nvalchemi_models.execution import (
+    _registered_tensors,
+    _specialized_execution_for_compilation,
+    prepare_execution,
+)
 from nvalchemi_models.geometry import coo_geometry
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.runners import make_predictor
@@ -111,6 +115,37 @@ class _StatefulNative(_Native):
         super().__init__()
         self.register_buffer("matrix", torch.arange(4.0).reshape(2, 2))
         self.child = torch.nn.Identity()
+
+
+class _RichStatefulNative(_StatefulNative):
+    construction_count = 0
+
+    def __init__(self):
+        super().__init__()
+        self.matrix.data = torch.rand(2, 3).t()
+        self.register_buffer("matrix_alias", self.matrix, persistent=False)
+
+    @classmethod
+    def from_construction(cls, construction, *, device=None, validate_inputs=False):
+        cls.construction_count += 1
+        return super().from_construction(
+            construction, device=device, validate_inputs=validate_inputs
+        )
+
+
+def _reconstruction_tensor(record, name):
+    return next(tensor for _, tensor_name, tensor in record.tensors if tensor_name == name)
+
+
+def _replace_reconstruction_tensor(record, name, tensor):
+    object.__setattr__(
+        record,
+        "tensors",
+        tuple(
+            (kind, tensor_name, tensor if tensor_name == name else value)
+            for kind, tensor_name, value in record.tensors
+        ),
+    )
 
 
 @pytest.fixture
@@ -682,7 +717,6 @@ def test_explicit_audit_rejects_replaced_plan(backend):
         predictor.validate_state()
 
 
-@pytest.mark.parametrize("canonical", (False, True))
 @pytest.mark.parametrize(
     "mutation",
     (
@@ -699,11 +733,11 @@ def test_explicit_audit_rejects_replaced_plan(backend):
         "module_alias",
     ),
 )
-def test_static_and_private_canonical_guards_reject_state_changes(backend, canonical, mutation):
+def test_static_model_guard_rejects_state_changes(backend, mutation):
     owner = prepare_execution(
         _StatefulNative().eval(), mode="optimized", state="specialized"
     )._call_model
-    model = owner._canonical_snapshot if canonical else owner.model
+    model = owner.model
     owner._validate_optimized_state()
     with torch.no_grad():
         if mutation == "version":
@@ -728,9 +762,125 @@ def test_static_and_private_canonical_guards_reject_state_changes(backend, canon
             model.register_buffer("matrix_alias", model.matrix)
         elif mutation == "module_alias":
             model.child_alias = model.child
-    message = "canonical reconstruction snapshot changed" if canonical else "captured weights"
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(RuntimeError, match="captured weights"):
         owner._validate_optimized_state()
+
+
+@pytest.mark.parametrize("mutation", ("version", "storage", "layout", "replacement"))
+def test_reconstruction_record_guard_rejects_host_state_changes(backend, mutation):
+    owner = prepare_execution(
+        _StatefulNative().eval(), mode="optimized", state="specialized"
+    )._call_model
+    reconstruction = owner._reconstruction
+    matrix = _reconstruction_tensor(reconstruction, "matrix")
+    assert matrix.device.type == "cpu"
+    with torch.no_grad():
+        if mutation == "version":
+            matrix.add_(1)
+        elif mutation == "storage":
+            matrix.data = matrix.clone()
+        elif mutation == "layout":
+            matrix.data = matrix.t()
+        else:
+            _replace_reconstruction_tensor(reconstruction, "matrix", matrix.clone())
+    with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
+        owner._validate_optimized_state()
+
+
+def test_reconstruction_record_guard_rejects_typed_record_replacement(backend):
+    owner = prepare_execution(
+        _StatefulNative().eval(), mode="optimized", state="specialized"
+    )._call_model
+    owner._reconstruction = replace(
+        owner._reconstruction, construction=copy.deepcopy(owner._reconstruction.construction)
+    )
+    with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
+        owner._validate_optimized_state()
+
+
+def test_reconstruction_record_guard_rejects_changed_typed_construction(backend):
+    owner = prepare_execution(
+        _StatefulNative().eval(), mode="optimized", state="specialized"
+    )._call_model
+    object.__setattr__(owner._reconstruction.construction, "version", 2)
+    with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
+        owner._validate_optimized_state()
+
+
+def test_reconstruction_capture_and_restore_preserve_rich_host_state(backend, monkeypatch):
+    _RichStatefulNative.construction_count = 0
+    captured = []
+    capture = backend._MACEReconstruction.capture
+
+    def capture_once(cls, model):
+        captured.append(model)
+        return capture(model)
+
+    monkeypatch.setattr(backend._MACEReconstruction, "capture", classmethod(capture_once))
+    install_base = backend._install_fastf32_from_spec
+
+    def verify_capture_precedes_install(model, *, mace_spec):
+        installed_models.append(model)
+        assert model.child.training
+        if len(installed_models) == 1:
+            assert captured == [model]
+        else:
+            assert captured == [installed_models[0]]
+        return install_base(model, mace_spec=mace_spec)
+
+    monkeypatch.setattr(backend, "_install_fastf32_from_spec", verify_capture_precedes_install)
+    installed_models = []
+    source = _RichStatefulNative().eval()
+    source.child.training = True
+    source.offset.fill_(7.5)
+    source.matrix.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]))
+    execution = prepare_execution(source, mode="optimized", state="specialized")
+    packs = execution._call_model
+    record = packs._reconstruction
+
+    assert captured == [packs.model]
+    assert execution._canonical_model is source
+    assert _RichStatefulNative.construction_count == 1
+    assert record.model_type is type(packs.model)
+    assert record.construction == packs.model.export_construction()
+    assert all(tensor.device.type == "cpu" for _, _, tensor in record.tensors)
+    assert record.tensor_devices == tuple(
+        tensor.device for _, _, tensor in _registered_tensors(packs.model)
+    )
+    owned_tensor_ids = {id(tensor) for _, _, tensor in _registered_tensors(packs.model)}
+    assert owned_tensor_ids.isdisjoint(id(tensor) for _, _, tensor in record.tensors)
+    assert "offset" not in source.state_dict()
+    recorded_matrix = _reconstruction_tensor(record, "matrix")
+    recorded_alias = _reconstruction_tensor(record, "matrix_alias")
+    assert recorded_matrix is recorded_alias
+    assert recorded_matrix.stride() == (1, 3)
+    assert recorded_matrix.data_ptr() != packs.model.matrix.data_ptr()
+    torch.testing.assert_close(_reconstruction_tensor(record, "offset"), source.offset)
+
+    construction_count = _RichStatefulNative.construction_count
+    rng_before = torch.random.get_rng_state()
+    duplicate = copy.deepcopy(packs)
+    assert torch.equal(torch.random.get_rng_state(), rng_before)
+    assert _RichStatefulNative.construction_count == construction_count + 1
+    assert captured == [packs.model]
+    assert duplicate.model is not packs.model
+    assert duplicate._reconstruction is not record
+    assert duplicate._reconstruction.construction == record.construction
+    duplicate_matrix = _reconstruction_tensor(duplicate._reconstruction, "matrix")
+    assert duplicate_matrix is _reconstruction_tensor(duplicate._reconstruction, "matrix_alias")
+    assert duplicate_matrix is not recorded_matrix
+    assert duplicate_matrix.data_ptr() != recorded_matrix.data_ptr()
+    assert duplicate.model.matrix is duplicate.model.matrix_alias
+    assert duplicate.model.matrix.stride() == (1, 3)
+    torch.testing.assert_close(duplicate.model.matrix, source.matrix)
+    torch.testing.assert_close(duplicate.model.offset, source.offset)
+    assert duplicate.model.training is False
+    assert duplicate.model.child.training is False
+    assert duplicate._reconstruction.module_modes[-1][2] is True
+
+    # The model alias inside a copied container must resolve to the rebuilt model.
+    duplicate_owner, duplicate_model = copy.deepcopy([packs, packs.model])
+    assert duplicate_model is duplicate_owner.model
 
 
 @pytest.mark.parametrize("mutation", ("version", "storage", "replacement", "layout", "alias"))
@@ -762,11 +912,11 @@ def test_deepcopy_guards_follow_rebuilt_owners_not_original_state(backend):
     with torch.no_grad():
         original.atomic_numbers.add_(1)
         original.packs.model.scale.add_(1)
-        original.packs._canonical_snapshot.scale.add_(1)
+        _reconstruction_tensor(original.packs._reconstruction, "scale").add_(1)
     duplicate._validate_optimized_state()
     duplicate._validate_optimized_batch(_batch())
     with torch.no_grad():
-        duplicate.packs._canonical_snapshot.scale.add_(1)
+        _reconstruction_tensor(duplicate.packs._reconstruction, "scale").add_(1)
     with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
         duplicate._validate_optimized_state()
 
@@ -876,7 +1026,9 @@ def test_execution_extras_do_not_scan_reconstruction_snapshot(backend, monkeypat
     def reconstruction_scan_is_not_a_warm_guard(*args):
         raise AssertionError("execution extras scanned the reconstruction snapshot")
 
-    monkeypatch.setattr(packs._canonical_guard, "matches", reconstruction_scan_is_not_a_warm_guard)
+    monkeypatch.setattr(
+        type(packs._reconstruction), "state_signature", reconstruction_scan_is_not_a_warm_guard
+    )
     owner._validate_optimized_extra_state()
 
 
@@ -887,13 +1039,15 @@ def test_warm_prediction_neither_scans_nor_consumes_reconstruction_snapshot(back
     expected = predictor(_batch())
     packs = predictor._model.packs
     with torch.no_grad():
-        packs._canonical_snapshot.scale.add_(100)
-        packs._canonical_snapshot.offset.add_(100)
+        _reconstruction_tensor(packs._reconstruction, "scale").add_(100)
+        _reconstruction_tensor(packs._reconstruction, "offset").add_(100)
 
     def reconstruction_scan_is_not_a_warm_guard(*args):
         raise AssertionError("prediction scanned the unused reconstruction snapshot")
 
-    monkeypatch.setattr(packs._canonical_guard, "matches", reconstruction_scan_is_not_a_warm_guard)
+    monkeypatch.setattr(
+        type(packs._reconstruction), "state_signature", reconstruction_scan_is_not_a_warm_guard
+    )
     actual = predictor(_batch())
     for key in expected:
         torch.testing.assert_close(actual[key], expected[key])
@@ -901,11 +1055,12 @@ def test_warm_prediction_neither_scans_nor_consumes_reconstruction_snapshot(back
 
 @pytest.mark.parametrize("bound", (False, True))
 @pytest.mark.parametrize("mutation", ("version", "storage", "replacement", "shape", "alias"))
-def test_corrupt_reconstruction_snapshot_rejects_full_validation_and_copy_before_capture(
+def test_corrupt_reconstruction_snapshot_rejects_full_validation_and_copy_before_restore(
     backend, monkeypatch, bound, mutation
 ):
+    model_type = _RichStatefulNative if mutation == "alias" else _StatefulNative
     packs = prepare_execution(
-        _StatefulNative().eval(), mode="optimized", state="specialized"
+        model_type().eval(), mode="optimized", state="specialized"
     )._call_model
     owner = (
         packs._bind_optimized_execution(
@@ -914,23 +1069,26 @@ def test_corrupt_reconstruction_snapshot_rejects_full_validation_and_copy_before
         if bound
         else packs
     )
-    snapshot = packs._canonical_snapshot
+    snapshot = packs._reconstruction
+    matrix = _reconstruction_tensor(snapshot, "matrix")
     with torch.no_grad():
         if mutation == "version":
-            snapshot.matrix.add_(1)
+            matrix.add_(1)
         elif mutation == "storage":
-            snapshot.matrix.data = snapshot.matrix.clone()
+            matrix.data = matrix.clone()
         elif mutation == "replacement":
-            snapshot.matrix = snapshot.matrix.clone()
+            _replace_reconstruction_tensor(snapshot, "matrix", matrix.clone())
         elif mutation == "shape":
-            snapshot.matrix.data = snapshot.matrix.reshape(-1, 1)
+            matrix.data = matrix.reshape(-1, 1)
         else:
-            snapshot.register_buffer("matrix_alias", snapshot.matrix)
+            _replace_reconstruction_tensor(
+                snapshot, "matrix_alias", _reconstruction_tensor(snapshot, "matrix_alias").clone()
+            )
 
-    def capture_must_not_start(*args, **kwargs):
-        raise AssertionError("corrupt reconstruction source reached capture")
+    def restore_must_not_start(*args, **kwargs):
+        raise AssertionError("corrupt reconstruction source reached restore")
 
-    monkeypatch.setattr(backend, "_specialize_native_model", capture_must_not_start)
+    monkeypatch.setattr(backend._MACEReconstruction, "restore", restore_must_not_start)
     owner._validate_optimized_extra_state()
     with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
         owner._validate_optimized_state()
@@ -938,25 +1096,46 @@ def test_corrupt_reconstruction_snapshot_rejects_full_validation_and_copy_before
         copy.deepcopy(owner)
 
 
-def test_deepcopy_rechecks_snapshot_after_adapter_callbacks_before_capture(backend, monkeypatch):
+def test_deepcopy_rechecks_snapshot_after_adapter_callbacks_before_restore(backend, monkeypatch):
     packs = _prepare()._call_model
 
     def mutate_reconstruction_source():
         with torch.no_grad():
-            packs._canonical_snapshot.scale.add_(1)
+            _reconstruction_tensor(packs._reconstruction, "scale").add_(1)
 
-    def capture_must_not_start(*args, **kwargs):
-        raise AssertionError("adapter-corrupted reconstruction source reached capture")
+    def restore_must_not_start(*args, **kwargs):
+        raise AssertionError("adapter-corrupted reconstruction source reached restore")
 
     monkeypatch.setattr(
         packs.model, "_validate_prepared_state", mutate_reconstruction_source, raising=False
     )
-    monkeypatch.setattr(backend, "_specialize_native_model", capture_must_not_start)
+    monkeypatch.setattr(backend._MACEReconstruction, "restore", restore_must_not_start)
     with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
         copy.deepcopy(packs)
 
 
-def test_compilation_rejects_corrupt_reconstruction_snapshot_before_capture(backend, monkeypatch):
+def test_deepcopy_rechecks_source_after_restore_before_publish(backend, monkeypatch):
+    packs = _prepare()._call_model
+    restore = backend._MACEReconstruction.restore
+    restores = []
+
+    def restore_then_corrupt(reconstruction, previous_model):
+        model = restore(reconstruction, previous_model)
+        restores.append(model)
+        with torch.no_grad():
+            _reconstruction_tensor(packs._reconstruction, "scale").add_(1)
+        return model
+
+    monkeypatch.setattr(backend._MACEReconstruction, "restore", restore_then_corrupt)
+    memo = {}
+    with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
+        copy.deepcopy(packs, memo)
+    assert len(restores) == 1
+    assert id(packs) not in memo
+    assert id(packs.model) not in memo
+
+
+def test_compilation_rejects_corrupt_reconstruction_snapshot_before_restore(backend, monkeypatch):
     predictor = make_predictor(
         _prepare(), _batch(), PotentialRequest(("energy",)), auto_convert_inputs=True
     )
@@ -973,12 +1152,12 @@ def test_compilation_rejects_corrupt_reconstruction_snapshot_before_capture(back
     calculation = Calculation()
     inputs, _ = coo_geometry(_batch())
     with torch.no_grad():
-        predictor._model.packs._canonical_snapshot.scale.add_(1)
+        _reconstruction_tensor(predictor._model.packs._reconstruction, "scale").add_(1)
 
-    def capture_must_not_start(*args, **kwargs):
+    def restore_must_not_start(*args, **kwargs):
         raise AssertionError("compiler reached a corrupt reconstruction source")
 
-    monkeypatch.setattr(backend, "_specialize_native_model", capture_must_not_start)
+    monkeypatch.setattr(backend._MACEReconstruction, "restore", restore_must_not_start)
     with pytest.raises(RuntimeError, match="canonical reconstruction snapshot changed"):
         compiled = compilation.compile_calculation(calculation, inputs, fullgraph=True)
         compiled(inputs)

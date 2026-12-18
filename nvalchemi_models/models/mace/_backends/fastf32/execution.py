@@ -3,9 +3,8 @@
 
 """Private captured MACE packs and predictor-local reciprocal-graph execution.
 
-The canonical captured model is retained solely as a reconstruction source.
-Pointer/version-bound donor plans are never deep-copied: compiler clones prepare
-new packs and bind new schedules against independently allocated native state.
+The executable model owns the captured CUDA state. Compiler clones restore
+native state from a CPU record, then build independent packs and schedules.
 """
 
 from __future__ import annotations
@@ -26,8 +25,9 @@ from nvalchemi_models.execution import (
     _OperationBinding,
     _OperationCandidate,
     _optimized_rng_devices,
-    _specialize_native_model,
+    _versioned_optimized_setup,
 )
+from nvalchemi_models.models.mace._backends.fastf32._reconstruction import _MACEReconstruction
 from nvalchemi_models.models.mace._backends.fastf32.activation import (
     _install_fastf32_mpa_if_compatible,
     _preflight_fastf32_mpa,
@@ -101,12 +101,18 @@ def _tensor_signature(tensor):
 class _MACEStaticOwner(nn.Module):
     """One immutable captured model and its registered, topology-free packs."""
 
-    def __init__(self, canonical):
+    def __init__(self, canonical, *, reconstruction=None):
         super().__init__()
-        # Not executed or lifted; keeping this reconstruction source out of the
-        # module tree avoids doubling the compiler's parameter inventory.
-        object.__setattr__(self, "_canonical_snapshot", canonical)
-        self.model = _specialize_native_model(canonical)
+        # Capture before the adapters change native module types and state.
+        self._reconstruction = (
+            _MACEReconstruction.capture(canonical) if reconstruction is None else reconstruction
+        )
+        self._reconstruction_guard = (
+            self._reconstruction,
+            copy.deepcopy(self._reconstruction.construction),
+            self._reconstruction.state_signature(),
+        )
+        self.model = canonical
         self.spec = canonical.spec
         self.validate_inputs = bool(getattr(canonical, "validate_inputs", False))
         self.canonical_derivatives = replace(
@@ -138,16 +144,21 @@ class _MACEStaticOwner(nn.Module):
         _register_plan_tensors(self, roots)
         self.eval()
         self._state_guard = _PreparedStateGuard(self, check_storage=True)
-        self._canonical_guard = _PreparedStateGuard(canonical, check_storage=True)
+        self._validate_reconstruction_state()
 
     def __deepcopy__(self, memo):
-        self._validate_optimized_state()
-        with torch.random.fork_rng(devices=_optimized_rng_devices(self.model)):
-            # Family validators above are callbacks; recheck their reconstruction
-            # source immediately before consuming it, not during warm execution.
+        with (
+            _versioned_optimized_setup(),
+            torch.random.fork_rng(devices=_optimized_rng_devices(self)),
+        ):
+            self._validate_optimized_state()
+            # Validators and installers can run Python callbacks. Check the
+            # source both before using it and before publishing the copy.
             self._validate_reconstruction_state()
-            canonical = _specialize_native_model(self._canonical_snapshot)
-            duplicate = type(self)(canonical)
+            reconstruction = self._reconstruction.clone()
+            canonical = reconstruction.restore(self.model)
+            duplicate = type(self)(canonical, reconstruction=reconstruction)
+            self._validate_reconstruction_state()
         memo[id(self)] = duplicate
         memo[id(self.model)] = duplicate.model
         return duplicate
@@ -172,8 +183,14 @@ class _MACEStaticOwner(nn.Module):
         self._validate_unregistered_state()
 
     def _validate_reconstruction_state(self):
-        """Protect the source consumed by deepcopy, not ordinary predictions."""
-        if not self._canonical_guard.matches(self._canonical_snapshot):
+        """Audit the CPU record before reconstruction and during explicit validation."""
+        expected, construction, signature = self._reconstruction_guard
+        record = self._reconstruction
+        if (
+            record is not expected
+            or record.construction != construction
+            or record.state_signature() != signature
+        ):
             raise RuntimeError("MACE optimized canonical reconstruction snapshot changed")
 
     def _validate_unregistered_state(self):
@@ -514,7 +531,7 @@ class _MACEBoundOwner(nn.Module):
 
 
 def prepare_optimized_mace(model, *, example_inputs):
-    """Prepare complete packs on a private copy of the captured native model."""
+    """Install complete packs on the runtime-owned captured native model."""
     del example_inputs
     if model.training or any(parameter.requires_grad for parameter in model.parameters()):
         raise RuntimeError("MACE optimized preparation requires captured frozen eval state")

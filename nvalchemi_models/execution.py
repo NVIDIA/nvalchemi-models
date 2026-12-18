@@ -926,8 +926,8 @@ def _specialize_native_model(model: nn.Module) -> nn.Module:
     )
     if not isinstance(snapshot, nn.Module) or snapshot is model:
         raise TypeError("from_construction must return an independent torch.nn.Module")
-    _copy_registered_state(model, snapshot)
-    _copy_module_modes(model, snapshot)
+    _copy_registered_tensors(_registered_tensors(model), snapshot)
+    _restore_module_modes(_module_modes(model), snapshot)
     for parameter in snapshot.parameters():
         parameter.requires_grad_(False)
 
@@ -991,15 +991,23 @@ def _alias_partition(tensors: Sequence[tuple[str, str, torch.Tensor]]) -> tuple[
     return tuple(result)
 
 
-def _copy_registered_state(source: nn.Module, target: nn.Module) -> None:
-    """Copy all registered source values into validated independent target storage.
+def _copy_registered_tensors(
+    source_tensors: Sequence[tuple[str, str, torch.Tensor]],
+    target: nn.Module,
+    *,
+    target_devices: Sequence[torch.device] | None = None,
+) -> None:
+    """Copy registered source values into validated independent target storage.
 
     Parameters
     ----------
-    source : torch.nn.Module
-        Canonical model supplying live parameter and buffer values.
+    source_tensors : sequence of (kind, name, tensor)
+        Registered source values, including all names of tied tensors.
     target : torch.nn.Module
         Typed reconstruction receiving those values.
+    target_devices : sequence of torch.device or None, optional
+        Original devices to restore from an off-device record. With ``None``,
+        each destination must match its source tensor's current device.
 
     Returns
     -------
@@ -1018,7 +1026,6 @@ def _copy_registered_state(source: nn.Module, target: nn.Module) -> None:
     the same destination object. No source tensor or model-sized state
     dictionary is cloned.
     """
-    source_tensors = _registered_tensors(source)
     target_tensors = _registered_tensors(target)
     if tuple((kind, name) for kind, name, _ in source_tensors) != tuple(
         (kind, name) for kind, name, _ in target_tensors
@@ -1032,11 +1039,16 @@ def _copy_registered_state(source: nn.Module, target: nn.Module) -> None:
         for _, _, tensor in source_tensors
         if tensor.layout == torch.strided and tensor.numel()
     }
-    for (kind, name, original), (_, _, destination) in zip(
-        source_tensors, target_tensors, strict=True
+    expected_devices = (
+        tuple(tensor.device for _, _, tensor in source_tensors)
+        if target_devices is None
+        else target_devices
+    )
+    for (kind, name, original), (_, _, destination), device in zip(
+        source_tensors, target_tensors, expected_devices, strict=True
     ):
         metadata_matches = (
-            original.device == destination.device
+            device == destination.device
             and original.dtype == destination.dtype
             and original.layout == destination.layout
             and tuple(original.shape) == tuple(destination.shape)
@@ -1057,13 +1069,23 @@ def _copy_registered_state(source: nn.Module, target: nn.Module) -> None:
             destination.copy_(original)
 
 
-def _copy_module_modes(source: nn.Module, target: nn.Module) -> None:
-    """Copy per-module training flags without recursively changing child modes.
+def _module_modes(model: nn.Module) -> tuple[tuple[str, type[nn.Module], bool], ...]:
+    """Describe the named module structure, concrete types and training flags."""
+    return tuple(
+        (name, type(module), module.training)
+        for name, module in model.named_modules(remove_duplicate=False)
+    )
+
+
+def _restore_module_modes(
+    source_modes: Sequence[tuple[str, type[nn.Module], bool]], target: nn.Module
+) -> None:
+    """Restore per-module training flags without recursively changing child modes.
 
     Parameters
     ----------
-    source : torch.nn.Module
-        Canonical source with the modes to preserve.
+    source_modes : sequence of (name, module type, training)
+        Canonical module structure and modes to preserve.
     target : torch.nn.Module
         Typed reconstruction whose modes are set directly.
 
@@ -1081,16 +1103,15 @@ def _copy_module_modes(source: nn.Module, target: nn.Module) -> None:
     Directly assigning ``training`` per corresponding module preserves mixed
     train/eval subtrees that a recursive ``train()`` call would overwrite.
     """
-    source_modules = tuple(source.named_modules(remove_duplicate=False))
     target_modules = tuple(target.named_modules(remove_duplicate=False))
-    if tuple(name for name, _ in source_modules) != tuple(name for name, _ in target_modules):
+    if tuple(name for name, _, _ in source_modes) != tuple(name for name, _ in target_modules):
         raise ValueError("typed reconstruction changed module structure")
-    if tuple(type(module) for _, module in source_modules) != tuple(
+    if tuple(module_type for _, module_type, _ in source_modes) != tuple(
         type(module) for _, module in target_modules
     ):
         raise ValueError("typed reconstruction changed module types")
-    for (_, original), (_, snapshot) in zip(source_modules, target_modules, strict=True):
-        snapshot.training = original.training
+    for (_, _, training), (_, snapshot) in zip(source_modes, target_modules, strict=True):
+        snapshot.training = training
 
 
 def _combine_policy(selected: Sequence[_OperationCandidate]) -> str:
