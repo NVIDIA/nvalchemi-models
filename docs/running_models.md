@@ -45,9 +45,10 @@ The factory reuses its setup across calls. This input choice is separate from
 [live or specialized model state](prepared_execution.md), an advanced option
 for explicit ownership or sharing. Reports are optional diagnostics.
 
-The factory currently uses canonical execution. Backend selection will be added
-with a supported accelerated implementation so the factory can prepare it once
-and reuse that state; there is no `mode` argument today.
+The factory uses canonical execution for a plain model. To use an optimized
+route, pass the result of `prepare_execution(model.eval(), mode="optimized")`
+to `make_predictor`. See [prepared execution](prepared_execution.md) for state
+ownership and route requirements.
 
 `edge_index` has shape `[2,E]`: row 0 is the sender and row 1 is the receiver.
 The two columns above include both directed edges. Positions are in Å, energy
@@ -101,7 +102,12 @@ independent edge vectors and matrix inputs.
 
 ## Run AIMNet2 with matrix neighbors
 
-This complete example needs a native `aimnet2.safetensors` checkpoint supporting hydrogen. It supplies float32 `[B]` charge and, for NSE, float32 `[B]` spin. Its native representations work with `auto_convert_inputs=False`.
+Run this example from the directory where you
+[converted the checkpoints](converting_models.md#convert-aimnet2-and-aimnet2-nse).
+For AIMNet2-NSE, replace the checkpoint path below with
+`checkpoints/aimnet2-nse-wB97M-member-0.safetensors`. The batch supplies
+float32 `[B]` charge and, for NSE, float32 `[B]` spin, so both variants work
+with `auto_convert_inputs=False`.
 
 ```python
 import torch
@@ -110,7 +116,9 @@ from nvalchemi_models.models.aimnet2 import AIMNet2Model
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.runners import make_predictor
 
-model = AIMNet2Model.from_checkpoint("aimnet2.safetensors", device="cuda").eval()
+model = AIMNet2Model.from_checkpoint(
+    "checkpoints/aimnet2-wB97M-member-0.safetensors", device="cuda"
+).eval()
 device = model.device
 batch = {
     "atomic_numbers": torch.tensor([1, 1], dtype=torch.int32, device=device),
@@ -152,6 +160,21 @@ assert periodic_outputs["stress"].shape == (1, 3, 3)
 ```
 
 A declared `[B,1]` conditioning alternative is accepted only with automatic conversion enabled. Conversion does not move devices or fill model defaults. Read each model's declarations before enabling it for another input field.
+
+On a supported CUDA device and checkpoint, reuse the periodic matrix batch for
+[optimized inference](model_families.md#optimized-inference).
+
+```python
+from nvalchemi_models.execution import prepare_execution
+
+optimized = prepare_execution(model.eval(), mode="optimized")
+predict_optimized = make_predictor(
+    optimized, periodic_batch, PotentialRequest(("energy", "forces", "stress")),
+    compile_derivatives=True,
+)
+with torch.no_grad():
+    optimized_outputs = predict_optimized(periodic_batch)
+```
 
 ## Reuse the predictor
 

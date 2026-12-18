@@ -19,6 +19,7 @@ from nvalchemi_models.models._checkpoint import (
     write_native_checkpoint,
 )
 from nvalchemi_models.models.aimnet2 import AIMNet2Config, AIMNet2Model
+from nvalchemi_models.models.aimnet2._charge import nse
 from nvalchemi_models.models.aimnet2.checkpoint import AIMNet2Construction
 from nvalchemi_models.potentials import PotentialRequest
 from tests._support.native_checkpoints import native_state, read_native_file
@@ -522,6 +523,97 @@ def test_cpu_value_diagnostics_accept_native_int32_index_fields() -> None:
     inputs, _geometry = matrix_geometry(batch, validate_inputs=True)
 
     model.validate_prepared_inputs(inputs, check_values=True)
+
+
+def test_nse_single_large_graph_charge_correction_matches_double_precision() -> None:
+    charges = torch.tensor(
+        [[-0.73, 0.13], [0.28, -0.02], [0.28, -0.09]], dtype=torch.float32
+    ).repeat(20_000, 1)
+    flexibility = torch.tensor([[0.8, 1.1], [0.45, 0.7], [0.62, 0.83]], dtype=torch.float32).repeat(
+        20_000, 1
+    )
+    targets = torch.tensor([[0.375, -0.5]], dtype=torch.float32)
+    indices = torch.zeros(charges.shape[0], dtype=torch.int32)
+    actual = nse(targets, charges, flexibility, indices)
+
+    values = charges.double()
+    squared = flexibility.double().square()
+    residual = targets.double() - values.sum(dim=0)
+    expected = values + squared * residual / (squared.sum(dim=0) + 1e-6)
+    torch.testing.assert_close(actual, expected.float(), rtol=0, atol=2e-7)
+    torch.testing.assert_close(actual.double().sum(dim=0), expected.sum(dim=0), rtol=0, atol=6e-3)
+
+
+def test_nse_single_large_graph_gradients_match_double_precision() -> None:
+    charges = (
+        torch.tensor(
+            [[-0.73, 0.13], [0.28, -0.02], [0.28, -0.09], [0.32, -0.11]], dtype=torch.float32
+        )
+        .repeat(15_000, 1)
+        .requires_grad_()
+    )
+    flexibility = (
+        torch.tensor([[0.8, 1.1], [0.45, 0.7], [0.62, 0.83], [0.12, 0.92]], dtype=torch.float32)
+        .repeat(15_000, 1)
+        .requires_grad_()
+    )
+    targets = torch.tensor([[0.375, -0.5]], dtype=torch.float32, requires_grad=True)
+    indices = torch.zeros(charges.shape[0], dtype=torch.int32)
+    actual = nse(targets, charges, flexibility, indices)
+    cotangent = torch.tensor(
+        [[0.2, -0.7], [0.36, 0.26], [0.06, -0.04], [0.01, 0.63]], dtype=torch.float32
+    ).repeat(15_000, 1)
+
+    values = charges.double()
+    squared = flexibility.double().square()
+    residual = targets.double() - values.sum(dim=0, keepdim=True)
+    expected = values + squared * residual / (squared.sum(dim=0, keepdim=True) + 1e-6)
+    actual_gradients = torch.autograd.grad(actual, (targets, charges, flexibility), cotangent)
+    expected_gradients = torch.autograd.grad(
+        expected, (targets, charges, flexibility), cotangent.double()
+    )
+    for actual_gradient, expected_gradient in zip(
+        actual_gradients, expected_gradients, strict=True
+    ):
+        torch.testing.assert_close(
+            actual_gradient.double(), expected_gradient.double(), rtol=0, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize(
+    ("groups", "dtype"),
+    ((1, torch.float32), (1, torch.float64), (3, torch.float32)),
+)
+def test_nse_charge_correction_preserves_indexed_graphs_and_input_adjoints(
+    groups: int, dtype: torch.dtype
+) -> None:
+    indices = torch.tensor([0, groups - 1, 0, groups - 1], dtype=torch.int32)
+    charges = torch.tensor(
+        [[0.1, 0.4], [-0.3, -0.25], [0.05, 0.3], [0.2, 0.8]], dtype=dtype, requires_grad=True
+    )
+    flexibility = torch.tensor(
+        [[0.0, 0.3], [0.0, 0.5], [0.0, -0.1], [0.0, 0.95]], dtype=dtype, requires_grad=True
+    )
+    targets = torch.linspace(-0.5, 0.5, groups * 2, dtype=dtype).reshape(groups, 2).requires_grad_()
+    epsilon = 0.125
+    actual = nse(targets, charges, flexibility, indices, epsilon=epsilon)
+
+    membership = (torch.arange(groups)[:, None] == indices).to(torch.float64)
+    values, squared = charges.double(), flexibility.double().square()
+    total_flexibility = membership.T @ (membership @ squared)
+    residual = membership.T @ (targets.double() - membership @ values)
+    expected = (values + squared * residual / (total_flexibility + epsilon)).to(dtype)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual[:, 0], charges[:, 0], rtol=0, atol=0)
+
+    inputs = (targets, charges, flexibility)
+    cotangent = torch.linspace(0.1, 0.8, charges.numel(), dtype=dtype).reshape_as(charges)
+    actual_grad = torch.autograd.grad(actual, inputs, cotangent, create_graph=True)
+    expected_grad = torch.autograd.grad(expected, inputs, cotangent, create_graph=True)
+    torch.testing.assert_close(actual_grad, expected_grad)
+    actual_mixed = torch.autograd.grad(actual_grad[1].square().sum(), flexibility)
+    expected_mixed = torch.autograd.grad(expected_grad[1].square().sum(), flexibility)
+    torch.testing.assert_close(actual_mixed, expected_mixed)
 
 
 @pytest.mark.cuda

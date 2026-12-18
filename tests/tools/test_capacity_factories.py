@@ -17,6 +17,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from nvalchemi_models.potentials import PotentialRequest
+from tools import _runtime_metadata
 from tools.capacity import _aimnet2, _common, _mace, _sevennet, _uma, run
 from tools.capacity._common import EFSResult
 from tools.capacity._loss import predictor_request
@@ -165,7 +166,7 @@ def test_runtime_versions_uses_torch_logical_device_uuid_for_driver_query(
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, "GPU-physical-7, 570.1\n", "")
 
-    monkeypatch.setattr(_common.subprocess, "run", query_driver)
+    monkeypatch.setattr(_runtime_metadata.subprocess, "run", query_driver)
 
     versions = _common.runtime_versions("cuda:0")
 
@@ -190,7 +191,7 @@ def test_runtime_versions_resolves_bare_cuda_to_current_logical_device(
         lambda index: requested_logical_indices.append(index) or properties[index],
     )
     monkeypatch.setattr(
-        _common.subprocess,
+        _runtime_metadata.subprocess,
         "run",
         lambda command, **kwargs: subprocess.CompletedProcess(
             command, 0, "GPU-physical-3, 570.1\n", ""
@@ -220,7 +221,7 @@ def test_runtime_versions_tolerates_invalid_or_unavailable_cuda_device(
         lambda index: pytest.fail(f"unexpected logical device lookup: {index}"),
     )
     monkeypatch.setattr(
-        _common.subprocess,
+        _runtime_metadata.subprocess,
         "run",
         lambda *args, **kwargs: pytest.fail("driver query must not run without a valid CUDA UUID"),
     )
@@ -242,7 +243,7 @@ def test_runtime_versions_keeps_partial_identity_without_a_uuid(
         lambda index: SimpleNamespace(name="known Torch GPU", uuid=None),
     )
     monkeypatch.setattr(
-        _common.subprocess,
+        _runtime_metadata.subprocess,
         "run",
         lambda *args, **kwargs: pytest.fail("driver query must use an available UUID"),
     )
@@ -264,7 +265,7 @@ def test_runtime_versions_preserves_torch_identity_when_driver_query_fails(
         lambda index: SimpleNamespace(name="known Torch GPU", uuid="GPU-physical-8"),
     )
     monkeypatch.setattr(
-        _common.subprocess,
+        _runtime_metadata.subprocess,
         "run",
         lambda command, **kwargs: subprocess.CompletedProcess(command, 1, "", "driver failed"),
     )
@@ -286,7 +287,7 @@ def test_runtime_versions_reports_partial_identity_when_torch_name_is_missing(
         lambda index: SimpleNamespace(name=None, uuid="GPU-physical-9"),
     )
     monkeypatch.setattr(
-        _common.subprocess,
+        _runtime_metadata.subprocess,
         "run",
         lambda command, **kwargs: subprocess.CompletedProcess(
             command, 0, "GPU-physical-9, 570.1\n", ""

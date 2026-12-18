@@ -139,6 +139,50 @@ def test_plotter_accepts_archived_upstream_and_fastf32_rows(tmp_path) -> None:
     assert plot_benchmark(input_path, tmp_path / "plots")
 
 
+def test_plotter_uses_observed_aimnet2_backend_and_separate_first_call(tmp_path) -> None:
+    canonical = _row(atom_count=576, model="aimnet2-wB97M-member-0")
+    warp = {
+        "backend": "canonical_warp",
+        "fallback": False,
+        "compile_derivatives": True,
+        "cuda_graphs": False,
+    }
+    canonical.update(
+        family="aimnet2", implementation="native", variant="aimnet2-canonical", execution_proof=warp
+    )
+    fallback = {**warp, "fallback": True}
+    cute = {
+        **canonical,
+        "variant": "aimnet2-cute",
+        "execution_proof": {**warp, "backend": "cute"},
+        "neighbor_capacity_probe": {
+            "status": "PASS",
+            "execution_proof": fallback,
+            "first_call_wall_ms": 713.0,
+            "warm_median_ms": 3.0,
+        },
+    }
+    rows = [canonical, cute, {**cute, "atom_count": 1125, "execution_proof": fallback}]
+    rows[-1].pop("neighbor_capacity_probe")
+    assert {item["path"] for item in successful_series(rows)} == {
+        "aimnet2-canonical",
+        "aimnet2-cute",
+        "aimnet2-fallback",
+    }
+    assert all(
+        "first_call_wall_ms" not in point
+        for series in successful_series(rows)
+        for point in series["points"]
+    )
+    input_path = tmp_path / "aimnet2.jsonl"
+    input_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert [path.name for path in plot_benchmark(input_path, tmp_path / "plots")] == [
+        "inference_time.png",
+        "inference_memory.png",
+        "aimnet2_neighbor_capacity_first_call.png",
+    ]
+
+
 def test_plotter_adds_peak_memory_only_for_rows_that_record_it(tmp_path) -> None:
     input_path = tmp_path / "merged-uma.jsonl"
     input_path.write_text(
@@ -398,6 +442,12 @@ def test_plotter_rejects_duplicate_atom_counts_even_when_rows_match() -> None:
         ("provenance", "git_dirty", False, True),
         ("versions", "torch", "2.8", "2.9"),
         ("versions", "gpu_uuid", "GPU-a", "GPU-b"),
+        (
+            "provenance",
+            "measurement_runtime",
+            {"triton_resolved_ptxas": {"version": "12.9.86"}},
+            {"triton_resolved_ptxas": {"version": "13.3.33"}},
+        ),
     ),
 )
 @pytest.mark.parametrize("reverse", [False, True])

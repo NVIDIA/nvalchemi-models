@@ -187,12 +187,61 @@ interior invalid entry within `num_neighbors`.
 Total `charge` is required as native float32 `[B]`; fractional charge is supported.
 NSE additionally requires float32 `[B]` public `spin = 2S = alpha - beta`; its
 charge channels are `(charge + spin)/2` and `(charge - spin)/2`. Declared `[B,1]`
-and integer or real source dtypes require `auto_convert_inputs=True`. Base AIMNet2 ignores optional spin and rejects a request
-for `spin_charges`.
+and integer or real source dtypes require `auto_convert_inputs=True`. Base AIMNet2
+ignores optional spin conditioning.
 
-Raw outputs include float32 `charges [N]` and `spin_charges [N]`. The base model's
-raw spin-charge tensor is zero, but only NSE declares it as a selectable output.
-NSE's regularized charge redistribution need not match conditioning totals exactly.
+Both variants expose float32 `charges [N]` and `spin_charges [N]` as selectable
+outputs. Base AIMNet2 returns zeros for `spin_charges`. AIMNet2-NSE predicts
+them. The charge correction is regularized, so predicted charge totals and NSE
+spin totals can differ from their conditioning values.
+
+### Optimized inference
+
+Both variants support [optimized execution](running_models.md#run-aimnet2-with-matrix-neighbors)
+with 16 feature channels, 16 shifted-Gaussian radial functions, 12 vector
+combinations, a cosine cutoff, and three interactions. Use contiguous FP32
+state and FP32 floating-point inputs with CUDA autocast disabled. Use a
+[CUDA environment](installation.md) with NVIDIA CUTLASS DSL.
+
+Dispatch accepts compute capabilities 8.0, 8.6, 8.9, 9.0, 10.0, 10.3 and 12.0.
+It uses a device-specific profile where available and a compute-capability
+default for unlisted devices. The H100 80 GB HBM3 profile requires 132 SMs.
+To check numerical accuracy and performance on your GPU and compiler stack,
+follow the
+[qualification guide](release_operations.md#qualify-aimnet2-optimized-inference).
+
+The optimized execution is a frozen snapshot for inference with first input
+derivatives, including forces and stress. Pass `compile_derivatives=True` to
+`make_predictor` to compile the derivatives with the forward. Use canonical
+execution for parameter training or when optimized preparation is unavailable.
+
+The CuTe kernels use 32-bit offsets for ordinary batches and switch to
+64-bit offsets when a large tensor needs them. Atom IDs remain 32-bit
+integers. Available GPU memory usually determines how many atoms fit,
+especially when computing forces and stress.
+
+In the forward pass, each CUDA thread block stages one padded row of the
+neighbor matrix in shared memory. The predictor uses canonical execution
+for a batch if the matrix is empty, a row is too wide for shared memory, or
+the number of blocks exceeds the CUDA grid limit. Execution reports describe
+the backend selected at setup. The
+[capacity runner](benchmarks.md#compare-aimnet2-canonical-and-cute-efs) records
+the backend observed for each measured batch.
+
+The kernels accept the atom count at runtime. Batches can reuse compiled
+kernels as the number of atoms changes. The first batch that needs 64-bit
+offsets can trigger compilation, as can a new neighbor matrix width. The
+width includes padding and determines how much shared memory a row needs.
+Compiled kernels stay cached for the life of the process. For variable
+batches, choose a few widths that cover the observed neighbor counts and use
+the smallest one that fits each batch. Keep `num_neighbors` equal to the
+actual counts.
+PyTorch can still select a new [compiled variant](compiled_calculations.md#understand-state-and-variants).
+
+The optimized snapshot owns model state. For NSE wB97M member 0,
+it also holds about 3 MiB of additional weights on the GPU. See the
+[release guide](release_operations.md#diagnose-aimnet2-nse-compilation) for the
+allocation details.
 
 ### AIMNet2 citations
 
@@ -205,8 +254,10 @@ Reference implementation: [Isayev Lab/AIMNetCentral](https://github.com/isayevla
   [AIMNet2-NSE: A Transferable Reactive Neural Network Potential for Open-Shell Chemistry](https://doi.org/10.1002/anie.202516763).
   Cite this additional reference when using the NSE architecture or checkpoints.
 
-The catalog contains the base wB97M-D3 member 0 checkpoint; it does not contain
-an NSE checkpoint entry. Consult the
+The checkpoint catalog includes wB97M member 0 for both variants. Select NSE
+explicitly when running catalog tools. See
+[checkpoint conversion](converting_models.md#convert-aimnet2-and-aimnet2-nse)
+for both identifiers. Consult the
 [base model card](https://huggingface.co/isayevlab/aimnet2-wb97m-d3) and the
 [upstream model guide](https://isayevlab.github.io/aimnetcentral/models/guide/)
 for model-specific sources, ensemble members, citations, and weight terms.

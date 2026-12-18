@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Private fixed-system native evaluation and parity comparator."""
+"""Fixed-system native evaluation and output comparison for qualification."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ class _E2ESelection:
     task: str | None
 
 
-def _native_inputs(*, cutoff: float, device: torch.device) -> dict[str, torch.Tensor]:
+def build_periodic_inputs(*, cutoff: float, device: torch.device) -> dict[str, torch.Tensor]:
     """Build batched matrix and COO neighbor inputs for the fixed E2E systems.
 
     Parameters
@@ -109,7 +109,7 @@ def _native_outputs(
         from nvalchemi_models.models.aimnet2 import AIMNet2Model
 
         model = AIMNet2Model.from_checkpoint(checkpoint, device=device)
-        inputs = _native_inputs(cutoff=model.config.cutoff, device=device)
+        inputs = build_periodic_inputs(cutoff=model.config.cutoff, device=device)
         batch = {
             "atomic_numbers": inputs["atomic_numbers"],
             "positions": inputs["positions"],
@@ -136,7 +136,7 @@ def _native_outputs(
 
     model_type = MACEModel if spec.family == "mace" else SevenNetModel
     model = model_type.from_checkpoint(checkpoint, device=device)
-    inputs = _native_inputs(cutoff=model.config.cutoff, device=device)
+    inputs = build_periodic_inputs(cutoff=model.config.cutoff, device=device)
     batch = {
         "atomic_numbers": inputs["atomic_numbers"],
         "positions": inputs["positions"],
@@ -157,7 +157,7 @@ def _native_outputs(
     return model.make_predictor(batch, PotentialRequest(("energy", "forces", "stress")))(batch)
 
 
-def _compare(
+def compare_outputs(
     reference: dict[str, torch.Tensor],
     observed: dict[str, torch.Tensor],
     *,

@@ -25,8 +25,24 @@ from nvalchemi_models.execution import (
 from nvalchemi_models.geometry import coo_geometry
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.runners import make_predictor
-from nvalchemi_models.specs import StressFromEnergy
-from tests.contracts.test_prepared_execution import _GeometryToyModel
+from tests._support.prepared_execution import (
+    _batch as _batch,
+)
+from tests._support.prepared_execution import (
+    _BoundOwner as _BoundOwner,
+)
+from tests._support.prepared_execution import (
+    _execution as _execution,
+)
+from tests._support.prepared_execution import (
+    _GeometryToyModel,
+)
+from tests._support.prepared_execution import (
+    _OptimizedModel as _OptimizedModel,
+)
+from tests._support.prepared_execution import (
+    _StaticOwner as _StaticOwner,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -37,141 +53,6 @@ def _isolate_dynamo_cache():
     torch._dynamo.reset()
 
 
-class _OptimizedModel(_GeometryToyModel):
-    """Native source whose private snapshot can build static packs."""
-
-    def __init__(self):
-        super().__init__()
-        self._spec = replace(
-            self.spec,
-            tensors={
-                name: replace(tensor, convertible_dtypes=("int",))
-                if name in {"batch_idx", "batch_ptr", "edge_index"}
-                else tensor
-                for name, tensor in self.spec.tensors.items()
-            },
-            outputs={**self.spec.outputs, "stress": StressFromEnergy()},
-        )
-
-    def _prepare_optimized_execution(self, *, example_inputs):
-        torch.rand(1)  # Setup must not advance application RNG streams.
-        return _StaticOwner(self)
-
-
-class _StaticOwner(nn.Module):
-    """Read-only packs shared by independent predictor owners."""
-
-    compilation = False
-
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-        self.spec = model.spec
-        self.canonical_derivatives = model.canonical_derivatives
-        self.canonical_transforms = replace(
-            model.canonical_transforms,
-            compilation=self.compilation,
-            fullgraph_forward_required=self.compilation,
-            fullgraph_derivatives_required=self.compilation,
-        )
-
-    def validate_prepared_inputs(self, inputs, *, check_values=False):
-        self.model.validate_prepared_inputs(inputs, check_values=check_values)
-
-    def _bind_optimized_execution(self, *, example_batch, request):
-        torch.rand(1)
-        if example_batch.get("fail_binding", False):
-            raise ValueError("synthetic binding failure")
-        return _BoundOwner(self, example_batch)
-
-
-class _BoundOwner(nn.Module):
-    """Registered numerics plus predictor-local input guard state."""
-
-    def __init__(self, packs, batch):
-        super().__init__()
-        self.packs = packs
-        self.spec = packs.spec
-        self.canonical_derivatives = packs.canonical_derivatives
-        self.canonical_transforms = packs.canonical_transforms
-        self.register_buffer("species", batch["atomic_numbers"].clone())
-        self.scale_version = packs.model.scale._version
-        self.checked_batches = 0
-        self.reject_independent = False
-
-    def validate_prepared_inputs(self, inputs, *, check_values=False):
-        self.packs.validate_prepared_inputs(inputs, check_values=check_values)
-
-    def __deepcopy__(self, memo):
-        duplicate = type(self).__new__(type(self))
-        memo[id(self)] = duplicate
-        duplicate.__dict__.update(copy.deepcopy(self.__dict__, memo))
-        duplicate.scale_version = duplicate.packs.model.scale._version
-        return duplicate
-
-    def _validate_optimized_state(self):
-        if self.packs.model.scale._version != self.scale_version:
-            raise RuntimeError("packed weights changed")
-
-    def _validate_optimized_batch(self, batch):
-        self.checked_batches += 1
-        if not torch.equal(batch["atomic_numbers"], self.species):
-            raise ValueError("bound species changed")
-        if self.reject_independent and ("edge_vectors" in batch or "edge_distances" in batch):
-            raise ValueError("this family requires positions")
-        if batch["edge_index"].numel() and bool((batch["edge_index"] > 100).any()):
-            raise ValueError("invalid raw edge indices")
-
-    def _prepare_optimized_batch(self, batch):
-        # Non-idempotent transformation proves it runs once, before geometry.
-        transformed = dict(batch)
-        transformed["edge_index"] = torch.cat((batch["edge_index"], batch["edge_index"]), dim=1)
-        for name in ("edge_shifts", "edge_vectors", "edge_distances"):
-            if name in batch:
-                transformed[name] = torch.cat((batch[name], batch[name]), dim=0)
-        return transformed
-
-    def _energy(self, inputs):
-        return self.packs.model(inputs)
-
-    def _build_execution_operations(self, *, mode, state, example_inputs):
-        return (
-            _OperationBinding(
-                path="energy",
-                canonical_name="native",
-                canonical=self._energy,
-                alternatives=(
-                    _OperationCandidate(
-                        name="toy.optimized",
-                        operation=self._energy,
-                        eligibility="eligible",
-                        derivatives=self.canonical_derivatives,
-                        transforms=self.canonical_transforms,
-                        numerical_policy="toy-fp32",
-                        restrictions=("fixed species",),
-                    ),
-                ),
-            ),
-        )
-
-    def _forward_with_operations(self, inputs, *, operation_table, halo=None):
-        return operation_table["energy"](inputs)
-
-
-def _batch(species=1):
-    return {
-        "atomic_numbers": torch.tensor([species, species], dtype=torch.int32),
-        "batch_idx": torch.tensor([0, 0], dtype=torch.int64),
-        "batch_ptr": torch.tensor([0, 2], dtype=torch.int64),
-        "edge_index": torch.tensor([[0, 1], [1, 0]], dtype=torch.int64),
-        "positions": torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
-    }
-
-
-def _execution():
-    return prepare_execution(_OptimizedModel().eval(), mode="optimized", state="specialized")
-
-
 def test_family_operation_records_export_the_existing_record_types():
     assert {"OperationBinding", "OperationCandidate"} <= set(execution_api.__all__)
     assert execution_api.OperationBinding is _OperationBinding
@@ -179,15 +60,30 @@ def test_family_operation_records_export_the_existing_record_types():
 
 
 def test_optimized_admission_and_unbound_report():
-    execution = _execution()
+    model = _OptimizedModel().eval()
+    execution = prepare_execution(model, mode="optimized")
     assert execution.report.state == "specialized"
     assert execution._report.mode == "optimized"
     assert execution._report.operations == ()
     assert execution._report.numerical_policy == "unbound"
     assert execution.report.selected_implementations == ()
     assert not execution.report.derivatives.parameter_gradients
+    request = PotentialRequest(("energy",))
+    assert execution_api.validate_execution(model, request, execution=execution) is None
+    with pytest.raises(ValueError, match="this exact model"):
+        execution_api.validate_execution(_OptimizedModel().eval(), request, execution=execution)
+    with pytest.raises(ValueError, match="parameter gradients"):
+        execution_api.validate_execution(model, request, execution=execution, training=True)
     with pytest.raises(RuntimeError, match="binding|make_predictor"):
         execution({})
+    with pytest.raises(ValueError, match="unbound optimized execution.*use make_predictor"):
+        execution_api.validate_execution(
+            model, request, execution=execution, require_direct_callable=True
+        )
+    with torch.no_grad():
+        execution._call_model.model.scale.add_(1)
+    with pytest.raises(RuntimeError, match="values changed"):
+        execution_api.validate_execution(model, request, execution=execution)
 
 
 def test_unsupported_and_live_are_explicit():

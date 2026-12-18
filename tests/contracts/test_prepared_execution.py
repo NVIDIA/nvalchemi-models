@@ -31,10 +31,10 @@ from nvalchemi_models.specs import (
     DirectOutput,
     ForcesFromEnergy,
     ModelSpec,
-    NeighborSpec,
     RepresentationSpec,
     TensorSpec,
 )
+from tests._support.prepared_execution import _GeometryToyModel as _GeometryToyModel
 
 
 def _tensor(shape: str, quantity: str, unit: str | None = None) -> TensorSpec:
@@ -49,13 +49,6 @@ _UNSAFE_OPERATION_MODULE = nn.Identity()
 @dataclass(frozen=True)
 class _ToyConstruction:
     """Version marker used to reconstruct the non-neighbor fixture."""
-
-    version: int = 1
-
-
-@dataclass(frozen=True)
-class _GeometryConstruction:
-    """Version marker used to reconstruct the COO derivative fixture."""
 
     version: int = 1
 
@@ -415,136 +408,6 @@ class _PreparedToyCalculation(nn.Module):
     def forward(self, inputs: Mapping[str, torch.Tensor]) -> Mapping[str, torch.Tensor]:
         """Return the selected operation route's output mapping."""
         return self.execution(inputs)
-
-
-class _GeometryToyModel(nn.Module):
-    """Typed COO energy fixture for complete prepared derivative runners."""
-
-    def __init__(self) -> None:
-        """Initialize a trainable quadratic energy with an uncopied default buffer."""
-        super().__init__()
-        self.scale = nn.Parameter(torch.tensor(2.0))
-        self.register_buffer("offset", torch.tensor(0.5), persistent=False)
-        self._spec = ModelSpec(
-            representation=RepresentationSpec(name="pair", assumptions=()),
-            neighbors=(
-                NeighborSpec(
-                    name="pairs",
-                    layout="coo",
-                    cutoff=5.0,
-                    direction="receiver_minus_sender",
-                    shifts="lattice_or_cartesian",
-                    padding="none",
-                ),
-            ),
-            required_inputs=frozenset(
-                {"atomic_numbers", "batch_idx", "batch_ptr", "edge_index", "edge_vectors"}
-            ),
-            optional_inputs=frozenset({"edge_distances"}),
-            tensors={
-                "atomic_numbers": TensorSpec(
-                    shape="[N]", native_dtype=torch.int32, quantity="atomic_number", unit=None
-                ),
-                "batch_idx": TensorSpec(
-                    shape="[N]", native_dtype=torch.int32, quantity="graph_index", unit=None
-                ),
-                "batch_ptr": TensorSpec(
-                    shape="[B+1]", native_dtype=torch.int32, quantity="graph_pointer", unit=None
-                ),
-                "edge_index": TensorSpec(
-                    shape="[2,E]", native_dtype=torch.int32, quantity="edge_index", unit=None
-                ),
-                "edge_vectors": TensorSpec(
-                    shape="[E,3]",
-                    native_dtype=torch.float32,
-                    quantity="edge_vector",
-                    unit="Angstrom",
-                ),
-                "edge_distances": TensorSpec(
-                    shape="[E]",
-                    native_dtype=torch.float32,
-                    quantity="edge_distance",
-                    unit="Angstrom",
-                ),
-            },
-            conditioning={},
-            outputs={
-                "energy": DirectOutput(
-                    tensor=TensorSpec(
-                        shape="[B,1]", native_dtype=torch.float32, quantity="energy", unit="eV"
-                    )
-                ),
-                "forces": ForcesFromEnergy(),
-            },
-        )
-        self._derivatives = DerivativeSupport(
-            forward=True,
-            input_adjoints=True,
-            parameter_gradients=True,
-            force_stress_parameter_gradients=True,
-        )
-        self._transforms = TransformSupport(
-            dynamic_fx=True,
-            compilation=True,
-            halo=False,
-            fullgraph_forward_required=False,
-            fullgraph_derivatives_required=False,
-        )
-
-    @property
-    def spec(self) -> ModelSpec:
-        """Return the immutable COO energy/force contract."""
-        return self._spec
-
-    @property
-    def canonical_derivatives(self) -> DerivativeSupport:
-        """Declare first input adjoints and parameter-gradient support."""
-        return self._derivatives
-
-    @property
-    def canonical_transforms(self) -> TransformSupport:
-        """Declare compilation support for complete derivative factories."""
-        return self._transforms
-
-    @classmethod
-    def from_construction(
-        cls,
-        construction: _GeometryConstruction,
-        *,
-        device: torch.device | None = None,
-        validate_inputs: bool = False,
-    ) -> _GeometryToyModel:
-        """Rebuild the same typed pair-energy model for specialized state."""
-        if construction.version != 1:
-            raise ValueError("unsupported geometry construction")
-        del validate_inputs
-        model = cls()
-        return model if device is None else model.to(device=device)
-
-    def export_construction(self) -> _GeometryConstruction:
-        """Export the versioned construction needed by specialized execution."""
-        return _GeometryConstruction()
-
-    def validate_prepared_inputs(
-        self, inputs: Mapping[str, torch.Tensor], *, check_values: bool = False
-    ) -> None:
-        """Reject incomplete prepared COO mappings."""
-        del check_values
-        missing = self.spec.required_inputs - inputs.keys()
-        if missing:
-            raise ValueError(f"prepared geometry inputs are missing: {sorted(missing)}")
-
-    def forward(
-        self,
-        inputs: Mapping[str, torch.Tensor],
-        *,
-        halo: object | None = None,
-    ) -> Mapping[str, torch.Tensor]:
-        """Return a quadratic COO energy whose coordinate derivative is nonzero."""
-        if halo is not None:
-            raise ValueError("halo is unsupported")
-        energy = self.scale * inputs["edge_vectors"].square().sum() + self.offset
-        return {"energy": energy.reshape(1, 1)}
 
 
 class _TraceMutationGeometryToyModel(_GeometryToyModel):

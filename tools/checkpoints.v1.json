@@ -165,6 +165,18 @@
         "filename": "uma-m-1p1.pt"
       },
       "conversion": "uma"
+    },
+    {
+      "model": "aimnet2-nse-wB97M-member-0",
+      "family": "aimnet2",
+      "task": null,
+      "source": {
+        "url": "https://storage.googleapis.com/aimnetcentral/aimnet2v2/AIMNet2NSE/aimnet2nse_wb97m_0.pt",
+        "sha256": "b98b3449b2a3765de6a188edff9344a38cc72df75f9d9bf68f4b898a253c5864",
+        "filename": "aimnet2nse_wb97m_0.pt"
+      },
+      "conversion": "aimnet2",
+      "selection": "explicit"
     }
   ]
 }

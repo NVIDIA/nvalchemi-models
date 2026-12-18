@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -34,15 +35,29 @@ from nvalchemi_models.geometry import coo_geometry, matrix_geometry
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.specs import DirectOutput, ForcesFromEnergy, TensorSpec
 from tests._support.families import AIMNET2, FAMILY_CASES
+from tests._support.families.aimnet2 import make_optimized_aimnet2, require_optimized_aimnet2
 from tests._support.family_test_data import TWO_ATOM_PERIODIC
-from tests.integration.test_toolkit_examples import (
-    _TOY_MODEL_TYPES,
-    _to_toolkit,
-    _toy_data,
-    _toy_native,
-)
+from tests._support.prepared_execution import _ChargeEnergy
+from tests._support.toolkit import _TOY_MODEL_TYPES, _to_toolkit, _toy_data, _toy_native
 
 REQUEST = PotentialRequest(("energy", "forces", "stress"))
+COMPILE_CASES = (
+    pytest.param(False, id="eager"),
+    pytest.param(True, id="fullgraph", marks=pytest.mark.compile),
+)
+
+
+@pytest.fixture
+def d3_parameter_file(request: pytest.FixtureRequest):
+    path = os.environ.get("NVALCHEMI_TOOLKIT_D3_PARAMETERS")
+    if not path:
+        message = "set NVALCHEMI_TOOLKIT_D3_PARAMETERS to actual Toolkit D3 parameters"
+        if request.config.getoption("--require-cuda") and request.node.get_closest_marker("cuda"):
+            pytest.fail(message)
+        pytest.skip(message)
+    if not Path(path).is_file():
+        pytest.fail(f"NVALCHEMI_TOOLKIT_D3_PARAMETERS does not name a file: {path}")
+    return path
 
 
 class _ChargedNative(_TOY_MODEL_TYPES["sevennet"]):
@@ -90,13 +105,6 @@ class _DirectForceNative(_TOY_MODEL_TYPES["sevennet"]):
         return outputs
 
 
-class _ChargeEnergy(nn.Module):
-    def forward(self, batch, geometry, outputs):
-        del batch
-        distance = torch.linalg.vector_norm(geometry.positions[1] - geometry.positions[0])
-        return {"energy": (outputs["charges"][0] * outputs["charges"][1] / distance).reshape(1, 1)}
-
-
 class _FixedPair(nn.Module):
     fixed = True
 
@@ -133,7 +141,7 @@ def _loss(outputs):
     )
 
 
-@pytest.mark.parametrize("compiled", (False, True), ids=("eager", "fullgraph"))
+@pytest.mark.parametrize("compiled", COMPILE_CASES)
 def test_charge_response_hybrid_outputs_and_mixed_parameter_gradient(compiled):
     """Discriminate missing charge response and duplicated fixed derivatives."""
     native = _ChargedNative().eval()
@@ -167,12 +175,26 @@ def test_charge_response_hybrid_outputs_and_mixed_parameter_gradient(compiled):
     assert not native.training
 
 
-def test_specialized_rejection_live_optimizer_identity_and_staleness():
+@pytest.mark.parametrize("compiled", COMPILE_CASES)
+def test_specialized_inference_live_optimizer_identity_and_staleness(compiled):
     native = _toy_native().eval()
     specialized = prepare_execution(native, state="specialized")
-    with pytest.raises(ValueError, match="require live execution"):
+    with pytest.raises(ValueError, match="Toolkit wrappers require live execution"):
         SevenNetWrapper(native, execution=specialized)
-    with pytest.raises(ValueError, match="require live execution"):
+
+    specialized_calculation = CombinedCalculation(native, REQUEST, execution=specialized).eval()
+    batch = _batch(native)
+    runner = (
+        compile_calculation(specialized_calculation, batch, fullgraph=True)
+        if compiled
+        else specialized_calculation
+    )
+    specialized_outputs = runner(batch)
+    canonical_outputs = CombinedCalculation(native, REQUEST).eval()(_batch(native))
+    for name in REQUEST.outputs:
+        torch.testing.assert_close(specialized_outputs[name], canonical_outputs[name])
+
+    with pytest.raises(ValueError, match="Training requires live execution"):
         CombinedCalculation(native, REQUEST, execution=specialized, training=True)
     execution = prepare_execution(native, state="live")
     calculation = CombinedCalculation(native, REQUEST, execution=execution, training=True)
@@ -186,6 +208,21 @@ def test_specialized_rejection_live_optimizer_identity_and_staleness():
     assert not torch.equal(before, native.scale)
     native.train()
     with pytest.raises(RuntimeError, match="changed"):
+        wrapper(_toy_data())
+
+
+def test_complete_adapter_rejects_replaced_native_before_toolkit_adaptation(monkeypatch):
+    native = _toy_native().eval()
+    execution = prepare_execution(native, state="specialized")
+    calculation = CombinedCalculation(native, REQUEST, execution=execution)
+    wrapper = ToolkitCombinedWrapper(calculation)
+    calculation.native = _toy_native().eval()
+
+    def reject_adaptation(*args, **kwargs):
+        pytest.fail("Toolkit adaptation ran after the native module was replaced")
+
+    monkeypatch.setattr("examples.toolkit_wrappers.composition._toolkit_inputs", reject_adaptation)
+    with pytest.raises(ValueError, match="associated with this exact model"):
         wrapper(_toy_data())
 
 
@@ -325,6 +362,8 @@ def test_complete_calculation_admits_alternate_sources_and_contributions():
     request = PotentialRequest(("energy", "forces"))
     with pytest.raises(ValueError, match="ToolkitCombinedWrapper"):
         SevenNetWrapper(native)
+    with pytest.raises(ValueError, match="explicit complete ModelSpec"):
+        CombinedCalculation(native, request, terms=(_FixedPair(),))
     calculation = CombinedCalculation(native, request, training=True)
     batch = _batch(native)
     result = calculation(batch)
@@ -351,6 +390,7 @@ def test_final_derivative_validation_runs_when_children_are_energy_only():
     assert wrapper.model_config.active_outputs == {"energy"}
 
 
+@pytest.mark.compile
 def test_actual_ewald_cpu_fullgraph_retains_charge_cell_and_parameter_response(
     tmp_path, monkeypatch
 ):
@@ -413,7 +453,9 @@ def test_actual_ewald_cpu_fullgraph_retains_charge_cell_and_parameter_response(
     torch.testing.assert_close(gradient, expected, rtol=1e-4, atol=1e-5)
 
 
-def test_actual_ewald_and_d3_shared_cutoffs_match_separate_topologies(tmp_path, monkeypatch):
+def test_actual_ewald_and_d3_shared_cutoffs_match_separate_topologies(
+    tmp_path, monkeypatch, d3_parameter_file
+):
     """A longer D3 source must not add pairs to the Ewald real-space sum."""
     wp = pytest.importorskip("warp")
     pytest.importorskip("nvalchemiops")
@@ -422,9 +464,6 @@ def test_actual_ewald_and_d3_shared_cutoffs_match_separate_topologies(tmp_path, 
         generate_ewald_miller_indices,
     )
 
-    param_file = os.environ.get("NVALCHEMI_TOOLKIT_D3_PARAMETERS")
-    if not param_file:
-        pytest.skip("set NVALCHEMI_TOOLKIT_D3_PARAMETERS to actual Toolkit D3 parameters")
     monkeypatch.setattr(wp.config, "kernel_cache_dir", str(tmp_path / "warp"))
     native = _ChargedNative().eval()
     batch = prepare_physics_inputs(_batch(native))
@@ -452,7 +491,13 @@ def test_actual_ewald_and_d3_shared_cutoffs_match_separate_topologies(tmp_path, 
     ewald = EwaldContribution(torch.tensor([0.4]), miller, cutoff=3.0, max_atoms_per_system=2)
     d3 = D3Contribution(
         DFTD3ModelWrapper(
-            a1=0.4, a2=4.5, s8=1.0, k1=0.5, cutoff=5.0, auto_download=False, param_file=param_file
+            a1=0.4,
+            a2=4.5,
+            s8=1.0,
+            k1=0.5,
+            cutoff=5.0,
+            auto_download=False,
+            param_file=d3_parameter_file,
         )
     )
     inputs, geometry = coo_geometry(batch, forces=True, stress=True)
@@ -518,20 +563,18 @@ def test_physics_oracle_batch_preserves_atom_field_levels(case):
 
 
 @pytest.mark.cuda
+@pytest.mark.compile
 @pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
-def test_actual_d3_all_families_compiled_training(case):
+def test_actual_d3_all_families_compiled_training(case, d3_parameter_file):
     """Qualify actual Toolkit/Ops D3 on COO and matrix native adaptations."""
     from nvalchemi.models.dftd3 import DFTD3ModelWrapper
 
-    param_file = os.environ.get("NVALCHEMI_TOOLKIT_D3_PARAMETERS")
-    if not param_file:
-        pytest.fail("set NVALCHEMI_TOOLKIT_D3_PARAMETERS to actual Toolkit D3 parameters")
     torch.manual_seed(31)
     device = torch.device("cuda")
     native = case.make_model(device, validate_inputs=False).eval()
     tensors = case.encode(TWO_ATOM_PERIODIC, device, "lattice_shifts")
     d3 = DFTD3ModelWrapper(
-        a1=0.4, a2=4.5, s8=1.0, cutoff=3.0, auto_download=False, param_file=param_file
+        a1=0.4, a2=4.5, s8=1.0, cutoff=3.0, auto_download=False, param_file=d3_parameter_file
     ).to(device)
     calculation = CombinedCalculation(native, REQUEST, terms=(D3Contribution(d3),), training=True)
     batch = prepare_physics_inputs(tensors)
@@ -565,7 +608,8 @@ def test_actual_d3_all_families_compiled_training(case):
 
 
 @pytest.mark.cuda
-def test_actual_aimnet_coulomb_d3_charge_response_and_fullgraph_training():
+@pytest.mark.compile
+def test_actual_aimnet_coulomb_d3_charge_response_and_fullgraph_training(d3_parameter_file):
     """Keep actual AIM short-range subtraction and full Ewald geometry/charge paths."""
     from nvalchemi.models.dftd3 import DFTD3ModelWrapper
     from nvalchemi.models.ewald import EwaldModelWrapper
@@ -580,11 +624,8 @@ def test_actual_aimnet_coulomb_d3_charge_response_and_fullgraph_training():
     params = estimate_ewald_parameters(tensors["positions"], tensors["cell"], accuracy=1e-5)
     miller = generate_ewald_miller_indices(tensors["cell"], params.reciprocal_space_cutoff)
     term = EwaldContribution(params.alpha, miller, cutoff=3.0, max_atoms_per_system=2)
-    param_file = os.environ.get("NVALCHEMI_TOOLKIT_D3_PARAMETERS")
-    if not param_file:
-        pytest.fail("set NVALCHEMI_TOOLKIT_D3_PARAMETERS to actual Toolkit D3 parameters")
     d3 = DFTD3ModelWrapper(
-        a1=0.4, a2=4.5, s8=1.0, cutoff=3.0, auto_download=False, param_file=param_file
+        a1=0.4, a2=4.5, s8=1.0, cutoff=3.0, auto_download=False, param_file=d3_parameter_file
     ).to("cuda")
     calculation = CombinedCalculation(
         native, REQUEST, terms=(term, D3Contribution(d3)), training=True
@@ -624,6 +665,185 @@ def test_actual_aimnet_coulomb_d3_charge_response_and_fullgraph_training():
             assert (observed is None) == (expected is None)
             if observed is not None:
                 torch.testing.assert_close(observed, expected, rtol=2e-3, atol=2e-4)
+
+
+@pytest.mark.min_capability(8, 0)
+@pytest.mark.cuda
+@pytest.mark.compile
+def test_actual_aimnet2_optimized_specialized_ewald_composition():
+    """Exercise optimized NSE/Ewald replay and call-context validation."""
+    from nvalchemiops.torch.interactions.electrostatics.k_vectors import (
+        generate_ewald_miller_indices,
+    )
+    from nvalchemiops.torch.interactions.electrostatics.parameters import (
+        estimate_ewald_parameters,
+    )
+
+    torch.manual_seed(83)
+    device = torch.device("cuda")
+    require_optimized_aimnet2(device, variant="aimnet2-nse")
+    native = make_optimized_aimnet2(device, variant="aimnet2-nse")
+    execution = prepare_execution(native, mode="optimized")
+    assert execution.report.selected_implementations == ("cute", "cute")
+    tensors = AIMNET2.encode(TWO_ATOM_PERIODIC, device, "lattice_shifts")
+    tensors["charge"] = torch.tensor([0.2], device=device, requires_grad=True)
+    tensors["spin"] = torch.tensor([1.0], device=device)
+    batch = prepare_physics_inputs(tensors)
+    parameters = estimate_ewald_parameters(tensors["positions"], tensors["cell"], accuracy=1e-5)
+    miller = generate_ewald_miller_indices(tensors["cell"], parameters.reciprocal_space_cutoff)
+    ewald = EwaldContribution(parameters.alpha, miller, cutoff=3.0, max_atoms_per_system=2)
+    canonical = CombinedCalculation(native, REQUEST, terms=(ewald,)).eval()
+    optimized = CombinedCalculation(native, REQUEST, terms=(ewald,), execution=execution).eval()
+    runner = compile_calculation(optimized, batch, fullgraph=True)
+
+    # Compile and warm the replay before checking that current call context is
+    # still validated, then confirm a rejected call does not poison reuse.
+    with torch.no_grad():
+        warmed = runner(batch)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        with pytest.raises(RuntimeError, match="autocast"):
+            runner(batch)
+    with torch.no_grad():
+        replayed = runner(batch)
+    expected = canonical(batch)
+    for name in REQUEST.outputs:
+        torch.testing.assert_close(replayed[name], warmed[name], rtol=5e-4, atol=5e-5)
+        torch.testing.assert_close(replayed[name], expected[name], rtol=5e-4, atol=5e-5)
+
+    inputs, geometry = matrix_geometry(tensors)
+    raw = execution(inputs)
+    ewald_energy = ewald(batch, geometry, raw)["energy"].sum()
+    (sensitivity,) = torch.autograd.grad(ewald_energy, tensors["charge"])
+    assert torch.isfinite(sensitivity).all()
+    assert sensitivity.abs().max() > 0
+
+
+@pytest.mark.min_capability(8, 0)
+@pytest.mark.cuda
+@pytest.mark.parametrize("compiled", COMPILE_CASES)
+def test_actual_aimnet2_optimized_specialized_composition(compiled, d3_parameter_file):
+    """Compare optimized and canonical AIMNet2-NSE in Toolkit physics composition."""
+    from nvalchemi.models.dftd3 import DFTD3ModelWrapper
+    from nvalchemi.models.ewald import EwaldModelWrapper
+    from nvalchemiops.torch.interactions.electrostatics.k_vectors import (
+        generate_ewald_miller_indices,
+    )
+    from nvalchemiops.torch.interactions.electrostatics.parameters import (
+        estimate_ewald_parameters,
+    )
+
+    torch.manual_seed(83)
+    device = torch.device("cuda")
+    require_optimized_aimnet2(device, variant="aimnet2-nse")
+    native = make_optimized_aimnet2(device, variant="aimnet2-nse")
+    execution = prepare_execution(native, mode="optimized")
+    assert execution.report.selected_implementations == ("cute", "cute")
+    tensors = AIMNET2.encode(TWO_ATOM_PERIODIC, device, "lattice_shifts")
+    tensors["charge"] = torch.tensor([0.2], device=device, requires_grad=True)
+    tensors["spin"] = torch.tensor([1.0], device=device)
+    batch = prepare_physics_inputs(tensors)
+    ewald_parameters = estimate_ewald_parameters(
+        tensors["positions"], tensors["cell"], accuracy=1e-5
+    )
+    miller = generate_ewald_miller_indices(
+        tensors["cell"], ewald_parameters.reciprocal_space_cutoff
+    )
+
+    def terms():
+        ewald = EwaldContribution(
+            ewald_parameters.alpha, miller, cutoff=3.0, max_atoms_per_system=2
+        )
+        d3 = DFTD3ModelWrapper(
+            a1=0.4,
+            a2=4.5,
+            s8=1.0,
+            cutoff=3.0,
+            auto_download=False,
+            param_file=d3_parameter_file,
+        ).to(device)
+        return ewald, D3Contribution(d3)
+
+    canonical_terms = terms()
+    optimized_terms = terms()
+    canonical = CombinedCalculation(native, REQUEST, terms=canonical_terms).eval()
+    optimized = CombinedCalculation(
+        native, REQUEST, terms=optimized_terms, execution=execution
+    ).eval()
+    runner = compile_calculation(optimized, batch, fullgraph=True) if compiled else optimized
+    ewald_oracle = EwaldModelWrapper(cutoff=3.0, accuracy=1e-5, hybrid_forces=False).to(device)
+    ewald_oracle.model_config.active_outputs = {"energy"}
+    d3_oracle = DFTD3ModelWrapper(
+        a1=0.4,
+        a2=4.5,
+        s8=1.0,
+        cutoff=3.0,
+        auto_download=False,
+        param_file=d3_parameter_file,
+    ).to(device)
+    d3_oracle.model_config.active_outputs = {"energy", "forces", "stress"}
+
+    def independent_oracle(route, source, physics_batch, fixed):
+        inputs, geometry = matrix_geometry(source, forces=True, stress=True)
+        raw = native(inputs) if route is None else route(inputs)
+        toolkit_batch = _physics_toolkit_batch(AIMNET2, source, physics_batch)
+        toolkit_batch.positions = geometry.positions
+        toolkit_batch.cell = geometry.cell
+        object.__setattr__(toolkit_batch, "charges", raw["charges"])
+        coulomb = ewald_oracle(toolkit_batch)["energy"]
+        expected = resolve_outputs(
+            {**raw, "energy": raw["energy"] + coulomb},
+            geometry,
+            REQUEST,
+            spec=native.spec,
+            create_graph=False,
+        )
+        return {name: expected[name] + fixed[name].to(expected[name]) for name in REQUEST.outputs}
+
+    for displacement in (0.0, 0.15):
+        source = {key: value for key, value in tensors.items()}
+        source["positions"] = tensors["positions"].clone()
+        source["positions"][1, 0] += displacement
+        source["charge"] = tensors["charge"].detach().clone().requires_grad_()
+        physics_batch = prepare_physics_inputs(source)
+        canonical_result = canonical(physics_batch)
+        # Replay the captured first derivatives as inference. AOT would
+        # otherwise differentiate through the first-adjoint kernels.
+        with torch.no_grad():
+            selected_result = runner(physics_batch)
+        inputs, geometry = matrix_geometry(source, forces=True, stress=True)
+        raw_for_d3 = execution(inputs)
+        toolkit_batch = _physics_toolkit_batch(AIMNET2, source, physics_batch)
+        toolkit_batch.positions = geometry.positions
+        toolkit_batch.cell = geometry.cell
+        object.__setattr__(toolkit_batch, "charges", raw_for_d3["charges"])
+        fixed = d3_oracle(toolkit_batch)
+        canonical_oracle = independent_oracle(None, source, physics_batch, fixed)
+        optimized_oracle = independent_oracle(execution, source, physics_batch, fixed)
+        for name in REQUEST.outputs:
+            torch.testing.assert_close(
+                canonical_result[name], canonical_oracle[name], rtol=5e-4, atol=5e-5
+            )
+            torch.testing.assert_close(
+                selected_result[name], optimized_oracle[name], rtol=5e-4, atol=5e-5
+            )
+            torch.testing.assert_close(
+                selected_result[name], canonical_result[name], rtol=5e-4, atol=5e-5
+            )
+
+    # Ewald's energy must differentiate through predicted charges back to the
+    # public total-charge conditioning for both numerical routes.
+    sensitivities = []
+    for route, ewald in ((None, canonical_terms[0]), (execution, optimized_terms[0])):
+        charge = tensors["charge"].detach().clone().requires_grad_()
+        source = {**tensors, "charge": charge}
+        inputs, geometry = matrix_geometry(source)
+        raw = native(inputs) if route is None else route(inputs)
+        ewald_energy = ewald(prepare_physics_inputs(source), geometry, raw)["energy"].sum()
+        (sensitivity,) = torch.autograd.grad(ewald_energy, charge)
+        assert torch.isfinite(sensitivity).all()
+        assert sensitivity.abs().max() > 0
+        sensitivities.append(sensitivity)
+    torch.testing.assert_close(sensitivities[1], sensitivities[0], rtol=5e-4, atol=5e-5)
 
 
 def test_pipeline_energy_training_intent_is_independent_of_create_graph_and_mode():

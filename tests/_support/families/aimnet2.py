@@ -6,12 +6,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
+import pytest
 import torch
 
+from nvalchemi_models.derivatives import resolve_outputs
 from nvalchemi_models.geometry import matrix_geometry
 from nvalchemi_models.models.aimnet2 import AIMNet2Config, AIMNet2Model
+from nvalchemi_models.models.aimnet2._cute import _dispatch
+from nvalchemi_models.models.aimnet2._cute._dispatch import InferenceRoute
+from nvalchemi_models.potentials import PotentialRequest
 
 from ..family import (
     FamilyCapabilities,
@@ -43,6 +48,58 @@ def _config() -> AIMNet2Config:
 def _make_model(device: torch.device, validate_inputs: bool) -> AIMNet2Model:
     """Construct AIMNet2 on the requested device with the supplied validation policy."""
     return AIMNet2Model(_config(), device=device, validate_inputs=validate_inputs)
+
+
+def make_optimized_aimnet2(
+    device: torch.device,
+    *,
+    variant: Literal["aimnet2", "aimnet2-nse"] = "aimnet2-nse",
+    atomic_numbers: tuple[int, ...] = (1, 6, 8),
+    validate_inputs: bool = False,
+) -> AIMNet2Model:
+    """Construct an eval model sized like the released AIMNet2 checkpoints."""
+    config = AIMNet2Config(variant=variant, atomic_numbers=atomic_numbers)
+    return AIMNet2Model(config, device=device, validate_inputs=validate_inputs).eval()
+
+
+def require_optimized_aimnet2(
+    device: torch.device,
+    *,
+    variant: Literal["aimnet2", "aimnet2-nse"],
+    device_name: str | None = None,
+) -> InferenceRoute:
+    """Skip only unsupported CUDA hardware and require the route on supported hardware."""
+    properties = torch.cuda.get_device_properties(device)
+    capability = (properties.major, properties.minor)
+    supported = {(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0)}
+    if capability not in supported:
+        pytest.skip(f"AIMNet2 CuTe does not support CUDA capability {capability}")
+    if (
+        properties.name.casefold() == "nvidia h100 80gb hbm3"
+        and properties.multi_processor_count != 132
+    ):
+        pytest.skip("AIMNet2's H100 80GB HBM3 CuTe route requires 132 SMs")
+
+    name = properties.name if device_name is None else device_name
+    route = _dispatch.select_route(
+        name,
+        capability,
+        1 if variant == "aimnet2" else 2,
+        multiprocessor_count=properties.multi_processor_count,
+    )
+    assert route is not None, f"missing expected {variant} CuTe route for {name} {capability}"
+    return route
+
+
+def canonical_aimnet2_outputs(
+    model: AIMNet2Model, batch: Mapping[str, torch.Tensor], request: PotentialRequest
+) -> dict[str, torch.Tensor]:
+    """Evaluate canonical eager derivatives independently of predictor routing."""
+    inputs, geometry = matrix_geometry(
+        batch, forces=request.requires("forces"), stress=request.requires("stress")
+    )
+    outputs = resolve_outputs(model(inputs), geometry, request, spec=model.spec, create_graph=False)
+    return {name: value.detach() for name, value in outputs.items()}
 
 
 def _encode(

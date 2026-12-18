@@ -32,6 +32,7 @@ from nvalchemi_models.execution import (
     _optimized_rng_devices,
     _prepared_executions,
     _state_signature,
+    _validate_external_composition,
     _validate_prepared_operations,
     _validate_request_report,
 )
@@ -494,14 +495,7 @@ def _validate_prepared_associations(calculation: nn.Module) -> tuple[Any, ...]:
     prepared = _prepared_executions(calculation)
     _validate_prepared_operations(prepared)
     for execution in prepared:
-        if (
-            execution._report.mode == "optimized"
-            and execution._report.numerical_policy == "unbound"
-        ):
-            raise ValueError(
-                "unbound optimized execution does not support external composition; "
-                "use make_predictor to bind and run it"
-            )
+        _validate_external_composition(execution)
         execution._validate_current_state()
         canonical = execution._canonical_model
         if id(canonical) not in registered:

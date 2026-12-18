@@ -57,12 +57,11 @@ assert outputs["forces"].shape == (3, 3)
 ```
 
 `create_graph=True` permits a force or stress loss on supported routes. It does
-not enable training mode or unfreeze parameters. A supplied prepared execution
-must be live and belong to the same native model; mismatched association is rejected.
-Use `prepare_execution(native, state="live")` explicitly. Specialized executions
-remain supported by Models runners. Set `training=True` on a standalone wrapper
-to require parameter gradients even for energy-only training; this retains
-derivative graphs without changing layer modes or parameter trainability.
+not enable training mode or unfreeze parameters. A standalone family wrapper
+accepts a live execution of the same native model. Use
+`prepare_execution(native, state="live")` explicitly. Set `training=True` on a
+standalone wrapper to retain the parameter-derivative graph even for energy-only
+training.
 
 ## Supply geometry and conditioning
 
@@ -115,7 +114,8 @@ express energy-only training intent.
 resolution. It rejects inference mode when energy-derived outputs or explicit
 training need autograd. A training pipeline still requires gradients enabled
 around the complete pipeline, since individual wrappers do not own its other
-operations.
+operations. For inference, pass a directly callable specialized execution as
+`execution` and use the same native model when constructing `CombinedCalculation`.
 
 This is a continuation of the MACE example above. Every system needs a valid,
 positive-volume cell for pipeline stress at the targeted Toolkit revision,
@@ -299,7 +299,9 @@ AIMNet2's native energy retains its short-range Coulomb subtraction. Add full
 Coulomb once using `EwaldContribution`; its public Ops energy path keeps both
 predicted-charge response and mixed parameter/geometry derivatives. Fixed D3
 remains a direct contribution. The periodic example below reuses the water
-positions, device, and D3 module, with an explicit periodic cell:
+positions, device, and D3 module, with an explicit periodic cell. It loads the
+[converted AIMNet2 checkpoint](../../docs/converting_models.md#convert-aimnet2-and-aimnet2-nse).
+Use `checkpoints/aimnet2-nse-wB97M-member-0.safetensors` to run the NSE variant.
 
 ```python
 from nvalchemi_models.models.aimnet2 import AIMNet2Model
@@ -307,7 +309,9 @@ from nvalchemiops.torch.interactions.electrostatics.parameters import estimate_e
 from nvalchemiops.torch.interactions.electrostatics.k_vectors import generate_ewald_miller_indices
 from examples.toolkit_wrappers import EwaldContribution
 
-aim = AIMNet2Model.from_checkpoint("aimnet2.safetensors", device=device).eval()
+aim = AIMNet2Model.from_checkpoint(
+    "checkpoints/aimnet2-wB97M-member-0.safetensors", device=device
+).eval()
 aim_batch = {
     "atomic_numbers": data.atomic_numbers.to(torch.int32),
     "positions": data.positions,
@@ -335,6 +339,24 @@ aim_compiled = compile_calculation(aim_calculation, aim_batch, fullgraph=True)
 aim_outputs = aim_compiled(aim_batch)
 ```
 
+For optimized inference, pass a prepared execution to `CombinedCalculation`
+with `training=False`. Capture enables gradients for force and stress.
+Replay the compiled inference under `torch.no_grad()` to evaluate the captured
+first derivatives.
+
+```python
+aim_optimized = CombinedCalculation(
+    aim,
+    request,
+    execution=prepare_execution(aim, mode="optimized"),
+    terms=(coulomb, D3Contribution(d3)),
+    training=False,
+).eval()
+aim_optimized_compiled = compile_calculation(aim_optimized, aim_batch, fullgraph=True)
+with torch.no_grad():
+    aim_optimized_outputs = aim_optimized_compiled(aim_batch)
+```
+
 Ewald alpha and integer Miller topology are registered setup buffers. Cartesian
 reciprocal vectors are generated from the live cell inside each forward, so
 stress retains their cell response. The retained Miller topology must cover the
@@ -348,7 +370,6 @@ float64. Casts retain the native gradients; final forces and stress are float32.
 Integration checks live in
 [the wrapper tests](../../tests/integration/test_toolkit_examples.py) and
 [the composition tests](../../tests/integration/test_toolkit_composition.py).
-The actual Ops Ewald CPU test checks eager and fullgraph energy, forces, stress
-and mixed parameter gradients. The all-model D3 and AIMNet2 Coulomb/D3 integration
-checks require CUDA and a D3 parameter file supplied through
-`NVALCHEMI_TOOLKIT_D3_PARAMETERS`. Those CUDA checks remain pending.
+The Ops Ewald CPU test checks eager and fullgraph energy, forces, stress and mixed
+parameter gradients. For local optimized Ewald and D3 checks, follow the
+[release guide](../../docs/release_operations.md#qualify-composition-with-toolkit-physics).

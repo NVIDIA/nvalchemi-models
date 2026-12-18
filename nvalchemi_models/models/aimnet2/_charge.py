@@ -60,20 +60,24 @@ def nse(
     """
     num_graphs = targets.shape[0]
     accumulation_dtype = torch.float64 if unconstrained.dtype == torch.float64 else torch.float32
-    flexibility_squared = flexibility.square()
+    values = unconstrained.to(accumulation_dtype)
+    flexibility_squared = flexibility.square().to(accumulation_dtype)
     # Keep reductions separate to avoid a compiled buffer-reuse error with the
     # packed cat/chunk formulation.
-    unconstrained_sum = scatter_sum(
-        unconstrained.to(accumulation_dtype), molecule_index, num_graphs
-    )
-    flexibility_sum = scatter_sum(
-        flexibility_squared.to(accumulation_dtype), molecule_index, num_graphs
-    )
-    graph_flexibility = torch.index_select(flexibility_sum, 0, molecule_index)
-    weights = flexibility_squared.to(accumulation_dtype) / (graph_flexibility + epsilon)
-    residual = targets.to(accumulation_dtype) - unconstrained_sum
-    graph_residual = torch.index_select(residual, 0, molecule_index)
-    return (unconstrained.to(accumulation_dtype) + weights * graph_residual).to(unconstrained.dtype)
+    target_values = targets.to(accumulation_dtype)
+    if num_graphs == 1 and accumulation_dtype == torch.float32:
+        # All atoms belong to graph zero. Broadcast its totals so both the
+        # forward and the backward reduce along the atom axis. Gathering a
+        # repeated graph index would scatter-add every gradient into one row.
+        graph_residual = target_values - values.sum(dim=0, keepdim=True)
+        graph_flexibility = flexibility_squared.sum(dim=0, keepdim=True)
+    else:
+        unconstrained_sum = scatter_sum(values, molecule_index, num_graphs)
+        flexibility_sum = scatter_sum(flexibility_squared, molecule_index, num_graphs)
+        graph_flexibility = torch.index_select(flexibility_sum, 0, molecule_index)
+        graph_residual = torch.index_select(target_values - unconstrained_sum, 0, molecule_index)
+    weights = flexibility_squared / (graph_flexibility + epsilon)
+    return (values + weights * graph_residual).to(unconstrained.dtype)
 
 
 class NSE(nn.Module):

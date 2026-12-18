@@ -17,10 +17,11 @@ live = prepare_execution(model, mode="canonical", state="live")
 specialized = prepare_execution(model, mode="canonical", state="specialized")
 ```
 
-Canonical execution is the default. Optimized execution is opt-in and requires
-specialized state and a supported model and GPU. Preparation takes no example
-input mapping. Pass a representative raw batch to `make_predictor` to bind an
-optimized execution.
+Canonical execution is the default. For a model with an optimized route, use
+`prepare_execution(model.eval(), mode="optimized", state="specialized")`. See the
+[family guide](model_families.md) for model and device requirements. Preparation
+takes no example batch. Pass the execution to `make_predictor` to prepare inputs
+and resolve the requested outputs.
 
 ## Prepare a UMA calculation
 
@@ -180,20 +181,28 @@ Use the public validator when adapting Models to another calculation:
 validate_execution(model, request, execution=live, training=False)
 ```
 
-It checks exact model association, prepared-state freshness, declared outputs
-and the requested derivative support. `training=True` requests parameter-gradient
-capabilities independently of module mode and `create_graph`. It does not change
-modes, freeze parameters, rebuild state or expose internal builders.
+It checks the exact model association, state, outputs and derivative support.
+Pass `require_direct_callable=True` before invoking a prepared execution
+directly. Use `make_predictor` to bind and run an optimized preparation that
+requires binding. `training=True` requests parameter-gradient capabilities
+independently of module mode and `create_graph`. It does not change modes,
+freeze parameters, rebuild state or expose internal builders.
 
-Toolkit wrappers accept the canonical model or its live execution. A specialized
-snapshot has different parameter ownership and is rejected by those wrappers.
-It remains supported by Models runners.
+Standalone Toolkit family wrappers accept the canonical model or its live
+execution. The tensor-only `CombinedCalculation` also accepts a directly
+callable specialized execution for inference. See the
+[optimized AIMNet2 example](../examples/toolkit_wrappers/README.md#aimnet2-with-differentiable-coulomb-and-fixed-d3)
+and
+[compiled calculations](compiled_calculations.md#keep-capture-and-replay-contexts-distinct)
+for the gradient contexts used during capture and inference replay.
 
 ## Read the execution report
 
 The supported callable interface is `(inputs, *, halo=None)`, read-only `spec`,
 and a report with `state`, `derivatives` and `transforms`. Concrete callable and
 report classes, operation builders and detailed selection records are private.
+Preparation describes the selected implementation. The execution can choose
+fallback kernels for a particular input shape.
 
 Preparation cannot make an unavailable device, backend or derivative route
 supported. Shared runners validate their requests. For a caller-owned compiled

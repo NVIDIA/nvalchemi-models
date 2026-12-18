@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from ._outcomes import (
     is_cuda_oom,
     skipped_after_oom_result,
 )
+from ._protocol import AIMNET2_COMPARISON_VARIANTS, AIMNET2_SAME_SIZE_PARITY_ATOMS
 from ._validation import compare_outputs
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +37,7 @@ def run_child_batch(
     *,
     expected: Mapping[str, Any] | None = None,
     tolerances: Mapping[str, Any] | None = None,
+    same_size_reference: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Execute a batch of point requests in one subprocess and decode outcomes.
 
@@ -48,6 +51,8 @@ def run_child_batch(
         Reference outputs used to validate the first child point.
     tolerances : collections.abc.Mapping[str, Any] or None, optional
         Per-output parity limits for reference validation.
+    same_size_reference : collections.abc.Mapping[str, Any] or None, optional
+        Canonical AIMNet2 E/F/S or its unavailability at 1125 atoms.
 
     Returns
     -------
@@ -57,23 +62,21 @@ def run_child_batch(
     """
     if not requests:
         return []
-    payload = json.dumps(
-        {"requests": requests, "expected": expected, "tolerances": tolerances},
-        separators=(",", ":"),
-    )
+    message = {"requests": requests, "expected": expected, "tolerances": tolerances}
     # The child command uses a fixed module argv and never invokes a shell.
-    completed = run_with_bounded_stderr(
-        [
-            str(python),
-            "-m",
-            "tools.capacity.run",
-            "--_child",
-            payload,
-            "--output",
-            "/dev/null",
-        ],
-        cwd=ROOT,
-    )
+    command = [str(python.absolute()), "-m", "tools.capacity.run", "--_child"]
+    output = ["--output", "/dev/null"]
+    if same_size_reference is None:
+        completed = run_with_bounded_stderr(
+            [*command, json.dumps(message, separators=(",", ":")), *output], cwd=ROOT
+        )
+    else:
+        # Two sets of E/F/S arrays can exceed the per-argument command length limit.
+        message["same_size_reference"] = same_size_reference
+        with tempfile.TemporaryDirectory(prefix="capacity-") as directory:
+            path = Path(directory) / "request.json"
+            path.write_text(json.dumps(message, separators=(",", ":")), encoding="utf-8")
+            completed = run_with_bounded_stderr([*command, f"@{path}", *output], cwd=ROOT)
     if completed.returncode:
         reason = f"capacity child exited with code {completed.returncode}"
         stderr = completed.stderr.strip()
@@ -116,10 +119,18 @@ def child_main(payload: str) -> int:
     A malformed payload raises ``ValueError`` before execution starts.
     """
     value = json.loads(payload)
-    if not isinstance(value, dict) or set(value) != {"requests", "expected", "tolerances"}:
+    required = {"requests", "expected", "tolerances"}
+    if (
+        not isinstance(value, dict)
+        or not required <= value.keys()
+        or value.keys() - required - {"same_size_reference"}
+    ):
         raise ValueError("invalid capacity child request")
     requests = value["requests"]
     expected, tolerances = value["expected"], value["tolerances"]
+    same_size_reference = value.get("same_size_reference")
+    if same_size_reference is not None and not isinstance(same_size_reference, dict):
+        raise ValueError("invalid canonical AIMNet2 reference")
     if (
         not isinstance(requests, list)
         or not requests
@@ -127,6 +138,7 @@ def child_main(payload: str) -> int:
     ):
         raise ValueError("capacity child requires non-empty request objects")
     first = requests[0]
+    aimnet2_comparison = first.get("variant") in AIMNET2_COMPARISON_VARIANTS
     session_invariants = (
         "family",
         "implementation",
@@ -161,12 +173,38 @@ def child_main(payload: str) -> int:
                 progress(
                     f"{request_label(request)}: point {index + 1}/{len(requests)} ({reference})"
                 )
-                outcome = session.run_point(
-                    request, {"kind": "reference"} if index == 0 else {"kind": "accepted"}
-                )
+                validation = {"kind": "reference"} if index == 0 else {"kind": "accepted"}
+                if index == 0 and expected is not None and aimnet2_comparison:
+                    validation.update(kind="candidate", expected=expected, tolerances=tolerances)
+                if aimnet2_comparison and request["atom_count"] == AIMNET2_SAME_SIZE_PARITY_ATOMS:
+                    if request["variant"] == "aimnet2-canonical":
+                        validation = {"kind": "canonical_reference"}
+                    else:
+                        reference = same_size_reference or {}
+                        outputs = reference.get("outputs")
+                        if reference.get("status") != "PASS" or not isinstance(outputs, dict):
+                            reason = reference.get("reason") or "missing canonical 1125-atom E/F/S"
+                            outcome = failure_result(reason, status="UNAVAILABLE")
+                            outcome["validation"] = {
+                                "status": "UNAVAILABLE",
+                                "reference_status": reference.get("status", "MISSING"),
+                            }
+                            outcomes.append(outcome)
+                            continue
+                        validation = {
+                            "kind": "cross_route_parity",
+                            "expected": outputs,
+                            "tolerances": tolerances,
+                        }
+                outcome = session.run_point(request, validation)
                 if not isinstance(outcome, dict) or outcome.get("status") not in _OUTCOME_STATUSES:
                     outcome = failure_result("capacity adapter returned an invalid outcome")
-                if index == 0 and expected is not None and outcome.get("status") == "PASS":
+                if (
+                    index == 0
+                    and expected is not None
+                    and outcome.get("status") == "PASS"
+                    and "validation" not in outcome
+                ):
                     try:
                         outcome["validation"] = {
                             "status": "PASS",
@@ -187,10 +225,10 @@ def child_main(payload: str) -> int:
                         )
                 outcomes.append(outcome)
                 last_attempted = outcome
-                if index == 0 and outcome.get("status") != "PASS":
-                    break
-                if outcome.get("status") == "OOM":
+                if outcome.get("status") == "OOM" and (index > 0 or aimnet2_comparison):
                     outcomes.extend(skipped_after_oom_result() for _ in requests[index + 1 :])
+                    break
+                if index == 0 and outcome.get("status") != "PASS":
                     break
         except Exception as error:
             if is_cuda_oom(error):
@@ -202,15 +240,14 @@ def child_main(payload: str) -> int:
                 outcome = failure_result(str(error))
             outcomes.append(outcome)
             last_attempted = outcome
-            if point_index > 0:
-                if outcome["status"] == "OOM":
-                    outcomes.extend(skipped_after_oom_result() for _ in requests[point_index + 1 :])
-                else:
-                    reason = (
-                        f"aborted after point {point_index + 1} failed: "
-                        f"{outcome.get('reason') or outcome.get('error')}"
-                    )
-                    outcomes.extend(failure_result(reason) for _ in requests[point_index + 1 :])
+            if outcome["status"] == "OOM" and (point_index > 0 or aimnet2_comparison):
+                outcomes.extend(skipped_after_oom_result() for _ in requests[point_index + 1 :])
+            elif point_index > 0:
+                reason = (
+                    f"aborted after point {point_index + 1} failed: "
+                    f"{outcome.get('reason') or outcome.get('error')}"
+                )
+                outcomes.extend(failure_result(reason) for _ in requests[point_index + 1 :])
         finally:
             if session is not None:
                 try:

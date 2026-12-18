@@ -1456,6 +1456,15 @@ def _validate_prepared_operations(executions: tuple[Any, ...]) -> None:
                     )
 
 
+def _validate_external_composition(execution: _PreparedExecution) -> None:
+    """Reject an optimized execution that still requires predictor binding."""
+    if execution._report.mode == "optimized" and execution._report.numerical_policy == "unbound":
+        raise ValueError(
+            "unbound optimized execution does not support external composition; "
+            "use make_predictor to bind and run it"
+        )
+
+
 def _specialized_execution_for_compilation(value: object) -> object:
     """Make a shallow specialized binding associated with its registered snapshot.
 
@@ -1964,6 +1973,7 @@ def validate_execution(
     *,
     execution: _PreparedExecution | None = None,
     training: bool = False,
+    require_direct_callable: bool = False,
 ) -> None:
     """Validate a request against a model or its prepared execution.
 
@@ -1978,10 +1988,13 @@ def validate_execution(
     request : PotentialRequest
         Requested direct or energy-derived outputs.
     execution : prepared execution or None, optional
-        Selected execution associated with this exact model. ``None`` checks
-        the model's canonical declarations directly.
+        Prepared execution associated with this exact model.
+        ``None`` checks the model's canonical declarations directly.
     training : bool, default=False
         Whether the request must retain parameter-gradient graphs.
+    require_direct_callable : bool, default=False
+        Whether the caller will invoke the prepared execution directly. Use
+        ``make_predictor`` to run a preparation that requires binding.
 
     Returns
     -------
@@ -1993,7 +2006,8 @@ def validate_execution(
     TypeError
         If arguments or required model declarations have invalid types.
     ValueError
-        If model association or requested capabilities are unsupported.
+        If the model association or requested capabilities are unsupported, or
+        direct invocation was required for a preparation that needs binding.
     RuntimeError
         If the prepared execution's guarded state has changed.
     """
@@ -2003,6 +2017,8 @@ def validate_execution(
         raise TypeError("request must be a PotentialRequest")
     if type(training) is not bool:
         raise TypeError("training must be boolean")
+    if type(require_direct_callable) is not bool:
+        raise TypeError("require_direct_callable must be boolean")
     if execution is None:
         _, _, report, _ = _execution_parts(model)
         spec = model.spec
@@ -2011,6 +2027,8 @@ def validate_execution(
             raise TypeError("execution must be a prepared execution")
         if execution._canonical_model is not model:
             raise ValueError("execution is not associated with this exact model")
+        if require_direct_callable:
+            _validate_external_composition(execution)
         execution._validate_current_state()
         report = execution._report
         spec = execution.spec

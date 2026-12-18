@@ -16,7 +16,7 @@ import torch
 import tools.e2e as e2e
 from nvalchemi_models.potentials import PotentialRequest
 from tools import _e2e as native_e2e
-from tools._checkpoints import CheckpointSpec
+from tools._checkpoints import CheckpointSpec, load_manifest, select_models
 from tools._qualification_policy import (
     qualification_tolerances,
 )
@@ -42,6 +42,16 @@ def test_e2e_command_help_lists_models_option() -> None:
 
     assert result.returncode == 0, result.stderr
     assert "--models" in result.stdout
+
+
+def test_e2e_default_selection_excludes_explicit_nse() -> None:
+    selected = select_models(e2e._parse_models(None), manifest=load_manifest())
+    assert [spec.model for spec in selected] == [
+        "sevennet-0-2024-07",
+        "sevennet-omni",
+        "aimnet2-wB97M-member-0",
+        "mace-mpa-0",
+    ]
 
 
 def test_e2e_mace_passes_canonical_coo_view_to_predictor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -79,7 +89,7 @@ def test_e2e_mace_passes_canonical_coo_view_to_predictor(monkeypatch: pytest.Mon
         "from_checkpoint",
         classmethod(lambda cls, path, *, device=None: model),
     )
-    monkeypatch.setattr(native_e2e, "_native_inputs", lambda *, cutoff, device: inputs)
+    monkeypatch.setattr(native_e2e, "build_periodic_inputs", lambda *, cutoff, device: inputs)
 
     output = e2e._native_outputs(_spec(), Path("unused.safetensors"), torch.device("cpu"))
 
@@ -113,14 +123,16 @@ def test_e2e_force_gate_uses_relative_rms_and_keeps_maximum_visible() -> None:
     rejected[0] += 2e-2
 
     tolerances = qualification_tolerances("aimnet2")
-    metrics, failures = e2e._compare(
+    metrics, failures = e2e.compare_outputs(
         {"forces": upstream}, {"forces": accepted}, tolerances=tolerances
     )
     assert failures == []
     assert metrics["forces"]["max_abs"] > 2e-3
     assert metrics["forces"]["relative_rms"] < 1e-3
 
-    _, failures = e2e._compare({"forces": upstream}, {"forces": rejected}, tolerances=tolerances)
+    _, failures = e2e.compare_outputs(
+        {"forces": upstream}, {"forces": rejected}, tolerances=tolerances
+    )
     assert failures == ["forces"]
 
 

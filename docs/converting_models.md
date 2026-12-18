@@ -6,12 +6,13 @@ Conversion runs a trusted upstream extractor in a selected Python interpreter, m
 
 The converter (`tools/converter`) and the maintained recipes for `mace`, `sevennet`, `uma` and `aimnet2` (`tools/conversion`) live in the repository, beside their upstream workers and qualification code. They are not part of the Models wheel. No wheel code references them or imports an upstream model package. Run every conversion, including a [custom recipe](#write-a-complete-custom-recipe), from a repository checkout.
 
-The planned public repository is [NVIDIA/nvalchemi_models](https://github.com/NVIDIA/nvalchemi_models). It is not yet published. Check out the tag matching the installed Models release; publishing that tag is a release prerequisite. The tag below is an explicit value to supply, not a tag asserted to exist:
+Use the [NVIDIA/nvalchemi-models](https://github.com/NVIDIA/nvalchemi-models)
+checkout that matches the Models version you use. For a released package, check
+out the matching release tag when available.
 
 ```bash
-release_tag="<tag-matching-installed-Models-release>"
-git clone --branch "${release_tag}" https://github.com/NVIDIA/nvalchemi_models.git
-cd nvalchemi_models
+git clone https://github.com/NVIDIA/nvalchemi-models.git
+cd nvalchemi-models
 ```
 
 From the repository root, create the upstream interpreter from its [environment files](../tools/upstream_envs/README.md):
@@ -39,6 +40,33 @@ model = load_model(path, device="cuda")
 `python -m tools.convert --model <catalog-id>` runs the same recipes for catalogued sources. Upstream packages remain separate from native runtime dependencies. Follow the release's source-artifact instructions and applicable upstream terms; the conversion API accepts an existing source file.
 
 Only extract upstream artifacts you trust. A separate interpreter isolates package dependencies; it is not a security boundary for code executed while loading an upstream checkpoint.
+
+## Convert AIMNet2 and AIMNet2-NSE
+
+From the Models checkout, install the native CUDA environment and create the
+locked AIMNet2 upstream interpreter. Convert each pinned wB97M member 0
+checkpoint by its catalog ID.
+
+```bash
+UV_PROJECT_ENVIRONMENT="$PWD/.venvs/upstream/aimnet2" \
+  uv sync --locked --project tools/upstream_envs/aimnet2 --python 3.12
+uv run --no-sync python -m tools.convert --model aimnet2-wB97M-member-0 \
+  --upstream-python "$PWD/.venvs/upstream/aimnet2/bin/python" --cache-dir checkpoints
+uv run --no-sync python -m tools.convert --model aimnet2-nse-wB97M-member-0 \
+  --upstream-python "$PWD/.venvs/upstream/aimnet2/bin/python" --cache-dir checkpoints
+```
+
+The converter verifies the cached source digest or downloads and verifies the
+pinned source before conversion.
+
+| Variant | Upstream file in `checkpoints/` | Native file in `checkpoints/` |
+| --- | --- | --- |
+| AIMNet2 | `aimnet2_wb97m_d3_0.pt` | `aimnet2-wB97M-member-0.safetensors` |
+| AIMNet2-NSE | `aimnet2nse_wb97m_0.pt` | `aimnet2-nse-wB97M-member-0.safetensors` |
+
+Conversion checks source parity and records it with the native checkpoint. Run
+[optimized inference qualification](release_operations.md#qualify-aimnet2-optimized-inference)
+with these native files to check the compiled execution routes.
 
 ## Convert a local UMA checkpoint
 
