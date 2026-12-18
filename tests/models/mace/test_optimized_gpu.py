@@ -24,10 +24,13 @@ from torch._inductor import config as inductor_config
 from nvalchemi_models.derivatives import resolve_outputs
 from nvalchemi_models.execution import prepare_execution
 from nvalchemi_models.geometry import coo_geometry
-from nvalchemi_models.models.mace import MACEModel
+from nvalchemi_models.models._checkpoint import read_native_checkpoint, write_native_checkpoint
+from nvalchemi_models.models.mace import MACEConfig, MACEModel
+from nvalchemi_models.models.mace.checkpoint import MACEConstruction
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.runners import make_predictor
 from tests._support.native_checkpoints import read_native_file
+from tools._checkpoints import load_manifest, select_model
 
 _ARCHITECTURES = (
     pytest.param((8, 0), id="sm80", marks=pytest.mark.exact_capability(8, 0)),
@@ -35,20 +38,57 @@ _ARCHITECTURES = (
 )
 
 
-def _trained_checkpoint() -> Path:
-    """Validate an explicit local dependency without loading/checkpoint creation."""
+@dataclass(frozen=True)
+class _TrainedCheckpointIdentity:
+    path: Path
+    sha256: str
+    source_sha256: str
+
+
+def _verified_trained_checkpoint() -> _TrainedCheckpointIdentity:
+    """Validate an explicit local dependency without constructing a model."""
     value = os.environ.get("NVALCHEMI_MACE_GPU_CHECKPOINT")
     if not value:
         pytest.skip("requires NVALCHEMI_MACE_GPU_CHECKPOINT pinned trained MPA0 dependency")
     path = Path(value).expanduser().resolve()
     if not path.is_file():
         raise ValueError(f"NVALCHEMI_MACE_GPU_CHECKPOINT must name an existing file: {path}")
+    expected = os.environ.get("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256")
+    if expected is None:
+        raise ValueError("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256 is required with the checkpoint")
+    if len(expected) != 64 or any(character not in "0123456789abcdef" for character in expected):
+        raise ValueError("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256 must be lowercase SHA256 hex")
     with path.open("rb") as stream:
         observed = hashlib.file_digest(stream, "sha256").hexdigest()
-    expected = "447a7e7102cb556d52bd170bae6f1cf344c4215190645f8ecea5d020c42ad6ff"
     if observed != expected:
-        raise ValueError(f"trained MPA0 checkpoint SHA256 {observed} != required {expected}")
-    return path
+        raise ValueError(
+            f"trained MPA0 checkpoint SHA256 {observed} != NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256"
+        )
+    try:
+        envelope, _ = read_native_checkpoint(path, device="cpu")
+    except (OSError, ValueError) as error:
+        raise ValueError("trained MPA0 checkpoint has an invalid native envelope") from error
+    if envelope.model_type != "mace":
+        raise ValueError("trained MPA0 checkpoint native model_type must be 'mace'")
+    try:
+        MACEConstruction.model_validate(envelope.construction)
+    except ValueError as error:
+        raise ValueError("trained MPA0 checkpoint has invalid MACE construction data") from error
+    try:
+        source_sha256 = envelope.provenance["conversion"]["source"]["sha256"]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("trained MPA0 checkpoint is missing native source provenance") from error
+    source = select_model("mace-mpa-0", "mace", manifest=load_manifest())
+    if source_sha256 != source.source_sha256:
+        raise ValueError(
+            "trained MPA0 checkpoint provenance source SHA256 "
+            f"{source_sha256!r} != manifest SHA256 {source.source_sha256}"
+        )
+    return _TrainedCheckpointIdentity(path, observed, source_sha256)
+
+
+def _trained_checkpoint() -> Path:
+    return _verified_trained_checkpoint().path
 
 
 @contextmanager
@@ -73,7 +113,9 @@ def _strict_precision():
         torch.backends.cudnn.allow_tf32 = cudnn_tf32
 
 
-def _periodic_frame(device, pair_count, variant, *, reverse_within_source=False):
+def _periodic_frame(
+    device, pair_count, variant, *, reverse_within_source=False, atomic_numbers=(11, 17, 11, 17)
+):
     """Authored reciprocal pairs, never the production canonicalizer as oracle."""
     pairs = ((0, 1), (2, 3), (0, 2), (1, 3), (0, 3), (1, 2))[:pair_count]
     images = (
@@ -104,7 +146,7 @@ def _periodic_frame(device, pair_count, variant, *, reverse_within_source=False)
         device=device,
     ) * (1 + 0.03 * variant)
     return {
-        "atomic_numbers": torch.tensor([11, 17, 11, 17], dtype=torch.int32, device=device),
+        "atomic_numbers": torch.tensor(atomic_numbers, dtype=torch.int32, device=device),
         "batch_idx": torch.zeros(4, dtype=torch.int32, device=device),
         "batch_ptr": torch.tensor([0, 4], dtype=torch.int32, device=device),
         "positions": positions,
@@ -226,13 +268,13 @@ class _RealStack:
 @pytest.fixture(scope="module", params=_ARCHITECTURES)
 def real_stack(request, tmp_path_factory):
     """Load pinned trained weights once per architecture; report dependency skips."""
+    checkpoint = _trained_checkpoint()
     if not torch.cuda.is_available():
         pytest.skip("requires a usable CUDA device")
     device = torch.device("cuda", torch.cuda.current_device())
     if torch.cuda.get_device_capability(device) != request.param:
         pytest.skip(f"requires exact compute capability {request.param}")
     architecture = f"sm{request.param[0]}{request.param[1]}"
-    checkpoint = _trained_checkpoint()
     # manual_seed seeds all CUDA devices, so preserve all of those generators,
     # not just the device on which this fixture builds the model.
     with _strict_precision(), torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
@@ -249,8 +291,9 @@ def real_stack(request, tmp_path_factory):
             _periodic_frame(device, 2, 2),
             _periodic_frame(device, 4, 1, reverse_within_source=True),
             _periodic_frame(device, 6, 0, reverse_within_source=True),
+            _periodic_frame(device, 6, 0, atomic_numbers=(17, 11, 17, 11)),
         )
-        assert [batch["edge_index"].shape[1] for batch in frames] == [12, 4, 8, 12]
+        assert [batch["edge_index"].shape[1] for batch in frames] == [12, 4, 8, 12, 12]
         for batch in frames:
             inputs, _ = coo_geometry(batch, validate_inputs=True)
             assert bool(batch["edge_shifts"].any())
@@ -365,6 +408,7 @@ def test_accuracy_helper_rejects_output_dtype_changes(native_mixed_precision_out
 
 def test_trained_checkpoint_missing_dependency_skips_without_loading(monkeypatch):
     monkeypatch.delenv("NVALCHEMI_MACE_GPU_CHECKPOINT", raising=False)
+    monkeypatch.delenv("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256", raising=False)
 
     def forbidden_load(*args, **kwargs):
         pytest.fail("missing checkpoint dependency must not load a model")
@@ -376,47 +420,113 @@ def test_trained_checkpoint_missing_dependency_skips_without_loading(monkeypatch
 
 def test_trained_checkpoint_invalid_path_fails_without_loading(monkeypatch, tmp_path):
     monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT", str(tmp_path / "missing.safetensors"))
+    monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256", "0" * 64)
     with pytest.raises(ValueError, match="NVALCHEMI_MACE_GPU_CHECKPOINT.*file"):
         _trained_checkpoint()
 
 
 def test_trained_checkpoint_directory_is_not_a_file(monkeypatch, tmp_path):
     monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT", str(tmp_path))
+    monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256", "0" * 64)
     with pytest.raises(ValueError, match="NVALCHEMI_MACE_GPU_CHECKPOINT.*file"):
         _trained_checkpoint()
 
 
-def test_trained_checkpoint_wrong_hash_fails_without_loading(monkeypatch, tmp_path):
-    checkpoint = tmp_path / "wrong.safetensors"
-    checkpoint.write_bytes(b"not the pinned trained checkpoint")
+def _write_checkpoint_fixture(path, *, provenance, payload=1, model_type="mace"):
+    config = MACEConfig(atomic_numbers=(11, 17))
+    write_native_checkpoint(
+        path,
+        model_type=model_type,
+        construction_version=1,
+        construction=MACEConstruction(config=config).model_dump(mode="json"),
+        tensors={"payload": torch.tensor([payload], dtype=torch.int64)},
+        inventory={"payload": {"shape": (1,), "dtype": "int64", "kind": "buffer"}},
+        provenance=provenance,
+    )
+
+
+def _set_checkpoint_env(monkeypatch, path, expected_sha256):
+    monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT", str(path))
+    monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256", expected_sha256)
+
+
+def _sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def test_trained_checkpoint_missing_expected_hash_fails(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "checkpoint.safetensors"
+    checkpoint.write_bytes(b"checkpoint fixture")
     monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT", str(checkpoint))
-    with pytest.raises(ValueError, match="SHA256.*447a7e7102cb"):
+    monkeypatch.delenv("NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256", raising=False)
+    with pytest.raises(ValueError, match="NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256 is required"):
         _trained_checkpoint()
 
 
-def test_trained_checkpoint_valid_hash_resolves_without_loading(monkeypatch, tmp_path):
-    import hashlib
+def test_trained_checkpoint_wrong_hash_fails_without_reading_provenance(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "wrong.safetensors"
+    checkpoint.write_bytes(b"not the pinned trained checkpoint")
+    _set_checkpoint_env(monkeypatch, checkpoint, "0" * 64)
+    with pytest.raises(ValueError, match="checkpoint SHA256.*NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256"):
+        _trained_checkpoint()
 
+
+@pytest.mark.parametrize(
+    "provenance",
+    (None, {"conversion": {"source": {"sha256": "0" * 64}}}),
+    ids=("missing", "wrong"),
+)
+def test_trained_checkpoint_rejects_missing_or_wrong_provenance(monkeypatch, tmp_path, provenance):
+    checkpoint = tmp_path / "bad-provenance.safetensors"
+    _write_checkpoint_fixture(checkpoint, provenance={} if provenance is None else provenance)
+    _set_checkpoint_env(monkeypatch, checkpoint, _sha256_file(checkpoint))
+    expected_message = (
+        "missing native source provenance" if provenance is None else "provenance source SHA256"
+    )
+    with pytest.raises(ValueError, match=expected_message):
+        _trained_checkpoint()
+
+
+def test_trained_checkpoint_changed_payload_with_unchanged_provenance_fails(monkeypatch, tmp_path):
+    source = select_model("mace-mpa-0", "mace", manifest=load_manifest())
+    provenance = {"conversion": {"source": {"sha256": source.source_sha256}}}
+    checkpoint = tmp_path / "changed-payload.safetensors"
+    _write_checkpoint_fixture(checkpoint, provenance=provenance, payload=1)
+    trusted_sha256 = _sha256_file(checkpoint)
+    _write_checkpoint_fixture(checkpoint, provenance=provenance, payload=2)
+    _set_checkpoint_env(monkeypatch, checkpoint, trusted_sha256)
+    with pytest.raises(ValueError, match="checkpoint SHA256.*NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256"):
+        _trained_checkpoint()
+
+
+def test_trained_checkpoint_valid_hash_and_source_provenance(monkeypatch, tmp_path):
+    source = select_model("mace-mpa-0", "mace", manifest=load_manifest())
     checkpoint = tmp_path / "stand-in.safetensors"
-    checkpoint.write_bytes(b"CPU-only path/hash fixture, never a model")
-    expected = "447a7e7102cb556d52bd170bae6f1cf344c4215190645f8ecea5d020c42ad6ff"
-
-    class Digest:
-        def hexdigest(self):
-            return expected
-
-    def checked_digest(stream, algorithm):
-        assert stream.read() == checkpoint.read_bytes()
-        assert algorithm == "sha256"
-        return Digest()
+    _write_checkpoint_fixture(
+        checkpoint, provenance={"conversion": {"source": {"sha256": source.source_sha256}}}
+    )
+    expected = _sha256_file(checkpoint)
 
     def forbidden_load(*args, **kwargs):
-        pytest.fail("checkpoint path/hash helper must not deserialize or load a model")
+        pytest.fail("checkpoint trust helper must not deserialize or load a model")
 
-    monkeypatch.setattr(hashlib, "file_digest", checked_digest)
     monkeypatch.setattr(MACEModel, "from_checkpoint", forbidden_load)
-    monkeypatch.setenv("NVALCHEMI_MACE_GPU_CHECKPOINT", str(checkpoint))
+    _set_checkpoint_env(monkeypatch, checkpoint, expected)
     assert _trained_checkpoint() == checkpoint.resolve()
+
+
+def test_trained_checkpoint_rejects_non_mace_native_model(monkeypatch, tmp_path):
+    source = select_model("mace-mpa-0", "mace", manifest=load_manifest())
+    checkpoint = tmp_path / "other-family.safetensors"
+    _write_checkpoint_fixture(
+        checkpoint,
+        model_type="test.other",
+        provenance={"conversion": {"source": {"sha256": source.source_sha256}}},
+    )
+    _set_checkpoint_env(monkeypatch, checkpoint, _sha256_file(checkpoint))
+    with pytest.raises(ValueError, match="model_type must be 'mace'"):
+        _trained_checkpoint()
 
 
 @pytest.mark.cuda
@@ -426,9 +536,22 @@ def test_trained_checkpoint_valid_hash_resolves_without_loading(monkeypatch, tmp
 @pytest.mark.parametrize(
     "outputs", (("energy", "forces"), ("energy", "forces", "stress")), ids=("ef", "efs")
 )
-def test_real_mpa_stack_live_periodic_graphs_match_native(real_stack, outputs, compile_derivatives):
+def test_real_mpa_stack_live_periodic_graphs_match_native(
+    real_stack, outputs, compile_derivatives, monkeypatch
+):
     """Catch stale topology/geometry, wrong architecture, and pair-order diagnostics."""
     stack = real_stack
+    from nvalchemi_models.models.mace._backends.fastf32 import variable_batch
+
+    route_decisions = []
+    matches_fixed = variable_batch._matches_fixed_batch
+
+    def record_route(owner, batch):
+        is_fixed = matches_fixed(owner, batch)
+        route_decisions.append("fixed" if is_fixed else "live")
+        return is_fixed
+
+    monkeypatch.setattr(variable_batch, "_matches_fixed_batch", record_route)
     with _strict_precision():
         predictor = make_predictor(
             stack.execution,
@@ -447,10 +570,21 @@ def test_real_mpa_stack_live_periodic_graphs_match_native(real_stack, outputs, c
         )
         # Original/reordered/replayed graphs have the same physical expectation,
         # not a bitwise or deterministic-kernel promise.
-        for index in (0, 1, 2, 3, 0):
+        initial_report = predictor.report
+        report_after_live = None
+        for index in (0, 4, 0, 1, 2, 3, 0):
             batch = stack.frames[index]
             original = {name: value.clone() for name, value in batch.items()}
             actual = predictor(batch)
+            if index == 0 and report_after_live is None:
+                assert predictor.report is initial_report
+            if index == 4:
+                report_after_live = predictor.report
+                assert predictor.variable is not None
+                assert report_after_live is predictor.variable.report
+                assert report_after_live is not initial_report
+            elif report_after_live is not None:
+                assert predictor.report is report_after_live
             assert set(actual) == set(outputs)
             _assert_accuracy(
                 actual,
@@ -461,6 +595,7 @@ def test_real_mpa_stack_live_periodic_graphs_match_native(real_stack, outputs, c
             for name, expected in original.items():
                 torch.testing.assert_close(batch[name], expected, rtol=0, atol=0)
             assert all(value.grad is None for value in batch.values())
+        assert route_decisions == ["fixed", "live", "fixed", "live", "live", "live", "fixed"]
         # Prove diagnostics are enabled, not merely that good graphs execute.
         malformed = dict(stack.frames[0])
         malformed["edge_index"] = malformed["edge_index"].flip(1)

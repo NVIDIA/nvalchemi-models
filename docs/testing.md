@@ -40,6 +40,37 @@ uv run --no-sync pytest --require-cuda -q \
 tests requiring another GPU. A skip is not evidence for that route. CPU construction
 is distinct from numerical execution support, particularly for MACE and AIMNet2.
 
+### Qualify trained MACE on A100 or H100
+
+The trained MPA0 parity cases are marked `slow`. Run the scoped qualifier on an
+A100 for `sm80` or an H100 for `sm90`:
+
+```bash
+NVALCHEMI_MACE_GPU_CHECKPOINT=/path/to/mace-mpa-0.safetensors \
+NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256=replace-with-trusted-native-file-sha256 \
+uv run --no-sync bash tools/ci/qualify_mace_gpu.sh \
+  --architecture sm80 --junitxml reports/mace-sm80.xml
+```
+
+Use `sm90` on H100. The path and native-file SHA-256 are supplied independently
+of source; the qualifier verifies the bytes and the native MACE envelope's
+upstream source digest against `tools/checkpoints.v1.json` before model loading.
+It runs exactly four named EF/EFS and separate/complete derivative cases in
+serial with `--require-cuda`, then checks that the separate JUnit report contains
+all four passes and no skips. Ordinary pytest skips the trained tests only when
+the checkpoint path is unset; when it is set, both environment variables and
+valid checkpoint provenance are required.
+
+Regular pull-request GPU jobs use `cuda and not slow`; the scheduled job selects
+all CUDA tests. Without a configured checkpoint, the scheduled MACE parity cases
+skip and do not qualify the trained route.
+
+The CI workflow_dispatch form has an explicit `qualify_trained_mace` boolean.
+When enabled, the A100 and H100 qualification jobs download from the HTTPS URL
+in repository variable `NVALCHEMI_MACE_GPU_CHECKPOINT_URL` and verify against
+`NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256`. The standard CPU and GPU marker filters
+are unchanged.
+
 ## Family test design
 
 Adapters in [tests/_support/families](../tests/_support/families) construct a named
