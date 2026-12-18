@@ -10,11 +10,6 @@ import torch
 
 from nvalchemi_models._kernels.fastf32.fp16x3 import pack_fp16x3_weights
 
-CUDA = torch.cuda.is_available()
-SM90 = CUDA and torch.cuda.get_device_capability() == (9, 0)
-# The sm90 WGMMA entries; test_fp16x3_gated covers every backend and gate.
-pytestmark = pytest.mark.skipif(not SM90, reason="sm90 WGMMA SwiGLU output operations")
-
 
 def _max_rel(result: torch.Tensor, reference: torch.Tensor) -> float:
     return float((result.double() - reference).abs().max() / reference.abs().max())
@@ -38,7 +33,8 @@ def test_row_permutation_pairs_value_and_gate():
     assert (tiles[:, :64].reshape(-1) == torch.arange(192)).all()
 
 
-@pytest.mark.parametrize("rows", [0, 1, 2, 300, 777])
+@pytest.mark.exact_capability(9, 0)
+@pytest.mark.parametrize("rows", [0, 1, 2, 300, pytest.param(777, marks=pytest.mark.slow)])
 @pytest.mark.parametrize(("d_model", "d_ff"), [(384, 768), (256, 64), (96, 192)])
 @pytest.mark.parametrize("save", [False, True], ids=["nosave", "save"])
 @pytest.mark.parametrize("max_ctas", [None, 3])
@@ -76,7 +72,8 @@ def test_forward_output_ops(rows, d_model, d_ff, save, max_ctas):
         assert float(((s.double() - sig).abs() / s_bound).max()) < 2e-6
 
 
-@pytest.mark.parametrize("rows", [0, 1, 2, 300, 777])
+@pytest.mark.exact_capability(9, 0)
+@pytest.mark.parametrize("rows", [0, 1, 2, 300, pytest.param(777, marks=pytest.mark.slow)])
 @pytest.mark.parametrize(("d_model", "d_ff"), [(384, 768), (256, 96), (64, 160)])
 @pytest.mark.parametrize("max_ctas", [None, 3])
 def test_grad_output_ops(rows, d_model, d_ff, max_ctas):
@@ -122,7 +119,14 @@ def _feedforward(d_model: int, d_ff: int, seed: int = 0):
     return block
 
 
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.exact_capability(9, 0)
+@pytest.mark.parametrize(
+    "compiled",
+    [
+        pytest.param(False, id="eager"),
+        pytest.param(True, marks=pytest.mark.compile, id="compiled"),
+    ],
+)
 @pytest.mark.parametrize(("d_model", "d_ff"), [(384, 768), (256, 512), (96, 64)])
 def test_feedforward_forward_and_input_gradient(compiled, d_model, d_ff):
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
@@ -154,6 +158,7 @@ def test_feedforward_forward_and_input_gradient(compiled, d_model, d_ff):
             torch.testing.assert_close(run(x), y, rtol=0, atol=0)
 
 
+@pytest.mark.exact_capability(9, 0)
 def test_matches_unfused_fp16x3_path():
     """Same FP16x3 numerics as two FP16x3Linear layers and the separate activation."""
     from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear
@@ -173,6 +178,7 @@ def test_matches_unfused_fp16x3_path():
     torch.testing.assert_close(dx, dx_unfused, rtol=1e-6, atol=1e-6 * float(dx.abs().max()))
 
 
+@pytest.mark.exact_capability(9, 0)
 def test_from_linears_fails_closed_and_guards():
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
         FP16x3GatedFeedForward,
@@ -214,6 +220,7 @@ def test_from_linears_fails_closed_and_guards():
         copy.deepcopy(block)
 
 
+@pytest.mark.exact_capability(9, 0)
 def test_make_fx_traces_forward_and_gradient():
     from torch.fx.experimental.proxy_tensor import make_fx
 

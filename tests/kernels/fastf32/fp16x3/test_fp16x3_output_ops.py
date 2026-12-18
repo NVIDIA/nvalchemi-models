@@ -25,7 +25,6 @@ from nvalchemi_models._kernels.fastf32.fp16x3 import (
 )
 
 CUDA = torch.cuda.is_available()
-SM90 = CUDA and torch.cuda.get_device_capability() == (9, 0)
 UNSUPPORTED = fp16x3_unsupported_reason() if CUDA else "FP16x3 needs CUDA"
 backend = pytest.mark.skipif(UNSUPPORTED is not None, reason=str(UNSUPPORTED))
 KERNELS = ("wgmma", "mma64", "mma32")
@@ -91,9 +90,9 @@ def test_output_ops_declarations():
         OutputOps(ColumnScale("v"), AddInput("v"), Store())
 
 
-@pytest.mark.skipif(not SM90, reason="both GEMMs on an sm90 GPU")
+@pytest.mark.exact_capability(9, 0)
 @pytest.mark.parametrize("kernel", KERNELS)
-@pytest.mark.parametrize("rows", [2, 300, 4097])
+@pytest.mark.parametrize("rows", [2, 300, pytest.param(4097, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("width", [384, 96])
 def test_steps_match_fp64(kernel, rows, width):
     """Every step kind, two stores, full and ragged tiles (``N = 96``: one ragged column tile)."""
@@ -120,6 +119,7 @@ def test_steps_match_fp64(kernel, rows, width):
     assert float(((out.double() - expected).abs() / terms).max()) < 2**-22
 
 
+@pytest.mark.cuda
 @backend
 @pytest.mark.parametrize("rows", [0, 1, 2, 300])
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
@@ -145,7 +145,7 @@ def test_gemm_residual_and_output_buffer(rows, bias):
     torch.testing.assert_close(plain, gemm_fp16x3(a, *planes, b), rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not SM90, reason="the mma.sync kernel compiled for sm_90")
+@pytest.mark.exact_capability(9, 0)
 @pytest.mark.parametrize("fold_k", [64, 32])
 def test_mma_residual_and_output_buffer_on_sm90(fold_k):
     from nvalchemi_models._kernels.fastf32.common.mma_fp16x3 import gemm_fp16x3_mma
@@ -168,8 +168,15 @@ def _grads(fn, inputs, grad):
     return out, torch.autograd.grad(out, inputs, grad)
 
 
+@pytest.mark.cuda
 @backend
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize(
+    "compiled",
+    [
+        pytest.param(False, id="eager"),
+        pytest.param(True, marks=pytest.mark.compile, id="compiled"),
+    ],
+)
 def test_linear_residual_and_prefix(compiled):
     torch.manual_seed(4)
     source = nn.Linear(256, 96, device="cuda").eval().requires_grad_(False)
@@ -196,8 +203,15 @@ def test_linear_residual_and_prefix(compiled):
     torch.testing.assert_close(y.view(300, 96), out_ref[7:].detach(), rtol=0, atol=0)
 
 
+@pytest.mark.cuda
 @backend
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize(
+    "compiled",
+    [
+        pytest.param(False, id="eager"),
+        pytest.param(True, marks=pytest.mark.compile, id="compiled"),
+    ],
+)
 def test_gated_feedforward_residual_and_prefix(compiled):
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import (
         FP16x3GatedFeedForward,
@@ -290,9 +304,9 @@ def test_row_mapped_declarations():
         OutputOps(AddInput("x", rows="m"), Store(rows="x"))
 
 
-@pytest.mark.skipif(not SM90, reason="both GEMMs on an sm90 GPU")
+@pytest.mark.exact_capability(9, 0)
 @pytest.mark.parametrize("kernel", KERNELS)
-@pytest.mark.parametrize("rows", [2, 300, 4097])
+@pytest.mark.parametrize("rows", [2, 300, pytest.param(4097, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("width", [384, 96])
 def test_row_mapped_steps_match_fp64(kernel, rows, width):
     """Gathers and scatters through row maps with skipped rows, on full and ragged tiles."""
@@ -354,6 +368,7 @@ def _scatter_reference(planes, a, bias, rows, residuals):
     return out
 
 
+@pytest.mark.cuda
 @backend
 @pytest.mark.parametrize("rows", [0, 1, 2, 300])
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
@@ -376,7 +391,7 @@ def test_gemm_row_map(rows, bias):
         torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.skipif(not SM90, reason="the mma.sync kernel compiled for sm_90")
+@pytest.mark.exact_capability(9, 0)
 @pytest.mark.parametrize("fold_k", [64, 32])
 @pytest.mark.parametrize("rows", [1, 300])
 def test_mma_row_map_on_sm90(fold_k, rows):
@@ -397,8 +412,15 @@ def test_mma_row_map_on_sm90(fold_k, rows):
     torch.testing.assert_close(out[dst[live].long()], expected, rtol=0, atol=0)
 
 
+@pytest.mark.cuda
 @backend
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize(
+    "compiled",
+    [
+        pytest.param(False, id="eager"),
+        pytest.param(True, marks=pytest.mark.compile, id="compiled"),
+    ],
+)
 def test_linear_row_map(compiled):
     """A permuted output with two residuals: forward and gradients bitwise like the unfused ops."""
     torch.manual_seed(6)
@@ -464,6 +486,7 @@ def test_gathered_rows_empty_source():
     torch.testing.assert_close(gathered_rows(source, rows), torch.zeros(2, 128))
 
 
+@pytest.mark.cuda
 @backend
 def test_linear_row_map_empty_destination():
     source = nn.Linear(128, 128, device="cuda").eval().requires_grad_(False)

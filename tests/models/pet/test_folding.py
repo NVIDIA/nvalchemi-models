@@ -21,8 +21,7 @@ from nvalchemi_models.models.pet._folding import (
 )
 from nvalchemi_models.models.pet._layers import PETGNNLayer
 
-CUDA = torch.cuda.is_available()
-DEVICES = ["cpu"] + (["cuda"] if CUDA else [])
+DEVICES = ("cpu", pytest.param("cuda", marks=pytest.mark.cuda))
 # Optional real checkpoint, e.g. pet-mad-s-v1.6.0.safetensors.
 CHECKPOINT = os.environ.get("PET_FOLDING_CHECKPOINT")
 
@@ -278,7 +277,8 @@ def test_pair_norm_second_derivative_matches_torch():
     )
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
+@pytest.mark.compile
 def test_compiled_folded_matches_canonical():
     model = _model("cuda")
     folded = apply_inference_folding(model)
@@ -287,8 +287,15 @@ def test_compiled_folded_matches_canonical():
     assert energy_error < 1e-6 and force_error < 1e-5 * scale, (energy_error, force_error)
 
 
-@pytest.mark.skipif(not (CUDA and CHECKPOINT), reason="set PET_FOLDING_CHECKPOINT")
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.cuda
+@pytest.mark.skipif(not CHECKPOINT, reason="set PET_FOLDING_CHECKPOINT")
+@pytest.mark.parametrize(
+    "compiled",
+    [
+        pytest.param(False, id="eager"),
+        pytest.param(True, marks=pytest.mark.compile, id="compiled"),
+    ],
+)
 def test_real_checkpoint(compiled):
     from nvalchemi_models import load_model
 

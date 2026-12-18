@@ -14,7 +14,6 @@ from nvalchemi_models._kernels.fastf32.fp16x3 import (
 )
 
 CUDA = torch.cuda.is_available()
-SM90 = CUDA and torch.cuda.get_device_capability() == (9, 0)
 UNSUPPORTED = fp16x3_unsupported_reason() if CUDA else "FP16x3 needs CUDA"
 # Every registered backend must pass the tests marked ``backend``.
 backend = pytest.mark.skipif(UNSUPPORTED is not None, reason=str(UNSUPPORTED))
@@ -27,8 +26,9 @@ def _relative_error(result: torch.Tensor, a: torch.Tensor, w: torch.Tensor) -> f
     return float(((result.double() - exact).abs() / scale.clamp_min(1e-300)).max())
 
 
+@pytest.mark.cuda
 @backend
-@pytest.mark.parametrize("rows", [0, 1, 2, 300, 4097])
+@pytest.mark.parametrize("rows", [0, 1, 2, 300, pytest.param(4097, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("fan", [(384, 384), (768, 1152), (96, 64)])
 def test_gemm_matches_fp64_across_magnitudes(rows, fan):
     torch.manual_seed(0)
@@ -48,7 +48,7 @@ def test_gemm_matches_fp64_across_magnitudes(rows, fan):
     assert _relative_error(result, a, w) < 5e-7
 
 
-@pytest.mark.skipif(not SM90, reason="sm90 kernel options")
+@pytest.mark.exact_capability(9, 0)
 @pytest.mark.parametrize("fold_k", [32, 64])
 @pytest.mark.parametrize("max_ctas", [None, 3])
 def test_gemm_bias_fold_widths_and_persistent_tiles(fold_k, max_ctas):
@@ -68,6 +68,7 @@ def test_gemm_bias_fold_widths_and_persistent_tiles(fold_k, max_ctas):
     torch.testing.assert_close(biased, plain + bias, rtol=0, atol=0)
 
 
+@pytest.mark.cuda
 @backend
 def test_gemm_bias():
     torch.manual_seed(2)
@@ -80,6 +81,7 @@ def test_gemm_bias():
     )
 
 
+@pytest.mark.cuda
 @backend
 def test_gemm_propagates_nonfinite_rows():
     a = torch.randn(130, 64, device="cuda")
@@ -93,9 +95,16 @@ def test_gemm_propagates_nonfinite_rows():
     assert (result[7] == 0).all()
 
 
+@pytest.mark.cuda
 @backend
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize(
+    "compiled",
+    [
+        pytest.param(False, id="eager"),
+        pytest.param(True, marks=pytest.mark.compile, id="compiled"),
+    ],
+)
 def test_linear_forward_and_input_gradient(compiled, bias):
     from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear
 
@@ -117,6 +126,7 @@ def test_linear_forward_and_input_gradient(compiled, bias):
         assert float((dx - dx_ref).abs().max() / dx_ref.abs().max()) < 1e-6
 
 
+@pytest.mark.cuda
 @backend
 def test_from_linear_fails_closed():
     from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear

@@ -167,7 +167,7 @@ class TestReverseNeighborSlots:
         torch.autograd.gradcheck(lambda x: permute_rows(x, index, inverse), (source,))
         torch.autograd.gradgradcheck(lambda x: permute_rows(x, index, inverse), (source,))
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.cuda
     def test_cuda_has_no_host_sync(self):
         cell = torch.eye(3) * 3.0
         positions = torch.tensor([[0.2, 0.4, 0.1], [1.7, 1.2, 2.3], [2.6, 0.3, 1.1]])
@@ -182,7 +182,7 @@ class TestReverseNeighborSlots:
             torch.cuda.set_sync_debug_mode("default")
         _assert_valid_reverse(neighbors.cpu(), vectors.cpu(), reverse.cpu())
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.cuda
     def test_cuda_graph_capture_and_replay(self):
         cell = torch.eye(3) * 3.0
         positions = torch.tensor([[0.2, 0.4, 0.1], [1.7, 1.2, 2.3], [2.6, 0.3, 1.1]])
@@ -206,8 +206,9 @@ class TestReverseNeighborSlots:
         torch.cuda.synchronize()
         _assert_valid_reverse(new_neighbors, new_vectors, static_reverse.cpu())
 
+    @pytest.mark.cuda
+    @pytest.mark.compile
     @pytest.mark.slow
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_compiles_without_graph_breaks(self):
         cell = torch.eye(3) * 3.0
         positions = torch.tensor([[0.2, 0.4, 0.1], [1.7, 1.2, 2.3], [2.6, 0.3, 1.1]])
@@ -288,7 +289,7 @@ class TestPackNeighborData:
             unpack[:, 1:][empty], torch.arange(num_atoms)[:, None].expand_as(empty)[empty]
         )
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.cuda
     def test_cuda_has_no_host_sync(self):
         prepared, num_neighbors, _ = self._packed()
         prepared = type(prepared)(
@@ -430,7 +431,7 @@ class TestAdaptiveNeighbors:
         assert bool(unpaired.any())
         assert bool((factors[unpaired] == 0).all())
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.cuda
     def test_cuda_has_no_host_sync(self):
         neighbors, num_neighbors, vectors = (t.cuda() for t in _adaptive_inputs())
         select_adaptive_neighbors_capped(  # warm up lazy CUDA initialization

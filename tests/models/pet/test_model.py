@@ -467,8 +467,8 @@ class TestPETModel:
         with pytest.raises(ValueError, match="adaptive"):
             PETModel(PETConfig(atomic_numbers=ATOMIC_NUMBERS), adaptive_edge_budget=30)
 
+    @pytest.mark.cuda
     @pytest.mark.slow
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_predictor_sizes_adaptive_limits_from_example(self):
         torch.manual_seed(0)
         model = PETModel(_adaptive_config(), adaptive_sizing="capped", device="cuda").eval()
@@ -508,8 +508,7 @@ class TestPETModel:
         torch.testing.assert_close(outputs["energy"], reference["energy"])
         torch.testing.assert_close(outputs["forces"], reference["forces"])
 
-    @pytest.mark.slow
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.cuda
     def test_predictor_overflow_is_flagged_and_raises_on_request(self):
         torch.manual_seed(0)
         model = PETModel(
@@ -574,9 +573,9 @@ class TestPETModel:
         ).eval()
         assert ample(inputs)["neighbor_overflow"].tolist() == [False]
 
-    @pytest.mark.slow
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    @pytest.mark.parametrize("method", ["solver", "grid"])
+    @pytest.mark.cuda
+    @pytest.mark.compile
+    @pytest.mark.parametrize("method", ["solver", pytest.param("grid", marks=pytest.mark.slow)])
     def test_adaptive_cutoffs_compile_as_one_graph(self, method):
         torch.manual_seed(0)
         model = PETModel(_adaptive_config(method), device="cuda").eval()
@@ -912,18 +911,9 @@ class TestExactAdaptiveSizing:
         torch.testing.assert_close(gradient, expected[1], rtol=1e-4, atol=1e-5)
         assert overflow.tolist() == [False]
 
+    @pytest.mark.compile
     @pytest.mark.slow
-    @pytest.mark.parametrize(
-        "device",
-        [
-            "cpu",
-            # SDPA's CUDA efficient-attention backward would fail to compile here.
-            pytest.param(
-                "cuda",
-                marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
-            ),
-        ],
-    )
+    @pytest.mark.parametrize("device", ("cpu", pytest.param("cuda", marks=pytest.mark.cuda)))
     def test_one_compiled_graph_for_changing_counts(self, device):
         ample, exact = self._models()
         ample, exact = ample.to(device), exact.to(device)
@@ -958,8 +948,8 @@ class TestExactAdaptiveSizing:
         assert len(sizes) >= 4
         assert (2, 0) in sizes
 
-    @pytest.mark.slow
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.cuda
+    @pytest.mark.compile
     def test_predictor_skips_sizing_and_overflow_checks(self):
         torch.manual_seed(0)
         positions, cell, atomic_numbers = _adaptive_structure()

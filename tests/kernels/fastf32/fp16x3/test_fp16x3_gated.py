@@ -93,6 +93,7 @@ def _check(result, reference, bound, what, tol=2e-6):
     assert error < tol, f"{what}: {error:.3g}"
 
 
+@pytest.mark.cuda
 @pytest.mark.parametrize("backend", BACKEND_CASES)
 @pytest.mark.parametrize("activation", ACTIVATIONS)
 @pytest.mark.parametrize("save", [False, True], ids=["nosave", "save"])
@@ -150,6 +151,7 @@ def test_forward_output_ops_matches_fp64(backend, activation, save, d_model, d_f
             )
 
 
+@pytest.mark.cuda
 @pytest.mark.parametrize("backend", BACKEND_CASES)
 @pytest.mark.parametrize("activation", ACTIVATIONS)
 @pytest.mark.parametrize(("d_model", "d_ff"), [(384, 768), (64, 160)])
@@ -176,7 +178,7 @@ def test_grad_output_ops_matches_fp64(backend, activation, d_model, d_ff):
         _check(dg, dh * dg_factor, bound * dg_factor.abs(), "dg")
 
 
-@pytest.mark.skipif(CAPABILITY != SM90, reason="mma.sync kernel compiled for sm_90")
+@pytest.mark.exact_capability(9, 0)
 @pytest.mark.parametrize("fold_k", [64, 32])
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
 def test_mma_linear_matches_fp64_on_sm90(fold_k, bias):
@@ -220,6 +222,7 @@ def _max_rel(result: torch.Tensor, reference: torch.Tensor) -> float:
     return float((result.double() - reference).abs().max() / reference.abs().max())
 
 
+@pytest.mark.cuda
 @pytest.mark.parametrize("backend", BACKEND_CASES)
 @pytest.mark.parametrize("activation", ACTIVATIONS)
 def test_module_forward_and_input_gradient(monkeypatch, backend, activation):
@@ -243,6 +246,8 @@ def test_module_forward_and_input_gradient(monkeypatch, backend, activation):
             torch.testing.assert_close(block(x), y, rtol=0, atol=0)
 
 
+@pytest.mark.cuda
+@pytest.mark.compile
 @pytest.mark.skipif(not BACKEND_CASES, reason="no FP16x3 gated backend on this device")
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 def test_module_compiles_fullgraph(activation):
@@ -263,7 +268,7 @@ def test_module_compiles_fullgraph(activation):
         torch.testing.assert_close(dx, dx_eager, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(CAPABILITY != SM90, reason="simulates a backend change on sm90")
+@pytest.mark.exact_capability(9, 0)
 def test_prepared_block_runs_only_on_its_backend(monkeypatch):
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
 
@@ -273,6 +278,7 @@ def test_prepared_block_runs_only_on_its_backend(monkeypatch):
         block(torch.randn(4, 128, device="cuda"))
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(not BACKEND_CASES, reason="no FP16x3 gated backend on this device")
 def test_from_linears_fails_closed():
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
