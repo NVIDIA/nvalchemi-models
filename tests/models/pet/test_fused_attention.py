@@ -191,6 +191,7 @@ MODES = {
 # --------
 # Numerics
 # --------
+@pytest.mark.cuda
 @requires_backend
 @pytest.mark.parametrize("mode", list(MODES))
 @pytest.mark.parametrize(
@@ -198,14 +199,14 @@ MODES = {
     # Vary the slot count to exercise different SM90 FP32 tile configurations.
     [
         pytest.param(256, 15, id="S-16-slots"),
-        pytest.param(256, 38, id="S-39-slots"),
+        pytest.param(256, 38, id="S-39-slots", marks=pytest.mark.slow),
         pytest.param(384, 7, id="M-8-slots"),
         pytest.param(384, 23, id="M-24-slots"),
         pytest.param(384, 46, id="M-47-slots"),
-        pytest.param(384, 55, id="M-56-slots"),
-        pytest.param(384, 63, id="M-64-slots"),
+        pytest.param(384, 55, id="M-56-slots", marks=pytest.mark.slow),
+        pytest.param(384, 63, id="M-64-slots", marks=pytest.mark.slow),
         pytest.param(512, 28, id="L-29-slots"),
-        pytest.param(512, 63, id="L-64-slots"),
+        pytest.param(512, 63, id="L-64-slots", marks=pytest.mark.slow),
     ],
 )
 def test_forward_and_input_gradient_match_canonical(d_model: int, capacity: int, mode: str) -> None:
@@ -257,6 +258,8 @@ def test_forward_and_input_gradient_match_canonical(d_model: int, capacity: int,
         assert _relative(grad[selected], expected_grad[selected]) < 5 * TOLERANCE, name
 
 
+@pytest.mark.cuda
+@pytest.mark.compile
 @requires_backend
 @pytest.mark.parametrize("mode", list(MODES))
 def test_compiled_fullgraph_matches_eager(mode: str) -> None:
@@ -294,8 +297,6 @@ RESIDUAL_MODES = MODES
 
 def _use_mma_backends(monkeypatch: pytest.MonkeyPatch) -> None:
     """Register the sm80/sm120 split path (shared core, ``mma.sync`` FP16x3) for sm90."""
-    if torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip("simulates the sm80 backends on sm90")
     from nvalchemi_models._kernels.fastf32.fp16x3 import _backends as gemm_backends
 
     gemm = gemm_backends.GemmBackendSpec(
@@ -329,8 +330,11 @@ def _residual_parts_and_grads(fused, tokens, residual, layout, weight, *, split:
     return (output.detach(), *grads)
 
 
+@pytest.mark.cuda
 @requires_backend
-@pytest.mark.parametrize("backend", ["device", "mma-sm90"])
+@pytest.mark.parametrize(
+    "backend", ["device", pytest.param("mma-sm90", marks=pytest.mark.exact_capability(9, 0))]
+)
 @pytest.mark.parametrize("mode", list(RESIDUAL_MODES))
 def test_edge_residual_matches_output_plus_residual(
     mode: str, backend: str, monkeypatch: pytest.MonkeyPatch
@@ -379,6 +383,8 @@ def test_edge_residual_matches_output_plus_residual(
     assert _relative(actual[1], reference[1]) < TOLERANCE
 
 
+@pytest.mark.cuda
+@pytest.mark.compile
 @requires_backend
 @pytest.mark.parametrize(
     ("d_model", "capacity"),
@@ -417,6 +423,7 @@ def test_edge_residual_compiled_matches_eager(d_model: int, capacity: int) -> No
             torch.testing.assert_close(value, reference, rtol=0, atol=0)
 
 
+@pytest.mark.cuda
 @requires_backend
 def test_edge_residual_opt_out() -> None:
     _require({})
@@ -425,6 +432,7 @@ def test_edge_residual_opt_out() -> None:
     assert not FusedPETAttention.from_attention(module, residual=False).adds_edge_residual
 
 
+@pytest.mark.cuda
 @requires_backend
 def test_model_swap_keeps_state_dict_keys() -> None:
     _require({})
@@ -452,6 +460,7 @@ def test_supported_shapes_reach_backend_check(
     assert attention_unsupported_reason(d_model, 8) == "fused PET attention needs CUDA"
 
 
+@pytest.mark.cuda
 @requires_backend
 def test_rejects_unregistered_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
@@ -502,6 +511,7 @@ def test_removed_fused_options_are_rejected(option: str) -> None:
         FusedPETAttention.from_attention(torch.nn.Identity(), **{option: "fused"})
 
 
+@pytest.mark.cuda
 @requires_backend
 def test_rejections() -> None:
     _require({})

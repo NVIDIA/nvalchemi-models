@@ -113,7 +113,7 @@ def test_rejects_cpu(scheme):
         apply_matmul_precision(model, scheme)
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize("scheme", ["bf16x6", "fp16x3"])
 def test_unsupported_arch_fails_closed(scheme):
     if CAPABILITY in SUPPORTED[scheme]:
@@ -141,7 +141,7 @@ def test_fastf32_defaults_per_arch(monkeypatch):
     assert _backends.fastf32_defaults() == {}
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 def test_fastf32_defaults_valid_on_device():
     if CAPABILITY not in SUPPORTED["bf16x6"]:
         pytest.skip("FastF32 needs sm80 or sm90")
@@ -154,13 +154,13 @@ def test_fastf32_defaults_valid_on_device():
     torch.testing.assert_close(layer(x), source(x), rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     ("scheme", "compiled"),
     [
         pytest.param("bf16x6", False, id="eager-bf16x6"),
         pytest.param("fp16x3", False, id="eager-fp16x3"),
-        pytest.param("fp16x3", True, id="compiled-fp16x3"),
+        pytest.param("fp16x3", True, id="compiled-fp16x3", marks=pytest.mark.compile),
     ],
 )
 def test_matches_fp32(scheme, compiled):
@@ -191,7 +191,7 @@ def test_matches_fp32(scheme, compiled):
     assert force_error <= 1e-4 * scale, detail
 
 
-@pytest.mark.skipif(CAPABILITY != (9, 0), reason="simulates the sm80 backend on sm90")
+@pytest.mark.exact_capability(9, 0)
 def test_fp16x3_mma_backend_matches_fp32(monkeypatch):
     """The sm80/sm120 backend, including SwiGLU output operations, compiled for sm90."""
     from nvalchemi_models._kernels.fastf32.fp16x3 import _backends
@@ -218,7 +218,7 @@ def test_fp16x3_mma_backend_matches_fp32(monkeypatch):
     assert float((forces - forces_ref).abs().max()) <= 1e-4 * scale
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 def test_fp16x3_swiglu_opt_out():
     if CAPABILITY not in SUPPORTED["fp16x3"]:
         pytest.skip(f"fp16x3 unsupported on sm{CAPABILITY[0]}{CAPABILITY[1]}")
@@ -231,9 +231,16 @@ def test_fp16x3_swiglu_opt_out():
     assert not linears & set(report.skipped)
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize("fold", [False, True], ids=["canonical", "folded"])
-@pytest.mark.parametrize("mode", ["eager", "compiled", "cudagraphs"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "eager",
+        pytest.param("compiled", marks=pytest.mark.compile),
+        pytest.param("cudagraphs", marks=pytest.mark.compile),
+    ],
+)
 def test_fp16x3_residual_fusion(mode, fold):
     """Residual adds in the GEMM output operations: the same model and results as the opt-out.
 
@@ -292,10 +299,15 @@ def test_fp16x3_residual_fusion(mode, fold):
     assert float((forces - forces_ref).abs().max()) <= 1e-5 * float(forces_ref.abs().max())
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     ("mode", "backend"),
-    [("eager", "device"), ("compiled", "device"), ("cudagraphs", "device"), ("eager", "mma-sm90")],
+    [
+        ("eager", "device"),
+        pytest.param("compiled", "device", marks=pytest.mark.compile),
+        pytest.param("cudagraphs", "device", marks=pytest.mark.compile),
+        pytest.param("eager", "mma-sm90", marks=pytest.mark.exact_capability(9, 0)),
+    ],
 )
 def test_fused_attention_edge_residual(mode, backend, monkeypatch):
     """Fused attention adding the edge residual in its output GEMM: same results as the opt-out.
@@ -305,8 +317,6 @@ def test_fused_attention_edge_residual(mode, backend, monkeypatch):
     """
     _skip_unsupported("fp16x3", ("attention",))
     if backend == "mma-sm90":
-        if CAPABILITY != (9, 0):
-            pytest.skip("simulates the sm80 backends on sm90")
         from nvalchemi_models._kernels.fastf32.fp16x3 import _backends as gemm_backends
         from nvalchemi_models.models.pet._kernels.attention import _backends as attention_backends
 
@@ -372,7 +382,7 @@ def test_fused_attention_edge_residual(mode, backend, monkeypatch):
     assert float((forces - forces_ref).abs().max()) <= 1e-5 * float(forces_ref.abs().max())
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize("save_qkv", [False, True], ids=["eager-recompute", "eager-save_qkv"])
 def test_fused_attention_matches_fp32(save_qkv):
     from nvalchemi_models.models.pet._kernels.attention import attention_unsupported_reason
@@ -411,7 +421,8 @@ def test_fused_attention_matches_fp32(save_qkv):
     assert force_error <= 1e-4 * scale, detail
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
+@pytest.mark.compile
 @pytest.mark.parametrize(
     ("scheme", "fused", "fold", "core"),
     [
@@ -504,8 +515,14 @@ def _prepare(model, scheme, fused, fold, core=None):
     return prepared
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
-@pytest.mark.parametrize("compile_derivatives", [False, True], ids=["predictor", "compiled"])
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "compile_derivatives",
+    [
+        pytest.param(False, id="predictor"),
+        pytest.param(True, id="compiled", marks=pytest.mark.compile),
+    ],
+)
 @pytest.mark.parametrize(("scheme", "fused", "fold", "core"), FAST_PATHS, ids=FAST_PATH_IDS)
 def test_predictor_runs_fast_paths(scheme, fused, fold, core, compile_derivatives):
     """nvalchemi_models predictors deep-copy and trace the model; packed layers survive both."""
@@ -545,7 +562,7 @@ def _with_limit(model: PETModel, max_adaptive_neighbors: int) -> PETModel:
     return sized.eval().requires_grad_(False)
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 def test_optimized_execution_checks_model_and_attention_slots():
     from nvalchemi_models.execution import prepare_execution
     from nvalchemi_models.models.pet._kernels.attention._ops import MAX_SLOTS
@@ -561,7 +578,7 @@ def test_optimized_execution_checks_model_and_attention_slots():
         prepare_execution(narrow, mode="optimized")
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 def test_optimized_execution_installs_fast_path():
     from nvalchemi_models._kernels.fastf32.fp16x3 import FP16x3Linear
     from nvalchemi_models._kernels.fastf32.fp16x3.gated_feed_forward import FP16x3GatedFeedForward
@@ -613,8 +630,14 @@ def test_optimized_execution_installs_fast_path():
     execution.validate_state()
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
-@pytest.mark.parametrize("compile_derivatives", [False, True], ids=["predictor", "compiled"])
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "compile_derivatives",
+    [
+        pytest.param(False, id="predictor"),
+        pytest.param(True, id="compiled", marks=pytest.mark.compile),
+    ],
+)
 def test_optimized_execution_predictor_matches_canonical(compile_derivatives):
     """The runtime route: the owner survives the predictor's deep copy and compilation."""
     from nvalchemi_models.execution import prepare_execution
@@ -693,7 +716,7 @@ def _guarded_modules(model) -> dict[str, torch.nn.Module]:
     return found
 
 
-@pytest.mark.skipif(not CUDA, reason="requires CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize(("scheme", "fused", "fold", "core"), FAST_PATHS, ids=FAST_PATH_IDS)
 def test_deepcopy_of_packed_model(scheme, fused, fold, core):
     """A deep copy runs on its own state, keeps guarding, and stale sources are not copied."""
