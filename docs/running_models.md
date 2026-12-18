@@ -109,6 +109,11 @@ For AIMNet2-NSE, replace the checkpoint path below with
 float32 `[B]` charge and, for NSE, float32 `[B]` spin, so both variants work
 with `auto_convert_inputs=False`.
 
+The native energy includes a short-range Coulomb subtraction. For these
+checkpoints, add the full Coulomb energy from the predicted charges and the
+checkpoint's D3(BJ) dispersion to obtain the complete energy. See the
+[Toolkit composition example](../examples/toolkit_wrappers/README.md#aimnet2-with-differentiable-coulomb-and-fixed-d3).
+
 ```python
 import torch
 

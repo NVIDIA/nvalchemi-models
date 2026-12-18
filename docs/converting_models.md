@@ -43,9 +43,9 @@ Only extract upstream artifacts you trust. A separate interpreter isolates packa
 
 ## Convert AIMNet2 and AIMNet2-NSE
 
-From the Models checkout, install the native CUDA environment and create the
-locked AIMNet2 upstream interpreter. Convert each pinned wB97M member 0
-checkpoint by its catalog ID.
+From the Models checkout, [install the native CUDA environment](installation.md)
+and create the locked AIMNet2 upstream interpreter. Run the conversion command
+for the pinned wB97M member 0 checkpoint you want to use.
 
 ```bash
 UV_PROJECT_ENVIRONMENT="$PWD/.venvs/upstream/aimnet2" \
@@ -64,9 +64,9 @@ pinned source before conversion.
 | AIMNet2 | `aimnet2_wb97m_d3_0.pt` | `aimnet2-wB97M-member-0.safetensors` |
 | AIMNet2-NSE | `aimnet2nse_wb97m_0.pt` | `aimnet2-nse-wB97M-member-0.safetensors` |
 
-Conversion checks source parity and records it with the native checkpoint. Run
-[optimized inference qualification](release_operations.md#qualify-aimnet2-optimized-inference)
-with these native files to check the compiled execution routes.
+Conversion checks source parity and records it with the native checkpoint.
+[Optimized inference qualification](release_operations.md#qualify-aimnet2-optimized-inference)
+uses both native files.
 
 ## Convert a local UMA checkpoint
 

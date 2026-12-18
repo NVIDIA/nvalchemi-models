@@ -122,7 +122,7 @@ class CombinedCalculation(nn.Module):
     Parameters
     ----------
     native : torch.nn.Module
-        Native Models module. Its own Coulomb subtraction remains in its energy.
+        Native Models module that provides the base energy.
     request : PotentialRequest
         Final output selection, retained independently of Toolkit overrides.
     terms : sequence of torch.nn.Module, optional

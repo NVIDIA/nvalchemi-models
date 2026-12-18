@@ -64,6 +64,8 @@ fails, the native unavailable row retains the reason.
 
 ## Native execution routes
 
+EFS means energy, forces and stress.
+
 | Model/route | Execution measured |
 | --- | --- |
 | Native AIMNet2, MACE and SevenNet EFS (default) | Compiled energy forward, derivatives outside the compiled call |
@@ -84,11 +86,25 @@ Use `--fastf32` to add an optimized EFS result for UMA-S or UMA-M OMAT.
 
 ## Compare AIMNet2 canonical and CuTe EFS
 
-Use `--aimnet2-cute` to compare compiled canonical Warp and CuTe EFS on the same
-converted checkpoint, with TF32 and CUDA Graphs disabled. Select the NSE
-checkpoint explicitly. This example uses the
-[AIMNet2 interpreter and checkpoint cache](converting_models.md#convert-aimnet2-and-aimnet2-nse)
-and starts with fresh compiler cache directories.
+Use `--aimnet2-cute` for an inference comparison on the same converted
+checkpoint. Both the canonical Warp and CuTe routes compile the forward and
+first derivatives with TF32 and CUDA Graphs disabled. The benchmark measures
+the standalone native model, so the results exclude external Coulomb and
+D3(BJ). This example uses the
+[AIMNet2 interpreter and checkpoint cache](converting_models.md#convert-aimnet2-and-aimnet2-nse).
+
+```bash
+uv run --no-sync python -m tools.capacity.run \
+  --aimnet2-cute --models aimnet2-wB97M-member-0,aimnet2-nse-wB97M-member-0 \
+  --atoms 576,1125 --upstream-python "aimnet2=$PWD/.venvs/upstream/aimnet2/bin/python" \
+  --cache-dir checkpoints --output outputs/capacity/aimnet2.jsonl
+uv run --no-sync --with-requirements tools/bench_requirements.txt \
+  python -m tools.capacity.plot \
+  --input outputs/capacity/aimnet2.jsonl --output-dir outputs/capacity/aimnet2-plots
+```
+
+To start with empty compiler caches, set these variables before running the
+commands above. The benchmark subprocesses can reuse caches within the same run.
 
 ```bash
 capacity_cache="$(mktemp -d)"
@@ -97,14 +113,6 @@ export TRITON_CACHE_DIR="$capacity_cache/triton"
 export WARP_CACHE_PATH="$capacity_cache/warp"
 export CUTE_DSL_CACHE_DIR="$capacity_cache/cute"
 export CUDA_CACHE_PATH="$capacity_cache/cuda"
-
-uv run --no-sync python -m tools.capacity.run \
-  --aimnet2-cute --models aimnet2-wB97M-member-0,aimnet2-nse-wB97M-member-0 \
-  --atoms 576,1125 --upstream-python "aimnet2=$PWD/.venvs/upstream/aimnet2/bin/python" \
-  --cache-dir checkpoints --output outputs/capacity/aimnet2.jsonl
-uv run --no-sync --with-requirements tools/bench_requirements.txt \
-  python -m tools.capacity.plot \
-  --input outputs/capacity/aimnet2.jsonl --output-dir outputs/capacity/aimnet2-plots
 ```
 
 At 576 atoms, the runner checks canonical EFS against upstream and CuTe EFS
@@ -118,9 +126,8 @@ Widening the padding can trigger compilation even with the valid neighbors
 held fixed. The runner measures synchronized first-call wall time at the new
 width after running the original shape. That call includes dispatch, any cache
 loading or compilation, and execution. Compare steady-state performance using
-the warmed CUDA-event timings at the same width. Compiler caches can be reused
-across the canonical and CuTe subprocesses. Keep the reported cache configuration
-with any first-call comparison.
+the warmed CUDA-event timings at the same width. Keep the reported cache
+configuration with any first-call comparison.
 
 JSONL records profiled operators and the observed backend. Plots label timed
 Warp fallback on the requested CuTe route. CuTe qualification requires matching

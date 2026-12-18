@@ -44,7 +44,9 @@ def _norms_first_interaction_input(
     projected = torch.einsum("ncrd,crv->ncvd", moments[..., 1:4], projection)
     scalars = moments[..., 0].flatten(start_dim=1)
     norms = projected.square().sum(dim=-1).flatten(start_dim=1)
-    # Leading norms avoid an offset in the fused vector address calculation.
+    # On Hopper, ptxas 12.9.86 can drop the starting-column subtraction in
+    # fused vector indexing and read the wrong components. Putting the norms
+    # first makes that offset zero. The frozen linear weights use the same order.
     invariants = torch.cat((norms, scalars), dim=-1)
     return torch.cat((invariants, features.flatten(start_dim=1), atomic, channels), dim=-1)
 
@@ -58,8 +60,8 @@ def _assemble(
     projected: torch.Tensor,
 ) -> torch.Tensor:
     # Preserve the eager feature order and keep the strided scalar gather,
-    # squared vector norms and concatenation opaque to Inductor. The fused
-    # kernel can be miscompiled by ptxas.
+    # squared vector norms and concatenation opaque to Inductor to avoid the
+    # same ptxas miscompilation in canonical execution.
     return torch.cat(
         (
             features.flatten(start_dim=1),

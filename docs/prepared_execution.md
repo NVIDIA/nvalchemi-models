@@ -4,11 +4,11 @@ For ordinary inference, use [load model, make predictor, predict](running_models
 Explicit preparation is an advanced option for controlling model-state ownership
 or sharing prepared state across predictors. Reports are optional diagnostics.
 
-`prepare_execution` creates a callable over a model's prepared input mapping.
-Choose live state to observe compatible in-place updates, or specialized state
-for an independent frozen snapshot. The default is `state="specialized"`.
-Set module modes before preparation. The
-source model remains the object used for optimizers and checkpoints.
+`prepare_execution` prepares model state for execution. Choose live state to
+observe compatible in-place updates, or specialized state for an independent
+frozen snapshot. The default is `state="specialized"`. Set module modes before
+preparation. The source model remains the object used for optimizers and
+checkpoints.
 
 ```python
 from nvalchemi_models.execution import prepare_execution
@@ -182,19 +182,15 @@ validate_execution(model, request, execution=live, training=False)
 ```
 
 It checks the exact model association, state, outputs and derivative support.
-Pass `require_direct_callable=True` before invoking a prepared execution
-directly. Use `make_predictor` to bind and run an optimized preparation that
-requires binding. `training=True` requests parameter-gradient capabilities
+Use `require_direct_callable=True` to check that a prepared execution can be
+invoked directly. Optimized AIMNet2 can be called with its prepared inputs.
+Optimized UMA requires binding through `make_predictor`.
+`training=True` requests parameter-gradient capabilities
 independently of module mode and `create_graph`. It does not change modes,
 freeze parameters, rebuild state or expose internal builders.
 
-Standalone Toolkit family wrappers accept the canonical model or its live
-execution. The tensor-only `CombinedCalculation` also accepts a directly
-callable specialized execution for inference. See the
-[optimized AIMNet2 example](../examples/toolkit_wrappers/README.md#aimnet2-with-differentiable-coulomb-and-fixed-d3)
-and
-[compiled calculations](compiled_calculations.md#keep-capture-and-replay-contexts-distinct)
-for the gradient contexts used during capture and inference replay.
+For a caller-owned calculation using prepared execution, see the
+[Toolkit composition example](../examples/toolkit_wrappers/README.md#aimnet2-with-differentiable-coulomb-and-fixed-d3).
 
 ## Read the execution report
 

@@ -110,12 +110,8 @@ training. Other energy-only and direct-output calls preserve the caller's
 gradient context. `create_graph=True` retains derivative graphs; it does not
 express energy-only training intent.
 
-`CombinedCalculation` enables gradients around geometry, all energy terms and
-resolution. It rejects inference mode when energy-derived outputs or explicit
-training need autograd. A training pipeline still requires gradients enabled
-around the complete pipeline, since individual wrappers do not own its other
-operations. For inference, pass a directly callable specialized execution as
-`execution` and use the same native model when constructing `CombinedCalculation`.
+A training pipeline requires gradients enabled around the complete pipeline,
+since individual wrappers do not own its other operations.
 
 This is a continuation of the MACE example above. Every system needs a valid,
 positive-volume cell for pipeline stress at the targeted Toolkit revision,
@@ -216,13 +212,13 @@ exposed. The examples do not promise universal backend or compiler compatibility
 
 `CombinedCalculation` registers the native model and every physics module,
 prepares geometry once, assembles energies, and resolves the final request once.
-Fixed D3 derivatives are added to model-dependent derivatives exactly once. The
-D3 adapter calls actual Ops with the pinned Toolkit wrapper's registered
-parameters; it does not require D3 double backward.
+It enables gradients for energy-derived outputs and training, which require
+autograd and reject `torch.inference_mode()`. Fixed D3 derivatives are added
+to model-dependent derivatives once.
 
-Continue the water example above. Download or supply actual Toolkit D3 parameters
-when constructing `DFTD3ModelWrapper`; production runs can use a local
-`param_file` with `auto_download=False`.
+Continue the water example above. The damping values in this MACE example are
+illustrative. Toolkit downloads the D3 reference data by default. To use a
+local file, pass `param_file` and `auto_download=False` to `DFTD3ModelWrapper`.
 
 ```python
 from nvalchemi.models.dftd3 import DFTD3ModelWrapper
@@ -295,26 +291,52 @@ masked stress.
 
 ## AIMNet2 with differentiable Coulomb and fixed D3
 
-AIMNet2's native energy retains its short-range Coulomb subtraction. Add full
-Coulomb once using `EwaldContribution`; its public Ops energy path keeps both
-predicted-charge response and mixed parameter/geometry derivatives. Fixed D3
-remains a direct contribution. The periodic example below reuses the water
-positions, device, and D3 module, with an explicit periodic cell. It loads the
-[converted AIMNet2 checkpoint](../../docs/converting_models.md#convert-aimnet2-and-aimnet2-nse).
-Use `checkpoints/aimnet2-nse-wB97M-member-0.safetensors` to run the NSE variant.
+AIMNet2's native energy already subtracts short-range Coulomb energy. This
+periodic example adds the full Coulomb energy once with `EwaldContribution`,
+which differentiates through the predicted charges for forces and stress.
+`D3Contribution` adds the D3(BJ) energy and its derivatives separately.
+
+Use a [converted wB97M member 0 checkpoint](../../docs/converting_models.md#convert-aimnet2-and-aimnet2-nse).
+The AIMNet2 and AIMNet2-NSE checkpoints in that guide share the wB97M D3(BJ)
+parameters used below. For NSE, change the path to
+`checkpoints/aimnet2-nse-wB97M-member-0.safetensors`.
+
+Use different D3(BJ) settings for a separately converted B97-3c checkpoint,
+such as AIMNet2-B97-3c or AIMNet2-2025. Set `a1=0.37`, `a2=4.10`,
+`s8=1.50`, and `s6=1.0`. These checkpoints are available
+[upstream](https://github.com/isayevlab/aimnetcentral/blob/v0.2.0/aimnet/calculators/model_registry.yaml).
+Toolkit expects `a2` in bohr and the interaction cutoff in ångströms.
 
 ```python
-from nvalchemi_models.models.aimnet2 import AIMNet2Model
-from nvalchemiops.torch.interactions.electrostatics.parameters import estimate_ewald_parameters
+import torch
+from nvalchemi.models.dftd3 import DFTD3ModelWrapper
 from nvalchemiops.torch.interactions.electrostatics.k_vectors import generate_ewald_miller_indices
-from examples.toolkit_wrappers import EwaldContribution
+from nvalchemiops.torch.interactions.electrostatics.parameters import estimate_ewald_parameters
 
+from examples.toolkit_wrappers import (
+    CombinedCalculation,
+    D3Contribution,
+    EwaldContribution,
+    prepare_physics_inputs,
+)
+from nvalchemi_models.compilation import compile_calculation
+from nvalchemi_models.execution import prepare_execution
+from nvalchemi_models.models.aimnet2 import AIMNet2Model
+from nvalchemi_models.potentials import PotentialRequest
+
+device = torch.device("cuda")
 aim = AIMNet2Model.from_checkpoint(
     "checkpoints/aimnet2-wB97M-member-0.safetensors", device=device
 ).eval()
+aimnet2_d3 = DFTD3ModelWrapper(
+    a1=0.566, a2=3.128, s8=0.3908, s6=1.0, cutoff=15.0
+).to(device)
+request = PotentialRequest(("energy", "forces", "stress"))
 aim_batch = {
-    "atomic_numbers": data.atomic_numbers.to(torch.int32),
-    "positions": data.positions,
+    "atomic_numbers": torch.tensor([8, 1, 1], dtype=torch.int32, device=device),
+    "positions": torch.tensor(
+        [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], device=device
+    ),
     "batch_idx": torch.zeros(3, dtype=torch.int32, device=device),
     "batch_ptr": torch.tensor([0, 3], dtype=torch.int32, device=device),
     "neighbor_matrix": torch.tensor([[1, 2], [0, 2], [0, 1]], dtype=torch.int32, device=device),
@@ -332,44 +354,35 @@ coulomb = EwaldContribution(
     params.alpha, miller, cutoff=15.0, max_atoms_per_system=3
 )
 aim_calculation = CombinedCalculation(
-    aim, request, terms=(coulomb, D3Contribution(d3)), training=True
+    aim, request, terms=(coulomb, D3Contribution(aimnet2_d3)), training=True
 )
 aim_batch = prepare_physics_inputs(aim_batch)
 aim_compiled = compile_calculation(aim_calculation, aim_batch, fullgraph=True)
 aim_outputs = aim_compiled(aim_batch)
 ```
 
-For optimized inference, pass a prepared execution to `CombinedCalculation`
-with `training=False`. Capture enables gradients for force and stress.
-Replay the compiled inference under `torch.no_grad()` to evaluate the captured
-first derivatives.
+To opt into optimized inference, pass a directly callable specialized execution
+and the same native model to `CombinedCalculation` with `training=False`.
+Training uses live model state. Capture enables gradients for forces and stress.
+Replay under `torch.no_grad()` evaluates those captured first derivatives.
 
 ```python
-aim_optimized = CombinedCalculation(
+aimnet2 = CombinedCalculation(
     aim,
     request,
     execution=prepare_execution(aim, mode="optimized"),
-    terms=(coulomb, D3Contribution(d3)),
+    terms=(coulomb, D3Contribution(aimnet2_d3)),
     training=False,
 ).eval()
-aim_optimized_compiled = compile_calculation(aim_optimized, aim_batch, fullgraph=True)
+aimnet2_compiled = compile_calculation(aimnet2, aim_batch, fullgraph=True)
 with torch.no_grad():
-    aim_optimized_outputs = aim_optimized_compiled(aim_batch)
+    aimnet2_outputs = aimnet2_compiled(aim_batch)
 ```
 
-Ewald alpha and integer Miller topology are registered setup buffers. Cartesian
-reciprocal vectors are generated from the live cell inside each forward, so
-stress retains their cell response. The retained Miller topology must cover the
-intended cell envelope, and the supplied atom bound must cover each system.
-Rebuild setup outside those bounds. Fixed Cartesian reciprocal vectors would
-lose part of the physical stress derivative.
-The adapter passes differentiable float64 positions, cell, and charges to Ops
-because its reciprocal correction kernels accumulate energy and adjoints in
-float64. Casts retain the native gradients; final forces and stress are float32.
+The calculation derives reciprocal vectors from the current cell so stress
+includes the cell response. When reusing the calculation, keep the cell within
+the range covered by the chosen Miller indices and each system within
+`max_atoms_per_system`. Rebuild the setup if either bound changes.
 
-Integration checks live in
-[the wrapper tests](../../tests/integration/test_toolkit_examples.py) and
-[the composition tests](../../tests/integration/test_toolkit_composition.py).
-The Ops Ewald CPU test checks eager and fullgraph energy, forces, stress and mixed
-parameter gradients. For local optimized Ewald and D3 checks, follow the
+For local optimized Ewald and D3 qualification, follow the
 [release guide](../../docs/release_operations.md#qualify-composition-with-toolkit-physics).

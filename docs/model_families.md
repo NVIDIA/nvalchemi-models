@@ -204,10 +204,9 @@ state and FP32 floating-point inputs with CUDA autocast disabled. Use a
 [CUDA environment](installation.md) with NVIDIA CUTLASS DSL.
 
 Dispatch accepts compute capabilities 8.0, 8.6, 8.9, 9.0, 10.0, 10.3 and 12.0.
-It uses a device-specific profile where available and a compute-capability
-default for unlisted devices. The H100 80 GB HBM3 profile requires 132 SMs.
-To check numerical accuracy and performance on your GPU and compiler stack,
-follow the
+It selects a device-specific profile where available and otherwise uses the
+compute-capability profile. The H100 80 GB HBM3 profile requires 132 SMs.
+To check accuracy and performance on your stack, see the
 [qualification guide](release_operations.md#qualify-aimnet2-optimized-inference).
 
 The optimized execution is a frozen snapshot for inference with first input
@@ -215,33 +214,19 @@ derivatives, including forces and stress. Pass `compile_derivatives=True` to
 `make_predictor` to compile the derivatives with the forward. Use canonical
 execution for parameter training or when optimized preparation is unavailable.
 
-The CuTe kernels use 32-bit offsets for ordinary batches and switch to
-64-bit offsets when a large tensor needs them. Atom IDs remain 32-bit
-integers. Available GPU memory usually determines how many atoms fit,
-especially when computing forces and stress.
+CuTe stages one padded neighbor row in shared memory. With a 48 KiB per-block
+limit, the maximum neighbor matrix width is 576 slots for the standard profile
+and 523 for the wider NSE profile used on Hopper and data-center Blackwell.
+Empty matrices and shapes that exceed the shared-memory or CUDA launch limits
+use the canonical kernels for that batch while retaining the frozen snapshot.
+The [capacity runner](benchmarks.md#compare-aimnet2-canonical-and-cute-efs)
+records the backend observed for each measured batch.
 
-In the forward pass, each CUDA thread block stages one padded row of the
-neighbor matrix in shared memory. The predictor uses canonical execution
-for a batch if the matrix is empty, a row is too wide for shared memory, or
-the number of blocks exceeds the CUDA grid limit. Execution reports describe
-the backend selected at setup. The
-[capacity runner](benchmarks.md#compare-aimnet2-canonical-and-cute-efs) records
-the backend observed for each measured batch.
-
-The kernels accept the atom count at runtime. Batches can reuse compiled
-kernels as the number of atoms changes. The first batch that needs 64-bit
-offsets can trigger compilation, as can a new neighbor matrix width. The
-width includes padding and determines how much shared memory a row needs.
-Compiled kernels stay cached for the life of the process. For variable
-batches, choose a few widths that cover the observed neighbor counts and use
-the smallest one that fits each batch. Keep `num_neighbors` equal to the
-actual counts.
-PyTorch can still select a new [compiled variant](compiled_calculations.md#understand-state-and-variants).
-
-The optimized snapshot owns model state. For NSE wB97M member 0,
-it also holds about 3 MiB of additional weights on the GPU. See the
-[release guide](release_operations.md#diagnose-aimnet2-nse-compilation) for the
-allocation details.
+Compiled CuTe kernels can be reused as the atom count changes. A new neighbor
+matrix width can trigger compilation. For variable batches, choose a few
+padded widths, use the smallest one that fits each batch, and keep
+`num_neighbors` equal to the actual counts. PyTorch can still select a new
+[compiled variant](compiled_calculations.md#understand-state-and-variants).
 
 ### AIMNet2 citations
 
