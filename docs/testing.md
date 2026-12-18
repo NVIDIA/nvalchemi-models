@@ -42,8 +42,23 @@ is distinct from numerical execution support, particularly for MACE and AIMNet2.
 
 ### Qualify trained MACE on A100 or H100
 
-The trained MPA0 parity cases are marked `slow`. Run the scoped qualifier on an
-A100 for `sm80` or an H100 for `sm90`:
+Use a native `.safetensors` converted from the catalogued `mace-mpa-0` source.
+To create it locally, set up the MACE interpreter using the
+[maintained conversion recipe](converting_models.md#use-a-maintained-recipe),
+then run this command from the repository root. It prints the native file path.
+
+```bash
+uv run --no-sync python -m tools.convert --model mace-mpa-0 \
+  --upstream-python "$PWD/.venvs/upstream/mace/bin/python"
+```
+
+Supply the trusted lowercase SHA-256 of the native file. The qualifier checks
+the file's bytes against that digest and checks the recorded upstream source
+digest against the [checkpoint catalog](../tools/checkpoints.v1.json) before
+loading the model.
+
+Run from the repository root in the CUDA development environment. Select `sm80`
+on A100 or `sm90` on H100.
 
 ```bash
 NVALCHEMI_MACE_GPU_CHECKPOINT=/path/to/mace-mpa-0.safetensors \
@@ -52,24 +67,23 @@ uv run --no-sync bash tools/ci/qualify_mace_gpu.sh \
   --architecture sm80 --junitxml reports/mace-sm80.xml
 ```
 
-Use `sm90` on H100. The path and native-file SHA-256 are supplied independently
-of source; the qualifier verifies the bytes and the native MACE envelope's
-upstream source digest against `tools/checkpoints.v1.json` before model loading.
-It runs exactly four named EF/EFS and separate/complete derivative cases in
-serial with `--require-cuda`, then checks that the separate JUnit report contains
-all four passes and no skips. Ordinary pytest skips the trained tests only when
-the checkpoint path is unset; when it is set, both environment variables and
-valid checkpoint provenance are required.
+The four cases compare optimized MACE with native eager MACE on periodic
+graphs. They cover energy and forces, with and without stress, using both
+`compile_derivatives=False` and `compile_derivatives=True`. The qualifier runs
+the cases in serial with `--require-cuda` and checks the JUnit report for four
+passes with zero skips.
 
-Regular pull-request GPU jobs use `cuda and not slow`; the scheduled job selects
-all CUDA tests. Without a configured checkpoint, the scheduled MACE parity cases
-skip and do not qualify the trained route.
+Ordinary pytest skips the trained cases if CUDA is unavailable, the device
+does not match the case's architecture, or the checkpoint path is unset. If
+selected cases reach checkpoint validation with a path set, a missing digest
+or invalid checkpoint fails them. Regular pull-request GPU jobs select
+`cuda and not slow`. The scheduled job selects all CUDA tests, so its trained
+MACE cases need a configured checkpoint to qualify that route.
 
-The CI workflow_dispatch form has an explicit `qualify_trained_mace` boolean.
-When enabled, the A100 and H100 qualification jobs download from the HTTPS URL
-in repository variable `NVALCHEMI_MACE_GPU_CHECKPOINT_URL` and verify against
-`NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256`. The standard CPU and GPU marker filters
-are unchanged.
+For manual GitHub CI runs, enable `qualify_trained_mace`. The A100 and H100
+qualification jobs download the native artifact from the HTTPS URL in the
+repository variable `NVALCHEMI_MACE_GPU_CHECKPOINT_URL` and verify it against
+`NVALCHEMI_MACE_GPU_CHECKPOINT_SHA256`.
 
 ## Family test design
 

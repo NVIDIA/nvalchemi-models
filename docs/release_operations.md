@@ -56,6 +56,10 @@ This command qualifies only the selected MACE entry. Select the remaining
 network-backed catalog entries and provide their family interpreters for broader
 candidate coverage. UMA local artifacts use the dedicated checks below.
 
+To check optimized MACE against native eager MACE, run the
+[trained MACE qualifier](testing.md#qualify-trained-mace-on-a100-or-h100)
+on A100 and H100.
+
 ## Qualify UMA outputs and training gradients
 
 These commands assume a trusted source at `checkpoints/uma-s-1p2p1.pt`, its native

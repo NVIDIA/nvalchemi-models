@@ -37,6 +37,28 @@ The maintained converter transfers the source's numerical tables and normalizes
 accepted source weights to float32. See the
 [conversion precision policy](converting_models.md#precision-policies).
 
+### Optimized inference
+
+[Optimized MACE execution](prepared_execution.md#use-optimized-mace-execution)
+requires an eligible float32 MACE-MPA-0 model in evaluation mode on a CUDA GPU
+with compute capability 8.0 or 9.0. It uses a frozen snapshot, supports energy
+and first-order geometry derivatives for forces and stress, and requires CUDA
+autocast to be disabled. An unsupported model or GPU causes preparation to fail.
+
+Supply positions and a source-sorted, full reciprocal COO neighbor list with
+at least one edge pair on every call. For each edge `(i, j, shift)`, include
+`(j, i, -shift)` with the same multiplicity. Graph indices and both signs of
+integer image shifts must fit in int32. Use a canonical predictor for zero-edge
+graphs. Predictor binding checks reciprocity on the example batch. By default,
+later calls rely on the neighbor-list producer to preserve this contract.
+An invalid list can be interpreted as a different graph. Load the model with
+`validate_inputs=True` to check reciprocity on every call.
+
+Reuse the example batch's species and system-partition tensors unchanged to
+use the fixed-system path. Positions and valid neighbor lists may change. To
+change the atom count, species, atom order or system partition, supply new
+metadata tensors. The predictor uses a live per-batch schedule for those inputs.
+
 ### MACE citations
 
 Reference implementation: [ACEsuit/mace](https://github.com/ACEsuit/mace).

@@ -4,11 +4,10 @@ For ordinary inference, use [load model, make predictor, predict](running_models
 Explicit preparation is an advanced option for controlling model-state ownership
 or sharing prepared state across predictors. Reports are optional diagnostics.
 
-`prepare_execution` creates a callable over a model's prepared input mapping.
-Choose live state to observe compatible in-place updates, or specialized state
-for an independent frozen snapshot. The default is `state="specialized"`.
-Set module modes before preparation. The
-source model remains the object used for optimizers and checkpoints.
+With `prepare_execution`, choose live state to observe compatible in-place
+updates, or specialized state for an independent frozen snapshot. The default
+is `state="specialized"`. Set module modes before preparation. The source model
+remains the object used for optimizers and checkpoints.
 
 ```python
 from nvalchemi_models.execution import prepare_execution
@@ -109,15 +108,18 @@ stored composition and conditioning. See [UMA model families](model_families.md#
 
 ## Use optimized MACE execution
 
-Bind an eligible float32 MACE-MPA-0 checkpoint in evaluation mode on a CUDA
-GPU with compute capability 8.0 or 9.0. Supply positions and a full reciprocal
-COO neighbor list with at least one edge pair. Use `make_predictor` to bind the
-optimized execution to the example system.
+On a supported GPU, continue the [MACE prediction example](running_models.md)
+using its `model`, `batch`, and `request`. Pass the prepared execution to
+`make_predictor` to bind it to the example batch. See the
+[optimized MACE requirements](model_families.md#optimized-inference) before
+reusing the predictor with new batches.
 
 ```python
-optimized = prepare_execution(mace_model, mode="optimized", state="specialized")
-predict_optimized = make_predictor(optimized, mace_batch, request)
-optimized_outputs = predict_optimized(mace_batch)
+from nvalchemi_models.execution import prepare_execution
+
+optimized = prepare_execution(model, mode="optimized", state="specialized")
+predict_optimized = make_predictor(optimized, batch, request)
+optimized_outputs = predict_optimized(batch)
 ```
 
 ## State ownership and updates
@@ -204,9 +206,11 @@ It remains supported by Models runners.
 
 ## Read the execution report
 
-The supported callable interface is `(inputs, *, halo=None)`, read-only `spec`,
-and a report with `state`, `derivatives` and `transforms`. Concrete callable and
-report classes, operation builders and detailed selection records are private.
+Prepared executions expose a read-only `spec` and a report with `state`,
+`derivatives` and `transforms`. Call a canonical execution directly with
+`(inputs, *, halo=None)`. Bind an optimized execution with `make_predictor`
+and pass raw batches to the predictor. Concrete callable and report classes,
+operation builders and detailed selection records are private.
 
 Preparation cannot make an unavailable device, backend or derivative route
 supported. Shared runners validate their requests. For a caller-owned compiled
