@@ -26,6 +26,7 @@ from nvalchemi_models.models.pet._neighbors import (
     _PreparedNeighbors,
     pack_neighbor_data,
     prepare_neighbor_data,
+    reverse_neighbor_slots,
     select_adaptive_neighbors,
     select_adaptive_neighbors_capped,
 )
@@ -803,8 +804,8 @@ class PETModel(NativeModelBase):
             Required atom, graph, neighbor, and vector tensors, plus optional
             ``matrix_distances``.
         check_values : bool, default=False
-            Enable eager membership, grouping, valid-prefix, finite-geometry,
-            and optional distance-agreement diagnostics.
+            Enable eager species, batch, neighbor, and geometry checks.
+            Every valid neighbor slot must have a distinct reciprocal slot.
 
         Raises
         ------
@@ -900,6 +901,17 @@ class PETModel(NativeModelBase):
                 vector_norms = torch.linalg.vector_norm(valid_vectors, dim=-1)
                 if not torch.allclose(valid_distances, vector_norms, rtol=1e-5, atol=1e-6):
                     raise ValueError("matrix_distances must match matrix_vectors norms")
+            # Check the original list before adaptive pruning can remove edges.
+            padded_neighbors = neighbors.masked_fill(~valid_prefix, num_atoms)
+            reverse = reverse_neighbor_slots(padded_neighbors, vectors.detach())
+            flat_slots = torch.arange(reverse.numel(), dtype=reverse.dtype, device=reverse.device)
+            reciprocal = (reverse != flat_slots) & (reverse[reverse] == flat_slots)
+            invalid = valid_prefix & ~reciprocal.reshape_as(valid_prefix)
+            if bool(invalid.any()):
+                atom, slot = invalid.nonzero()[0].tolist()
+                raise ValueError(
+                    f"neighbor at atom {atom}, slot {slot} must have a distinct reciprocal slot"
+                )
 
     def _combine(
         self,

@@ -218,6 +218,30 @@ class TestPETModel:
         with pytest.raises(ValueError, match="missing"):
             model(inputs)
 
+    def test_value_checks_reject_half_neighbor_list(self):
+        model = PETModel(_adaptive_config(), device="cpu", validate_inputs=True)
+        inputs = _water_inputs()
+        inputs["num_neighbors"] = torch.tensor([2, 1, 0], dtype=torch.int32)
+        inputs["neighbor_matrix"][1, 0] = inputs["neighbor_matrix"][1, 1]
+        inputs["matrix_vectors"][1, 0] = inputs["matrix_vectors"][1, 1]
+        model.validate_prepared_inputs(inputs)
+        with pytest.raises(ValueError, match="atom 0, slot 0.*reciprocal"):
+            model(inputs)
+
+    def test_value_checks_reject_duplicate_neighbor_slot(self, model):
+        inputs = _water_inputs()
+        inputs["neighbor_matrix"][0, 2] = inputs["neighbor_matrix"][0, 0]
+        inputs["matrix_vectors"][0, 2] = inputs["matrix_vectors"][0, 0]
+        inputs["num_neighbors"][0] = 3
+        with pytest.raises(ValueError, match="atom 0, slot 2.*reciprocal"):
+            model.validate_prepared_inputs(inputs, check_values=True)
+
+    def test_value_checks_accept_opposite_periodic_images(self, model):
+        inputs = _periodic_inputs(
+            torch.zeros(1, 3), torch.eye(3), torch.tensor([8], dtype=torch.int32), cutoff=1.1
+        )
+        model.validate_prepared_inputs(inputs, check_values=True)
+
     def test_state_dict_matches_v16_reference(self, model):
         metatrain_pet = pytest.importorskip("metatrain.pet")
         from metatrain.utils.architectures import get_default_hypers
