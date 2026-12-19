@@ -6,17 +6,102 @@
 from __future__ import annotations
 
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor, nn
 from torch.fx.experimental.proxy_tensor import get_innermost_proxy_mode
 
+from nvalchemi_models._runtime.compilation_context import trace_module_is_validated
+
 INT32_MAX = 2**31 - 1
 _DEFAULT_PATH_WIDTH = 128
 _SUPPORTED_BLOCK_K = frozenset({32, 64})
 TENSOR_ALIGNMENT = 16
+
+_HOOK_REGISTRIES = (
+    "_forward_pre_hooks",
+    "_forward_pre_hooks_with_kwargs",
+    "_forward_hooks",
+    "_forward_hooks_with_kwargs",
+    "_forward_hooks_always_called",
+    "_backward_pre_hooks",
+    "_backward_hooks",
+    "_state_dict_pre_hooks",
+    "_state_dict_hooks",
+    "_load_state_dict_pre_hooks",
+    "_load_state_dict_post_hooks",
+)
+
+
+def _require_cuda_tensor(name: str, tensor: torch.Tensor) -> None:
+    """Reject tensors that cannot be consumed by the CUDA-only backend."""
+    if tensor.device.type != "cuda":
+        raise ValueError(f"{name} must be a CUDA tensor")
+
+
+def validate_frozen_linear(
+    module: nn.Module,
+    *,
+    require_cuda_tensor: Callable[[str, torch.Tensor], None] = _require_cuda_tensor,
+) -> tuple[nn.Parameter, nn.Parameter | None]:
+    """Return the frozen CUDA parameters of a plain linear layer in eval mode."""
+    if type(module) is not nn.Linear:
+        raise TypeError(
+            "module must be exactly torch.nn.Linear; subclasses cannot be "
+            "converted without knowing their forward semantics"
+        )
+    if module.training:
+        raise RuntimeError("source nn.Linear must be in eval mode before conversion")
+    if "forward" in module.__dict__:
+        raise ValueError("source nn.Linear must not have a monkey-patched forward")
+    if set(module._parameters) != {"weight", "bias"}:
+        raise ValueError("source nn.Linear must register only weight and bias")
+    if module._buffers:
+        raise ValueError("source nn.Linear must not have registered buffers")
+    if module._modules:
+        raise ValueError("source nn.Linear must not have child modules")
+    if any(getattr(module, name, None) for name in _HOOK_REGISTRIES):
+        raise ValueError(
+            "source nn.Linear must not have module or state-dict hooks; "
+            "conversion would discard their semantics"
+        )
+
+    weight = module.weight
+    if not isinstance(weight, nn.Parameter):
+        raise TypeError("source nn.Linear weight must be an nn.Parameter")
+    if weight.requires_grad:
+        raise RuntimeError("source nn.Linear weight must be frozen (requires_grad=False)")
+    if weight.dtype != torch.float32:
+        raise TypeError("source nn.Linear weight must have dtype torch.float32")
+    if weight.ndim != 2 or tuple(weight.shape) != (
+        module.out_features,
+        module.in_features,
+    ):
+        raise ValueError("source nn.Linear weight shape does not match its feature sizes")
+    if module.in_features <= 0 or module.out_features <= 0:
+        raise ValueError("source nn.Linear feature sizes must be positive")
+    if any(stride <= 0 for stride in weight.stride()):
+        raise ValueError("source nn.Linear weight must have positive strides")
+    require_cuda_tensor("source nn.Linear weight", weight)
+
+    bias = module.bias
+    if bias is not None:
+        if not isinstance(bias, nn.Parameter):
+            raise TypeError("source nn.Linear bias must be an nn.Parameter or None")
+        if bias.requires_grad:
+            raise RuntimeError("source nn.Linear bias must be frozen (requires_grad=False)")
+        if bias.dtype != torch.float32:
+            raise TypeError("source nn.Linear bias must have dtype torch.float32")
+        if bias.ndim != 1 or tuple(bias.shape) != (module.out_features,):
+            raise ValueError("source nn.Linear bias shape does not match out_features")
+        if bias.device != weight.device:
+            raise ValueError("source nn.Linear weight and bias must share a CUDA device")
+        require_cuda_tensor("source nn.Linear bias", bias)
+
+    return weight, bias
 
 
 def require_plain_int(name: str, value: object, *, positive: bool = False) -> int:
@@ -389,6 +474,167 @@ def check_guard_versions(
             )
 
 
+def register_packed_parameter_guards(module: nn.Module, sources: list[Tensor]) -> tuple[int, ...]:
+    """Save version markers and tensor identities for compiled packed projections.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        Adapter on which to register non-persistent version sentinel buffers.
+    sources : list of torch.Tensor
+        Source parameters in the order used by the compiled guard.
+
+    Returns
+    -------
+    tuple of int
+        Alternating TensorImpl identities and data pointers for the source parameters.
+    """
+    identities = []
+    for index, source in enumerate(sources):
+        marker = TensorGuard.capture("packed parameter", source).version_sentinel
+        module.register_buffer(f"_parameter_sentinel_{index}", marker, persistent=False)
+        identities.extend((int(source._cdata), source.data_ptr()))
+    return tuple(identities)
+
+
+def packed_parameter_guard_inputs(
+    module: nn.Module, sources: list[Tensor], identities: tuple[int, ...]
+) -> tuple[list[Tensor], list[int] | None]:
+    """Pass live parameters and their saved version markers to a compiled kernel.
+
+    Parameters
+    ----------
+    module : torch.nn.Module
+        Adapter holding the registered version sentinel buffers.
+    sources : list of torch.Tensor
+        Live source parameters in registration order.
+    identities : tuple of int
+        Alternating TensorImpl identities and data pointers captured at registration.
+
+    Returns
+    -------
+    guards : list of torch.Tensor
+        Source parameters followed by their sentinels. Empty when the calculation
+        runner validates this FX trace copy.
+    guard_identities : list of int or None
+        Saved identities for direct Torch compilation. None during FX tracing
+        or when the calculation runner handles validation.
+    """
+    compiling = torch.compiler.is_compiling()
+    if not compiling and trace_module_is_validated(module):
+        return [], None
+    markers = [
+        getattr(module, f"_parameter_sentinel_{index}") for index in range(len(identities) // 2)
+    ]
+    # Symbolic FX capture can lift the original module's state into a graph
+    # traced from a copy. The calculation runner checks identity in that case.
+    return sources + markers, list(identities) if compiling else None
+
+
+def check_packed_parameter_bindings(
+    guards: list[Tensor],
+    identities: list[int] | None,
+    rebuild: str,
+) -> None:
+    """Check the live parameters against their saved identities and version markers.
+
+    Parameters
+    ----------
+    guards : list of torch.Tensor
+        Live source parameters followed by their independent version sentinels.
+    identities : list of int or None
+        Alternating saved TensorImpl identities and data pointers. None skips
+        identity checks while retaining version and frozen-state checks.
+    rebuild : str
+        Instructions for rebuilding stale state, included in error messages.
+
+    Returns
+    -------
+    None
+        Return normally when the packed parameter bindings remain valid.
+    """
+    if len(guards) % 2 or (identities is not None and len(guards) != len(identities)):
+        raise RuntimeError(f"packed parameters changed after preparation; {rebuild}")
+    count = len(guards) // 2
+    # The first half of the list contains live parameters. The second holds
+    # independent counters, so a uniform shift by the dispatcher cancels out.
+    for index in range(count):
+        source, marker = guards[index], guards[count + index]
+        if (
+            source.requires_grad
+            or source.is_inference()
+            or source._version != marker._version
+            or (
+                identities is not None
+                and (
+                    source._cdata != identities[2 * index]
+                    or source.data_ptr() != identities[2 * index + 1]
+                )
+            )
+        ):
+            raise RuntimeError(f"packed parameters changed after preparation; {rebuild}")
+
+
+def register_guarded_packed_op(
+    name: str,
+    kernel: Callable[..., Any],
+    fake_kernel: Callable[..., Any],
+    setup_context: Callable[..., None],
+    backward: Callable[..., tuple[Any, ...]],
+    *,
+    rebuild: str,
+) -> None:
+    """Add standalone checks while keeping the numerical operator's schema.
+
+    The two guard arguments come first so the kernel's optional output
+    arguments keep their defaults.
+
+    Parameters
+    ----------
+    name : str
+        Qualified custom operator name, including its namespace.
+    kernel : callable
+        Numerical implementation to run after checking the source parameters.
+    fake_kernel : callable
+        Fake implementation that describes outputs without running the kernel.
+    setup_context : callable
+        Autograd setup function receiving the numerical inputs and output.
+    backward : callable
+        Backward function accepting needs_input_grad for the numerical inputs.
+    rebuild : str
+        Instructions for rebuilding stale state, included in guard errors.
+
+    Returns
+    -------
+    None
+        Register the guarded operator, its fake implementation, and autograd support.
+    """
+    schema = torch.library.infer_schema(kernel, mutates_args=())
+
+    @torch.library.custom_op(
+        name,
+        mutates_args=(),
+        schema=f"(Tensor[] guard_tensors, SymInt[]? guard_identities, {schema[1:]}",
+    )
+    def guarded(guard_tensors, guard_identities, *args, **kwargs):
+        check_packed_parameter_bindings(guard_tensors, guard_identities, rebuild)
+        return kernel(*args, **kwargs)
+
+    @guarded.register_fake
+    def fake_guarded(guard_tensors, guard_identities, *args, **kwargs):
+        return fake_kernel(*args, **kwargs)
+
+    def setup_guarded_context(ctx, inputs, output):
+        ctx.guard_count = len(inputs[0])
+        setup_context(ctx, inputs[2:], output)
+
+    def guarded_backward(ctx, *grads):
+        kernel_grads = backward(ctx, *grads, needs_input_grad=ctx.needs_input_grad[2:])
+        return [None] * ctx.guard_count, None, *kernel_grads
+
+    guarded.register_autograd(guarded_backward, setup_context=setup_guarded_context)
+
+
 __all__ = (
     "CallCounters",
     "INT32_MAX",
@@ -396,11 +642,15 @@ __all__ = (
     "TENSOR_ALIGNMENT",
     "TensorGuard",
     "check_guard_versions",
+    "check_packed_parameter_bindings",
     "check_parameter_binding",
     "cuda_autocast_enabled",
     "custom_op_guard_state",
     "is_compiler_visible_tracing",
+    "packed_parameter_guard_inputs",
     "parameter_binding_metadata",
+    "register_guarded_packed_op",
+    "register_packed_parameter_guards",
     "require_plain_int",
     "validate_block_k",
     "validate_cuda_autocast_disabled",

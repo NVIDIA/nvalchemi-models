@@ -15,12 +15,14 @@ import torch
 pytest.importorskip("nvalchemi")
 
 from nvalchemi.data import AtomicData, Batch
+from nvalchemi.models.base import NeighborListFormat
 from nvalchemi.models.pipeline import PipelineGroup, PipelineModelWrapper
 
 import examples.toolkit_wrappers._common as toolkit_common
 from examples.toolkit_wrappers import (
     AIMNet2Wrapper,
     MACEWrapper,
+    PETWrapper,
     SevenNetWrapper,
     UMAWrapper,
 )
@@ -29,6 +31,7 @@ from nvalchemi_models.execution import DerivativeSupport, TransformSupport, prep
 from nvalchemi_models.geometry import coo_geometry, matrix_geometry
 from nvalchemi_models.models.aimnet2 import AIMNet2Model
 from nvalchemi_models.models.mace import MACEModel
+from nvalchemi_models.models.pet import PETConfig, PETModel
 from nvalchemi_models.models.sevennet import SevenNetModel
 from nvalchemi_models.models.uma import UMAConfig, UMAModel
 from nvalchemi_models.potentials import PotentialRequest
@@ -598,6 +601,72 @@ def test_matrix_wrapper_masks_padding_before_geometry() -> None:
 
     assert tuple(result) == ("energy", "forces", "stress")
     assert all(torch.isfinite(value).all() for value in result.values())
+
+
+@pytest.mark.parametrize("sizing", ["exact", "capped"])
+def test_pet_wrapper_matches_periodic_native_outputs(sizing: str) -> None:
+    config = PETConfig(
+        atomic_numbers=(1, 8),
+        d_pet=16,
+        d_node=16,
+        d_head=8,
+        d_feedforward=32,
+        num_heads=2,
+        num_attention_layers=1,
+        num_gnn_layers=1,
+        num_neighbors_adaptive=4,
+    )
+    native = PETModel(config, adaptive_sizing=sizing, device="cpu", validate_inputs=True).eval()
+    request = PotentialRequest(("energy", "forces", "stress", "neighbor_overflow"))
+    wrapper = PETWrapper(
+        native, execution=prepare_execution(native, state="live"), active_outputs=request.outputs
+    )
+    assert wrapper.native is native
+    neighbor_config = wrapper.model_config.neighbor_config
+    assert neighbor_config.format == NeighborListFormat.MATRIX
+    assert not neighbor_config.half_list
+    assert neighbor_config.cutoff == config.cutoff
+
+    raw = {
+        "positions": torch.tensor([[0.1, 0.0, 0.0], [7.0, 0.2, 0.0]]),
+        "atomic_numbers": torch.tensor([1, 8], dtype=torch.int32),
+        "cell": 8.0 * torch.eye(3).unsqueeze(0),
+        "pbc": torch.ones((1, 3), dtype=torch.bool),
+        "neighbor_matrix": torch.tensor([[1], [0]], dtype=torch.int32),
+        "num_neighbors": torch.ones(2, dtype=torch.int32),
+        "neighbor_matrix_shifts": torch.tensor([[[-1, 0, 0]], [[1, 0, 0]]], dtype=torch.int32),
+    }
+    inputs, geometry = matrix_geometry(
+        {
+            **raw,
+            "batch_idx": torch.zeros(2, dtype=torch.int32),
+            "batch_ptr": torch.tensor([0, 2], dtype=torch.int32),
+        },
+        forces=True,
+        stress=True,
+    )
+    expected = resolve_outputs(
+        native(inputs), geometry, request, spec=native.spec, create_graph=False, inputs=inputs
+    )
+    data = AtomicData(**{**raw, "atomic_numbers": raw["atomic_numbers"].long()})
+    torch.testing.assert_close(wrapper(data), expected)
+
+    pipeline_wrapper = PETWrapper(native, active_outputs=("energy",))
+    pipeline = PipelineModelWrapper(
+        groups=[PipelineGroup(steps=[pipeline_wrapper], use_autograd=True)]
+    )
+    pipeline.model_config.active_outputs = {"energy", "forces", "stress"}
+    pipeline_outputs = pipeline(data)
+    for name in ("energy", "forces", "stress"):
+        torch.testing.assert_close(pipeline_outputs[name], expected[name])
+
+    if sizing == "capped":
+        with pytest.raises(ValueError, match="parameter gradients"):
+            PETWrapper(native, training=True, active_outputs=("energy",))
+    else:
+        training = PETWrapper(native, training=True, active_outputs=("energy",))
+        training(data)["energy"].sum().backward()
+        assert any(parameter.grad is not None for parameter in native.parameters())
 
 
 def test_batch_preserves_system_count_and_rejects_mixed_uma_tasks() -> None:

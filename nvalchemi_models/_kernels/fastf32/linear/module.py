@@ -14,6 +14,10 @@ from torch.nn import functional as F
 from nvalchemi_models._kernels.fastf32.validation import (
     ParameterBinding,
     is_compiler_visible_tracing,
+    validate_frozen_linear,
+)
+from nvalchemi_models._kernels.fastf32.validation import (
+    _require_cuda_tensor as _require_cuda_tensor,
 )
 from nvalchemi_models._kernels.fastf32.validation import (
     validate_cuda_autocast_disabled as _validate_cuda_autocast_disabled,
@@ -34,89 +38,6 @@ _ParameterBinding = ParameterBinding
 
 
 _PATH_WIDTH = 128
-_HOOK_REGISTRIES = (
-    "_forward_pre_hooks",
-    "_forward_pre_hooks_with_kwargs",
-    "_forward_hooks",
-    "_forward_hooks_with_kwargs",
-    "_forward_hooks_always_called",
-    "_backward_pre_hooks",
-    "_backward_hooks",
-    "_state_dict_pre_hooks",
-    "_state_dict_hooks",
-    "_load_state_dict_pre_hooks",
-    "_load_state_dict_post_hooks",
-)
-
-
-def _require_cuda_tensor(name: str, tensor: torch.Tensor) -> None:
-    """Reject tensors that cannot be consumed by the CUDA-only backend."""
-    if tensor.device.type != "cuda":
-        raise ValueError(f"{name} must be a CUDA tensor")
-
-
-def _validate_plain_linear(
-    module: nn.Linear,
-    *,
-    require_cuda_tensor: Callable[[str, torch.Tensor], None],
-) -> tuple[nn.Parameter, nn.Parameter | None]:
-    """Validate conversion without changing any source-module state."""
-    if type(module) is not nn.Linear:
-        raise TypeError(
-            "module must be exactly torch.nn.Linear; subclasses cannot be "
-            "converted without knowing their forward semantics"
-        )
-    if module.training:
-        raise RuntimeError("source nn.Linear must be in eval mode before conversion")
-    if "forward" in module.__dict__:
-        raise ValueError("source nn.Linear must not have a monkey-patched forward")
-    if set(module._parameters) != {"weight", "bias"}:
-        raise ValueError("source nn.Linear must register only weight and bias")
-    if module._buffers:
-        raise ValueError("source nn.Linear must not have registered buffers")
-    if module._modules:
-        raise ValueError("source nn.Linear must not have child modules")
-    if any(getattr(module, name, None) for name in _HOOK_REGISTRIES):
-        raise ValueError(
-            "source nn.Linear must not have module or state-dict hooks; "
-            "conversion would discard their semantics"
-        )
-
-    weight = module.weight
-    if not isinstance(weight, nn.Parameter):
-        raise TypeError("source nn.Linear weight must be an nn.Parameter")
-    if weight.requires_grad:
-        raise RuntimeError("source nn.Linear weight must be frozen (requires_grad=False)")
-    if weight.dtype != torch.float32:
-        raise TypeError("source nn.Linear weight must have dtype torch.float32")
-    if weight.ndim != 2 or tuple(weight.shape) != (
-        module.out_features,
-        module.in_features,
-    ):
-        raise ValueError("source nn.Linear weight shape does not match its feature sizes")
-    if module.in_features <= 0 or module.out_features <= 0:
-        raise ValueError("source nn.Linear feature sizes must be positive")
-    if module.in_features % _PATH_WIDTH or module.out_features % _PATH_WIDTH:
-        raise ValueError("source nn.Linear feature sizes must be multiples of 128")
-    if any(stride <= 0 for stride in weight.stride()):
-        raise ValueError("source nn.Linear weight must have positive strides")
-    require_cuda_tensor("source nn.Linear weight", weight)
-
-    bias = module.bias
-    if bias is not None:
-        if not isinstance(bias, nn.Parameter):
-            raise TypeError("source nn.Linear bias must be an nn.Parameter or None")
-        if bias.requires_grad:
-            raise RuntimeError("source nn.Linear bias must be frozen (requires_grad=False)")
-        if bias.dtype != torch.float32:
-            raise TypeError("source nn.Linear bias must have dtype torch.float32")
-        if bias.ndim != 1 or tuple(bias.shape) != (module.out_features,):
-            raise ValueError("source nn.Linear bias shape does not match out_features")
-        if bias.device != weight.device:
-            raise ValueError("source nn.Linear weight and bias must share a CUDA device")
-        require_cuda_tensor("source nn.Linear bias", bias)
-
-    return weight, bias
 
 
 class FastF32Linear(nn.Linear):
@@ -172,10 +93,12 @@ class FastF32Linear(nn.Linear):
         # ``linear.py`` became the ``linear`` package.
         from nvalchemi_models._kernels.fastf32 import linear as linear_api
 
-        weight, bias = _validate_plain_linear(
+        weight, bias = validate_frozen_linear(
             module,
             require_cuda_tensor=linear_api._require_cuda_tensor,
         )
+        if module.in_features % _PATH_WIDTH or module.out_features % _PATH_WIDTH:
+            raise ValueError("source nn.Linear feature sizes must be multiples of 128")
         before = _ParameterBinding.capture(weight, bias)
 
         # torch.nn.Linear stores [output, input]; the shared planner consumes
