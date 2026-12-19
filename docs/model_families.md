@@ -17,13 +17,14 @@ weights retain the terms supplied with their upstream checkpoint.
 | `models.uma` | `UMAModel`, `UMAConfig` | COO `[2,E]` | Task; optional charge and spin |
 | `models.sevennet` | `SevenNetModel`, `SevenNetConfig` | COO `[2,E]` | Task for multimodal checkpoints |
 | `models.aimnet2` | `AIMNet2Model`, `AIMNet2Config` | Matrix `[N,K]` | Charge; spin for NSE |
+| `models.pet` | `PETModel`, `PETConfig` | Full directed matrix `[N,K]` | None |
 
 The module paths above are relative to `nvalchemi_models`. Raw calls return
 float64 `atomic_energies [N]` and `energy [B,1]`. Shared runners add conservative
 forces and stress. CPU construction or checkpoint loading does not imply CPU
-execution support. MACE and AIMNet2 numerical routes use CUDA; SevenNet and UMA
-have selected CPU coverage, while real compiled family integration is qualified
-on CUDA. Consult the selected execution's support declarations for the route used.
+execution support. MACE and AIMNet2 numerical routes use CUDA. PET, SevenNet and
+UMA have selected CPU coverage. Compiled family integration is qualified on CUDA.
+Consult the selected execution's support declarations for the route used.
 
 ## MACE
 
@@ -210,6 +211,78 @@ an NSE checkpoint entry. Consult the
 [base model card](https://huggingface.co/isayevlab/aimnet2-wb97m-d3) and the
 [upstream model guide](https://isayevlab.github.io/aimnetcentral/models/guide/)
 for model-specific sources, ensemble members, citations, and weight terms.
+
+## PET
+
+The Point Edge Transformer (PET) applies attention to each atom and its neighbor
+edges, then exchanges information between opposite edges. `PETConfig` defines the
+supported elements, transformer layers, cutoff and energy calibration. The native
+implementation supports the feed-forward featurizer. PET-MOLS S v1.1.0 requires
+the residual featurizer, which is currently unsupported.
+
+Supply a [matrix neighbor list](runtime_contract.md#matrix-geometry) with valid
+entries packed at the start of each row. Every valid edge needs a reverse edge
+with the opposite displacement, including the opposite image shift for periodic
+neighbors. Use `model.spec` to obtain the list cutoff.
+
+PET uses float32 neural computation and float64 calibrated atomic and total
+energies. Shared runners derive conservative forces and stress from the energy.
+Predictions can depend on orientation by default. Set `rotational_average_order`
+to average over a fixed set of rotations and reflections. Higher orders cost
+more, and orders above zero require SciPy to build the quadrature.
+
+### Adaptive cutoffs
+
+When `num_neighbors_adaptive` is set, PET chooses a cutoff for each atom within
+the configured maximum. `adaptive_sizing` controls how the kept neighbors are
+sized.
+
+The default, `"exact"`, keeps every edge inside the adaptive cutoffs and sizes
+its tensors to the kept counts on every call. One compiled graph serves changing
+neighbor counts, but reading the counts costs one device-to-host copy per call,
+which rules out CUDA graphs. Exact sizing does not support
+`rotational_average_order` yet.
+
+`"capped"` sizing reserves space for edges up front, based on two limits.
+`max_adaptive_neighbors` limits how many neighbors each atom can retain, and
+`adaptive_edge_budget` is a per-atom allowance pooled across the batch.
+For `N` atoms and input matrix width `K`, PET reserves
+`N * min(adaptive_edge_budget, max_adaptive_neighbors, K)` edge rows using the
+resolved limits. Unused rows serve as padding. If an atom exceeds its neighbor
+limit or the batch runs out of edge rows, PET drops the excess edges and flags
+the affected systems.
+
+When both limits are unset, PET's `model.make_predictor` sizes them from its
+example batch by default. This call also raises on overflow.
+
+```python
+predictor = model.make_predictor(example_batch, request, raise_on_overflow=True)
+```
+
+Include `neighbor_overflow` in the prediction request to get one boolean flag
+per system. A true flag means the prediction used a truncated edge list.
+Rerun that system with larger limits or exact sizing where supported.
+
+Training runners require `adaptive_sizing="exact"` when adaptive cutoffs are
+enabled. Capped predictors can still compute forces and stress. Without
+adaptive cutoffs, `adaptive_sizing` has no effect.
+
+### PET citations
+
+The upstream reference implementation is [PET in metatrain](https://github.com/metatensor/metatrain/tree/main/src/metatrain/pet).
+Cite Sergey Pozdnyakov and Michele Ceriotti's NeurIPS 2023 paper for the original
+architecture, [Smooth, Exact Rotational Symmetrization for Deep Learning on Point Clouds](https://arxiv.org/abs/2305.19302).
+
+- For PET-MAD 1.5 or 1.6, also cite Cesare Malosso et al.
+  [High-quality, high-information datasets for universal atomistic machine learning](https://arxiv.org/abs/2603.02089).
+- For the current UPET architecture, PET-OMat or PET-SPICE, also cite Filippo Bigi et al.
+  [Pushing the limits of unconstrained machine-learned interatomic potentials](https://arxiv.org/abs/2601.16195).
+
+For checkpoint-specific citations and pretrained weights, see the
+[UPET citation guide](https://github.com/lab-cosmo/upet#citing-upet-models) and
+[UPET checkpoint repository](https://huggingface.co/lab-cosmo/upet). Load native
+PET safetensors with `load_model` or `PETModel.from_checkpoint`. Upstream PET
+weights require a [custom conversion recipe](converting_models.md#write-a-complete-custom-recipe).
 
 ## Shared numerical references
 

@@ -16,20 +16,26 @@ from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 import nvalchemi_models._kernels.fastf32.linear.plan as plan_api
 import nvalchemi_models._kernels.fastf32.runtime as runtime_api
+from nvalchemi_models._kernels.fastf32._backend_contract import GroupedGemmBackendSpec
 from nvalchemi_models._kernels.fastf32.linear import custom_ops as custom_ops_api
-from nvalchemi_models._kernels.fastf32.linear._backend_contract import BackendSpec
+from nvalchemi_models._kernels.fastf32.registry import SM80, SM90
 
 
 def test_exact_shared_registry_does_not_import_fallbacks() -> None:
     from nvalchemi_models._kernels.fastf32 import registry
     from nvalchemi_models._kernels.fastf32.sm80 import backend
 
-    modules = {(8, 0): backend.__name__}
-    assert registry.load_backend_spec((8, 0), modules, BackendSpec) is backend.BACKEND
+    modules = {SM80: backend.__name__}
+    assert (
+        registry.load_backend_spec(SM80, modules, GroupedGemmBackendSpec, export="GROUPED_GEMM")
+        is backend.GROUPED_GEMM
+    )
     with pytest.raises(RuntimeError, match="no native backend for sm_86"):
-        registry.load_backend_spec((8, 6), modules, BackendSpec)
+        registry.load_backend_spec((8, 6), modules, GroupedGemmBackendSpec)
     with pytest.raises(RuntimeError, match=r"declares \(8, 0\), expected \(9, 0\)"):
-        registry.load_backend_spec((9, 0), {(9, 0): backend.__name__}, BackendSpec)
+        registry.load_backend_spec(
+            SM90, {SM90: backend.__name__}, GroupedGemmBackendSpec, export="GROUPED_GEMM"
+        )
 
 
 def test_kernel_compile_cache_logs_only_successive_cold_attempts(caplog) -> None:
@@ -127,8 +133,8 @@ def test_public_kernel_cache_clear_is_explicit_and_local() -> None:
 @pytest.mark.parametrize(
     ("name", "capability", "scheduler_limit"),
     (
-        ("sm80", (8, 0), "max_active_ctas"),
-        ("sm90", (9, 0), "max_active_clusters"),
+        ("sm80", SM80, "max_active_ctas"),
+        ("sm90", SM90, "max_active_clusters"),
     ),
     ids=("sm80", "sm90"),
 )
@@ -217,10 +223,10 @@ def _backend(
     *,
     name: str = "test",
     persistent_cta_caps: tuple[tuple[int, int], ...] = ((32, 2), (64, 1)),
-) -> BackendSpec:
-    return BackendSpec(
+) -> GroupedGemmBackendSpec:
+    return GroupedGemmBackendSpec(
         name=name,
-        capability=(8, 0),
+        capability=SM80,
         grouped_gemm_module="test.grouped_gemm",
         grouped_gemm_runtime_name="test_runtime",
         persistent_cta_caps=persistent_cta_caps,
@@ -281,12 +287,12 @@ def test_architecture_resource_limits_are_rejected_during_preparation(
 def test_preparation_imports_and_validates_selected_complete_kernel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    imported: list[tuple[BackendSpec, str]] = []
+    imported: list[tuple[GroupedGemmBackendSpec, str]] = []
     backend = _backend()
     monkeypatch.setattr(plan_api, "get_backend", lambda _device: backend)
     monkeypatch.setattr(runtime_api, "require_cute_runtime", lambda _device: None)
 
-    def import_component(spec: BackendSpec, attribute: str) -> SimpleNamespace:
+    def import_component(spec: GroupedGemmBackendSpec, attribute: str) -> SimpleNamespace:
         imported.append((spec, attribute))
         return SimpleNamespace(CUTE_AVAILABLE=True, run_direction=lambda: None)
 

@@ -58,6 +58,13 @@ UMA saves its live charge and spin-multiplicity defaults. A merged UMA model
 also saves its merged representation and fixed conditioning, including required
 frozen parameters. Loading does not reconstruct discarded experts.
 
+PET saves the model's rotational averaging order, adaptive sizing mode
+(`adaptive_sizing`, `"exact"` by default), and adaptive neighbor limits in its
+construction record. `PETModel.from_checkpoint` restores the saved
+`adaptive_sizing`. With capped sizing and no saved limits,
+`PETModel.make_predictor` sizes the limits from its example batch for that
+predictor only; they are not written to the model or its checkpoint.
+
 Before writing, `save_model` constructs a temporary model from the exported
 construction and checks that its parameter inventory and aliasing match the live
 model. The temporary model uses a live canonical tensor's device, or the model's
@@ -70,12 +77,13 @@ intact. Coordinate application writes to the same explicit destination.
 
 ## Reconstruct an architecture
 
-The four built-in construction records live in public checkpoint modules:
+The built-in construction records live in public checkpoint modules:
 
 | Module | Record |
 | --- | --- |
 | `nvalchemi_models.models.aimnet2.checkpoint` | `AIMNet2Construction` |
 | `nvalchemi_models.models.mace.checkpoint` | `MACEConstruction` |
+| `nvalchemi_models.models.pet.checkpoint` | `PETConstruction` |
 | `nvalchemi_models.models.sevennet.checkpoint` | `SevenNetConstruction` |
 | `nvalchemi_models.models.uma.checkpoint` | `UMAConstruction` |
 

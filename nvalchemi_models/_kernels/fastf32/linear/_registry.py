@@ -10,8 +10,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from nvalchemi_models._kernels.fastf32.linear._backend_contract import BackendSpec
-from nvalchemi_models._kernels.fastf32.registry import SM80, SM90, load_backend_spec
+from nvalchemi_models._kernels.fastf32._backend_contract import GroupedGemmBackendSpec
+from nvalchemi_models._kernels.fastf32.registry import (
+    BACKEND_MODULES,
+    SM80,
+    SM90,
+    load_backend_spec,
+)
 from nvalchemi_models._kernels.fastf32.registry import (
     import_backend_component as _import_backend_component,
 )
@@ -20,10 +25,7 @@ from nvalchemi_models._kernels.fastf32.runtime import device_capability
 if TYPE_CHECKING:
     from types import ModuleType
 
-_BACKEND_MODULES = {
-    SM80: "nvalchemi_models._kernels.fastf32.sm80.backend",
-    SM90: "nvalchemi_models._kernels.fastf32.sm90.backend",
-}
+_BACKEND_MODULES = {capability: BACKEND_MODULES[capability] for capability in (SM80, SM90)}
 
 
 def supports_capability(capability: tuple[int, int]) -> bool:
@@ -37,16 +39,18 @@ def supported_capabilities() -> tuple[tuple[int, int], ...]:
 
 
 @cache
-def _load_backend(capability: tuple[int, int]) -> BackendSpec:
-    return load_backend_spec(capability, _BACKEND_MODULES, BackendSpec)
+def _load_backend(capability: tuple[int, int]) -> GroupedGemmBackendSpec:
+    return load_backend_spec(
+        capability, _BACKEND_MODULES, GroupedGemmBackendSpec, export="GROUPED_GEMM"
+    )
 
 
-def get_backend_for_capability(capability: tuple[int, int]) -> BackendSpec:
+def get_backend_for_capability(capability: tuple[int, int]) -> GroupedGemmBackendSpec:
     """Resolve one backend from an already queried exact CUDA capability."""
     return _load_backend(capability)
 
 
-def get_backend(device: torch.device) -> BackendSpec:
+def get_backend(device: torch.device) -> GroupedGemmBackendSpec:
     """Resolve one native backend without importing another architecture."""
     if not isinstance(device, torch.device):
         device = torch.device(device)
@@ -64,10 +68,10 @@ def get_backend_name(device: torch.device) -> str:
     return backend.name
 
 
-def import_backend_component(backend: BackendSpec, attribute: str) -> ModuleType:
+def import_backend_component(backend: GroupedGemmBackendSpec, attribute: str) -> ModuleType:
     """Lazily import one component declared by ``backend``."""
-    if not isinstance(backend, BackendSpec):
-        raise TypeError("backend must be a BackendSpec")
+    if not isinstance(backend, GroupedGemmBackendSpec):
+        raise TypeError("backend must be a GroupedGemmBackendSpec")
     return _import_backend_component(backend, attribute)
 
 

@@ -159,6 +159,7 @@ several relations, but a caller-owned calculation must prepare those relations.
 | Derived `forces` | `[N,3]` | eV/Å | float32 |
 | Derived `stress` | `[B,3,3]` | eV/Å³ | float32 |
 | AIMNet2 `charges`, NSE `spin_charges` | `[N]` | elementary charge | float32 |
+| PET `neighbor_overflow` with adaptive cutoffs | `[B]` | — | bool |
 
 Conservative forces are `-dE/dpositions`. Stress is tensile-positive: the energy
 derivative under symmetric affine deformation of positions and cell, divided by

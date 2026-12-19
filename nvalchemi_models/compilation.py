@@ -23,7 +23,10 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.utils._sympy import functions as _sympy_functions
 
-from nvalchemi_models._runtime.compilation_context import capture_derivative_route
+from nvalchemi_models._runtime.compilation_context import (
+    capture_derivative_route,
+    use_validated_trace_modules,
+)
 from nvalchemi_models._runtime.compile import _preserve_rng_state, create_compiled_runner
 from nvalchemi_models._runtime.module_guard import _class_attribute
 from nvalchemi_models.execution import (
@@ -555,6 +558,47 @@ def _state_names_and_values(
             names.append(name)
             values.append(tensor)
     return tuple(names), tuple(values), indices
+
+
+def _capture_prepared_parameter_sources(
+    calculation: nn.Module, state_indices: dict[int, int], frozen_modules: frozenset[int]
+) -> tuple[frozenset[int], tuple[tuple[torch.Tensor, int, int], ...]]:
+    """Keep one replay check per registered parameter backing prepared state.
+
+    An adapter opts in through ``_prepared_parameter_sources()``, which first
+    checks its bindings against the state it prepared. The existing replay
+    signature guards registration identity. The checks here cover values and
+    storage pointers. Private optimized owners are already validated at setup.
+    """
+    managed_modules = set(frozen_modules)
+    parameters: dict[int, tuple[torch.Tensor, int, int]] = {}
+    for module in calculation.modules():
+        if id(module) in frozen_modules:
+            continue
+        sources = getattr(module, "_prepared_parameter_sources", None)
+        if not callable(sources):
+            continue
+        tensors = tuple(sources())
+        if not all(id(tensor) in state_indices for tensor in tensors):
+            continue
+        managed_modules.add(id(module))
+        for tensor in tensors:
+            identity = id(tensor)
+            if identity not in parameters:
+                parameters[identity] = tensor, tensor._version, tensor.data_ptr()
+    return frozenset(managed_modules), tuple(parameters.values())
+
+
+def _check_prepared_parameter_sources(
+    parameters: tuple[tuple[torch.Tensor, int, int], ...],
+) -> None:
+    """Reject stale prepared state before replaying a managed graph."""
+    for tensor, version, pointer in parameters:
+        if tensor._version != version or tensor.data_ptr() != pointer:
+            raise RuntimeError(
+                "packed parameters changed after preparation; rebuild the prepared model "
+                "and compiled calculation"
+            )
 
 
 def _replay_state_signature(
@@ -1198,6 +1242,7 @@ def _trace_variant(
     example_batch: Mapping[str, torch.Tensor],
     participants: tuple[tuple[DerivativeSupport, TransformSupport], ...],
     requested_fullgraph: bool,
+    managed_modules: frozenset[int],
 ) -> tuple[Callable[..., Any], tuple[str, ...], tuple[int, ...], bool, tuple[_ShapeGuard, ...]]:
     """Symbolically capture, validate, and compile one tensor-key variant.
 
@@ -1211,6 +1256,8 @@ def _trace_variant(
         Declarations used to validate the route and required graph mode.
     requested_fullgraph : bool
         Whether the caller additionally requires a single compiled graph.
+    managed_modules : frozenset of int
+        Module identities whose prepared state is checked outside FX.
 
     Returns
     -------
@@ -1268,6 +1315,11 @@ def _trace_variant(
         immutable_declarations,
     )
     trace_module = copy.deepcopy(calculation, immutable_declarations)
+    validated_trace_modules = frozenset(
+        id(clone)
+        for identity in managed_modules
+        if (clone := immutable_declarations.get(identity)) is not None and id(clone) != identity
+    )
     original_trace_state = _registered_state_identity(trace_module)
     original_trace_signature = _state_signature(trace_module)
     trace_executions = _prepared_executions(trace_module)
@@ -1293,7 +1345,7 @@ def _trace_variant(
         """Invoke the trace copy with tensors in sorted input-key order."""
         return trace_module(dict(zip(keys, values, strict=True)))
 
-    with capture_derivative_route() as route:
+    with capture_derivative_route() as route, use_validated_trace_modules(validated_trace_modules):
         with torch.enable_grad():
             graph = make_fx(
                 numerical,
@@ -1433,7 +1485,8 @@ def compile_calculation(
     Input variant selection checks same-object relationships and shape and stride
     predicates observed during symbolic tracing. Structural variants build separate
     graphs; matching variants reuse their graph with current registered parameters and buffers.
-    In-place numeric state updates remain live.
+    In-place numeric state updates remain live for ordinary state. Adapters
+    with prepared weights can require their source parameters to stay fixed.
     The complete calculation, including geometry construction, model execution,
     external terms, and requested derivatives, belongs inside ``forward``.
     Inputs are tensor-only; normalize Python batch sizing at the caller boundary.
@@ -1489,7 +1542,10 @@ def compile_calculation(
     replay_signature = (
         _replay_state_signature(calculation, frozen_modules) if frozen_modules else None
     )
-    _, state_values, _ = _state_names_and_values(calculation)
+    _, state_values, state_indices = _state_names_and_values(calculation)
+    managed_modules, prepared_sources = _capture_prepared_parameter_sources(
+        calculation, state_indices, frozen_modules
+    )
     # Frozen owners are sealed at setup, so retain their allocation identities
     # without rereading every private tensor on replay. The remaining raw live
     # tensors retain identity under the replay metadata guard; read their
@@ -1529,12 +1585,13 @@ def compile_calculation(
             # This setup must not consume the caller's numerical RNG stream.
             with _preserve_rng_state(devices=sorted(devices), always_restore=True):
                 runner, keys, state_inputs, _, shape_guards = _trace_variant(
-                    calculation, batch, participants, fullgraph
+                    calculation, batch, participants, fullgraph, managed_modules
                 )
         else:
             runner, keys, state_inputs, _, shape_guards = _trace_variant(
-                calculation, batch, participants, fullgraph
+                calculation, batch, participants, fullgraph, managed_modules
             )
+        _check_prepared_parameter_sources(prepared_sources)
         return runner, keys, state_inputs, shape_guards
 
     initial_key = _variant_key(example_batch)
@@ -1552,6 +1609,7 @@ def compile_calculation(
             raise RuntimeError(
                 "calculation state, module structure or mode changed; rebuild the compiler"
             )
+        _check_prepared_parameter_sources(prepared_sources)
         for execution in prepared_executions:
             execution.validate_state()
 
@@ -1572,6 +1630,7 @@ def compile_calculation(
             raise RuntimeError(
                 "calculation state, module structure or mode changed; rebuild the compiler"
             )
+        _check_prepared_parameter_sources(prepared_sources)
         for execution, signature in specialized_signatures:
             if execution._report.mode == "optimized":
                 # Context restrictions remain live even though immutable state
