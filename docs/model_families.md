@@ -243,12 +243,25 @@ neighbor counts, but reading the counts costs one device-to-host copy per call,
 which rules out CUDA graphs. Exact sizing does not support
 `rotational_average_order` yet.
 
-`"capped"` keeps tensor shapes static. `max_adaptive_neighbors` caps the kept
-neighbors per atom and `adaptive_edge_budget` caps the packed edges per batch.
-When both are unset, `PETModel.make_predictor` sizes them from its example
-batch. Later batches that exceed the limits lose edges. Request
-`neighbor_overflow [B]` to find affected systems, or pass
-`raise_on_overflow=True` to the predictor factory to raise instead.
+`"capped"` sizing reserves space for edges up front, based on two limits.
+`max_adaptive_neighbors` limits how many neighbors each atom can retain, and
+`adaptive_edge_budget` is a per-atom allowance pooled across the batch.
+For `N` atoms and input matrix width `K`, PET reserves
+`N * min(adaptive_edge_budget, max_adaptive_neighbors, K)` edge rows using the
+resolved limits. Unused rows serve as padding. If an atom exceeds its neighbor
+limit or the batch runs out of edge rows, PET drops the excess edges and flags
+the affected systems.
+
+When both limits are unset, PET's `model.make_predictor` sizes them from its
+example batch by default. This call also raises on overflow.
+
+```python
+predictor = model.make_predictor(example_batch, request, raise_on_overflow=True)
+```
+
+Include `neighbor_overflow` in the prediction request to get one boolean flag
+per system. A true flag means the prediction used a truncated edge list.
+Rerun that system with larger limits or exact sizing where supported.
 
 Training runners require `adaptive_sizing="exact"` when adaptive cutoffs are
 enabled. Capped predictors can still compute forces and stress. Without
