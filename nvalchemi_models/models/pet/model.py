@@ -452,20 +452,26 @@ class PETModel(NativeModelBase):
 
     @torch.no_grad()
     def adaptive_neighbor_counts(self, inputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        """Count the edges every atom of a batch keeps under adaptive cutoffs.
+        """Count how many edges each atom keeps under adaptive cutoffs.
 
-        Use it to size ``max_adaptive_neighbors`` (from the largest count) and
-        ``adaptive_edge_budget`` (from the mean) for a known workload. Run it
-        on representative batches, add headroom, and rebuild the model::
+        For a representative raw batch, use the largest count to size
+        ``max_adaptive_neighbors`` and the mean to size ``adaptive_edge_budget``.
+        Add headroom and rebuild with capped sizing::
 
-            counts = model.adaptive_neighbor_counts(batch)
+            import math
+
+            from nvalchemi_models.geometry import matrix_geometry
+
+            inputs, _ = matrix_geometry(batch)
+            counts = model.adaptive_neighbor_counts(inputs)
             construction = model.export_construction().model_copy(
                 update={
+                    "adaptive_sizing": "capped",
                     "max_adaptive_neighbors": int(counts.max()) + 4,
-                    "adaptive_edge_budget": math.ceil(1.1 * counts.float().mean()),
+                    "adaptive_edge_budget": max(1, math.ceil(1.1 * counts.float().mean())),
                 }
             )
-            sized = PETModel.from_construction(construction)
+            sized = PETModel.from_construction(construction, device=model.device)
             sized.load_state_dict(model.state_dict())
 
         Parameters
