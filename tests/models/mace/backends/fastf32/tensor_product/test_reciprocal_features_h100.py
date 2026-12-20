@@ -15,6 +15,7 @@ from nvalchemi_models.models.mace._kernels.tensor_product.i1_fused import (
     i1_fused_pair_feature_forward,
 )
 from nvalchemi_models.models.mace._kernels.tensor_product.reciprocal_features import (
+    pair_feature_edge_vjp,
     pair_feature_node_edge_vjp,
     pair_feature_tensor_product_forward,
     pair_feature_weight_vjp,
@@ -198,7 +199,7 @@ def test_direct_pair_features_match_expanded_reference_across_dynamic_graphs(
             descriptor,
             channels,
         )
-        actual_node, actual_edge = pair_feature_node_edge_vjp(
+        vjp_inputs = (
             grad_output,
             pair_weights.detach(),
             node_features.detach(),
@@ -208,9 +209,12 @@ def test_direct_pair_features_match_expanded_reference_across_dynamic_graphs(
             descriptor,
             channels,
         )
+        actual_node, actual_edge = pair_feature_node_edge_vjp(*vjp_inputs)
+        edge_only = pair_feature_edge_vjp(*vjp_inputs)
         torch.cuda.synchronize()
 
         torch.testing.assert_close(actual_output, expected[0], rtol=5e-5, atol=5e-5)
         torch.testing.assert_close(actual_weight, expected[1], rtol=3e-5, atol=3e-5)
         torch.testing.assert_close(actual_node, expected[2], rtol=5e-5, atol=5e-5)
         torch.testing.assert_close(actual_edge, expected[3], rtol=5e-5, atol=5e-5)
+        torch.testing.assert_close(edge_only, expected[3], rtol=5e-5, atol=5e-5)

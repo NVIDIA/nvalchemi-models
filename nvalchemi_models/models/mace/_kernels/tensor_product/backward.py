@@ -223,6 +223,31 @@ if CUTE_AVAILABLE:
             self.spec = spec
 
         @cute.jit
+        def edge_only(
+            self,
+            mWeight: cute.Tensor,
+            mNode: cute.Tensor,
+            mPairEdge: cute.Tensor,
+            mGradOutput: cute.Tensor,
+            mSender: cute.Tensor,
+            mReceiver: cute.Tensor,
+            mGradPairEdge: cute.Tensor,
+            stream: CUstream,
+        ) -> None:
+            """Specialize away dNode for frozen species features."""
+            self(
+                mWeight,
+                mNode,
+                mPairEdge,
+                mGradOutput,
+                mSender,
+                mReceiver,
+                None,
+                mGradPairEdge,
+                stream,
+            )
+
+        @cute.jit
         def __call__(
             self,
             mWeight: cute.Tensor,
@@ -231,7 +256,7 @@ if CUTE_AVAILABLE:
             mGradOutput: cute.Tensor,
             mSender: cute.Tensor,
             mReceiver: cute.Tensor,
-            mGradNode: cute.Tensor,
+            mGradNode: cute.Tensor | None,
             mGradPairEdge: cute.Tensor,
             stream: CUstream,
         ) -> None:
@@ -259,7 +284,7 @@ if CUTE_AVAILABLE:
             mGradOutput: cute.Tensor,
             mSender: cute.Tensor,
             mReceiver: cute.Tensor,
-            mGradNode: cute.Tensor,
+            mGradNode: cute.Tensor | None,
             mGradPairEdge: cute.Tensor,
         ) -> None:
             lane, _, _ = cute.arch.thread_idx()
@@ -286,8 +311,9 @@ if CUTE_AVAILABLE:
                 cutlass.Float32,
             )
 
-            for edge_segment in cutlass.range_constexpr(self.spec.edge_segments):
-                pair_edge_values[edge_segment] = mPairEdge[(pair, edge_segment)]
+            if cutlass.const_expr(mGradNode is not None):
+                for edge_segment in cutlass.range_constexpr(self.spec.edge_segments):
+                    pair_edge_values[edge_segment] = mPairEdge[(pair, edge_segment)]
             grad_pair_edge_values.fill(0.0)
 
             for pair_side in cutlass.range_constexpr(2):
@@ -300,7 +326,8 @@ if CUTE_AVAILABLE:
                         node_values[node_segment] = mNode[
                             (source, node_segment * self.spec.channels + channel)
                         ]
-                    grad_node_values.fill(0.0)
+                    if cutlass.const_expr(mGradNode is not None):
+                        grad_node_values.fill(0.0)
 
                     for run_index in cutlass.range_constexpr(len(self.spec.weight_runs)):
                         run = self.spec.weight_runs[run_index]
@@ -320,29 +347,29 @@ if CUTE_AVAILABLE:
                             channel_factor = weight_grad_products[
                                 run.output_slots[path_index]
                             ] * cutlass.Float32(path.coefficient)
-                            edge_value = pair_edge_values[path.edge]
-                            if cutlass.const_expr(_SH_PARITY[path.edge] < 0):
-                                if pair_side == 1:
-                                    edge_value = -edge_value
-                            grad_node_values[path.node] += channel_factor * edge_value
+                            if cutlass.const_expr(mGradNode is not None):
+                                edge_value = pair_edge_values[path.edge]
+                                if cutlass.const_expr(_SH_PARITY[path.edge] < 0):
+                                    if pair_side == 1:
+                                        edge_value = -edge_value
+                                grad_node_values[path.node] += channel_factor * edge_value
                             pair_edge_factor = channel_factor * node_values[path.node]
                             if cutlass.const_expr(_SH_PARITY[path.edge] < 0):
                                 if pair_side == 1:
                                     pair_edge_factor = -pair_edge_factor
                             grad_pair_edge_values[path.edge] += pair_edge_factor
 
-                    node_row_base = source * self.spec.node_width + channel
-                    for node_segment in cutlass.range_constexpr(self.spec.node_segments):
-                        cute.arch.atomic_add(
-                            (
+                    if cutlass.const_expr(mGradNode is not None):
+                        node_row_base = source * self.spec.node_width + channel
+                        for node_segment in cutlass.range_constexpr(self.spec.node_segments):
+                            cute.arch.atomic_add(
                                 mGradNode.iterator
                                 + node_row_base
-                                + node_segment * self.spec.channels
-                            ),
-                            grad_node_values[node_segment],
-                            sem="relaxed",
-                            scope="gpu",
-                        )
+                                + node_segment * self.spec.channels,
+                                grad_node_values[node_segment],
+                                sem="relaxed",
+                                scope="gpu",
+                            )
 
             for edge_segment in cutlass.range_constexpr(self.spec.edge_segments):
                 reduced = cute.arch.warp_reduction_sum(
@@ -447,6 +474,7 @@ def _get_compiled(key: _CompileKey) -> Any:
 def _pair_compile_key(
     tensors: tuple[torch.Tensor, ...],
     spec: EdgeOwnedVJPSpec,
+    compute_node_grad: bool,
 ) -> _CompileKey:
     device_index = tensors[0].device.index
     if device_index is None:
@@ -454,7 +482,7 @@ def _pair_compile_key(
     return _CompileKey(
         device_index=device_index,
         architecture=torch.cuda.get_device_capability(device_index),
-        descriptor=(*_descriptor_signature(spec), "pair_features"),
+        descriptor=(*_descriptor_signature(spec), "pair_features", compute_node_grad),
         layouts=tuple(tuple(int(stride) for stride in tensor.stride()) for tensor in tensors),
     )
 
@@ -501,28 +529,34 @@ def _get_pair_compiled(key: _CompileKey) -> Any:
         key.layouts[5],
         assumed_align=4,
     )
-    fake_grad_node = make_fake_tensor(
-        cutlass.Float32,
-        (dynamic_nodes, spec.node_width),
-        key.layouts[6],
-        assumed_align=_ALIGNMENT,
-    )
+    operation = _PairOwnedNodeEdgeVJP(spec)
+    compute_node_grad = key.descriptor[-1]
+    outputs = []
+    if compute_node_grad:
+        outputs.append(
+            make_fake_tensor(
+                cutlass.Float32,
+                (dynamic_nodes, spec.node_width),
+                key.layouts[6],
+                assumed_align=_ALIGNMENT,
+            )
+        )
     fake_grad_pair_edge = make_fake_tensor(
         cutlass.Float32,
         (dynamic_pairs, spec.edge_width),
-        key.layouts[7],
+        key.layouts[-1],
         assumed_align=_ALIGNMENT,
     )
     compiled = compile_kernel(
         cute.compile,
-        _PairOwnedNodeEdgeVJP(spec),
+        operation if compute_node_grad else operation.edge_only,
         fake_weight,
         fake_node,
         fake_pair_edge,
         fake_grad_output,
         fake_sender,
         fake_receiver,
-        fake_grad_node,
+        *outputs,
         fake_grad_pair_edge,
         stream=make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
@@ -713,8 +747,9 @@ def run_pair_owned_vjp(
     receiver: torch.Tensor,
     *,
     spec: EdgeOwnedVJPSpec,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(dNode, dPairSH)`` from exact dynamic reciprocal pairs."""
+    compute_node_grad: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Return (optional dNode, dPairSH) from exact dynamic reciprocal pairs."""
     if not CUTE_AVAILABLE:
         assert _IMPORT_ERROR is not None  # noqa: S101 - import-failure invariant
         raise RuntimeError(
@@ -738,7 +773,7 @@ def run_pair_owned_vjp(
         edge_count=edge_count,
         pair_features=True,
     )
-    grad_node = torch.zeros_like(node)
+    grad_node = torch.zeros_like(node) if compute_node_grad else None
     grad_pair_edge = torch.empty_like(pair_edge)
     values = (
         ("weight", weight, torch.float32, (pair_count, spec.weight_width)),
@@ -747,7 +782,6 @@ def run_pair_owned_vjp(
         ("grad_output", grad_output, torch.float32, (node_count, spec.output_width)),
         ("sender", sender, torch.int32, (edge_count,)),
         ("receiver", receiver, torch.int32, (edge_count,)),
-        ("grad_node", grad_node, torch.float32, (node_count, spec.node_width)),
         (
             "grad_pair_edge",
             grad_pair_edge,
@@ -757,6 +791,10 @@ def run_pair_owned_vjp(
     )
     for name, tensor, dtype, shape in values:
         _validate_tensor(name, tensor, dtype=dtype, shape=shape, device=device)
+    if grad_node is not None:
+        _validate_tensor(
+            "grad_node", grad_node, dtype=torch.float32, shape=node.shape, device=device
+        )
     if node_count == 0 or pair_count == 0 or edge_count != 2 * pair_count:
         raise ValueError("pair-owned VJP requires N > 0 and E = 2P > 0")
     tensors = (
@@ -766,10 +804,10 @@ def run_pair_owned_vjp(
         grad_output,
         sender,
         receiver,
-        grad_node,
+        *((grad_node,) if grad_node is not None else ()),
         grad_pair_edge,
     )
-    key = _pair_compile_key(tensors, spec)
+    key = _pair_compile_key(tensors, spec, compute_node_grad)
     with torch.cuda.device(device):
         compiled = _get_pair_compiled(key)
         stream = current_cuda_stream_handle(device)

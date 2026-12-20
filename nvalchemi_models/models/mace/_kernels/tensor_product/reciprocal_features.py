@@ -219,7 +219,7 @@ def pair_feature_node_edge_vjp(
         receiver.contiguous(),
     )
     grad_output, pair_weights, node_features, pair_edge_features, sender, receiver = tensors
-    return run_pair_owned_vjp(
+    grad_node, grad_edge = run_pair_owned_vjp(
         pair_weights,
         node_features,
         pair_edge_features,
@@ -228,6 +228,8 @@ def pair_feature_node_edge_vjp(
         receiver,
         spec=vjp_spec_for_descriptor(descriptor, channels),
     )
+    assert grad_node is not None  # noqa: S101 - full VJP always returns dNode
+    return grad_node, grad_edge
 
 
 @pair_feature_node_edge_vjp.register_fake
@@ -244,6 +246,50 @@ def _fake_node_edge_vjp(
     vjp_spec_for_descriptor(descriptor, guard_int(channels))
     del grad_output, pair_weights, sender, receiver
     return torch.empty_like(node_features), torch.empty_like(pair_edge_features)
+
+
+@torch.library.custom_op(
+    "nvalchemi_models::mace_fastf32_pair_feature_edge_vjp",
+    mutates_args=(),
+    device_types="cuda",
+)
+def pair_feature_edge_vjp(
+    grad_output: Tensor,
+    pair_weights: Tensor,
+    node_features: Tensor,
+    pair_edge_features: Tensor,
+    sender: Tensor,
+    receiver: Tensor,
+    descriptor: str,
+    channels: int,
+) -> Tensor:
+    """Compute only dPairSH when the input node features are frozen."""
+    _, grad_edge = run_pair_owned_vjp(
+        pair_weights.contiguous(),
+        node_features.contiguous(),
+        pair_edge_features.contiguous(),
+        grad_output.contiguous(),
+        sender.contiguous(),
+        receiver.contiguous(),
+        spec=vjp_spec_for_descriptor(descriptor, guard_int(channels)),
+        compute_node_grad=False,
+    )
+    return grad_edge
+
+
+@pair_feature_edge_vjp.register_fake
+def _fake_edge_vjp(
+    grad_output: Tensor,
+    pair_weights: Tensor,
+    node_features: Tensor,
+    pair_edge_features: Tensor,
+    sender: Tensor,
+    receiver: Tensor,
+    descriptor: str,
+    channels: int,
+) -> Tensor:
+    vjp_spec_for_descriptor(descriptor, guard_int(channels))
+    return torch.empty_like(pair_edge_features)
 
 
 class PairFeatureTensorProductGradientBridge(torch.autograd.Function):
@@ -279,7 +325,7 @@ class PairFeatureTensorProductGradientBridge(torch.autograd.Function):
         """Compute the three first-order pair-feature operand adjoints."""
         pair_weights, node_features, pair_edge_features, sender, receiver = ctx.saved_tensors
         detached = grad_output.detach()
-        grad_node, grad_pair_edge = pair_feature_node_edge_vjp(
+        operands = (
             detached,
             pair_weights,
             node_features,
@@ -289,6 +335,13 @@ class PairFeatureTensorProductGradientBridge(torch.autograd.Function):
             ctx.descriptor,
             ctx.channels,
         )
+        # Frozen species embeddings need no dNode; later interactions can use
+        # the same descriptor but depend on geometry through earlier layers.
+        if ctx.needs_input_grad[2]:
+            grad_node, grad_pair_edge = pair_feature_node_edge_vjp(*operands)
+        else:
+            grad_node = None
+            grad_pair_edge = pair_feature_edge_vjp(*operands)
         grad_pair_weights = pair_feature_weight_vjp(
             detached,
             node_features,
@@ -306,6 +359,7 @@ __all__ = (
     "PAIR_FEATURE_NODE_EDGE_VJP_BACKEND",
     "PAIR_FEATURE_WEIGHT_VJP_BACKEND",
     "PairFeatureTensorProductGradientBridge",
+    "pair_feature_edge_vjp",
     "pair_feature_node_edge_vjp",
     "pair_feature_tensor_product_forward",
     "pair_feature_weight_vjp",

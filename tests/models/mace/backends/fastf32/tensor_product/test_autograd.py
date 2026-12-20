@@ -8,7 +8,33 @@ from __future__ import annotations
 import pytest
 import torch
 
-from nvalchemi_models.models.mace._kernels.tensor_product import autograd
+from nvalchemi_models.models.mace._kernels.tensor_product import autograd, reciprocal_features
+
+
+def test_frozen_node_features_skip_node_vjp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The species-only input needs pair and edge derivatives, but no node reduction."""
+    weights = torch.ones((2, 4), requires_grad=True)
+    nodes = torch.ones((3, 2))
+    edges = torch.ones((2, 3), requires_grad=True)
+    sender = torch.tensor([0, 1, 1, 2], dtype=torch.int32)
+    receiver = torch.tensor([1, 2, 0, 1], dtype=torch.int32)
+
+    def unexpected_node_gradient(*_args: object) -> None:
+        pytest.fail("frozen nodes must not launch the combined node/edge VJP")
+
+    monkeypatch.setattr(reciprocal_features, "pair_feature_node_edge_vjp", unexpected_node_gradient)
+    monkeypatch.setattr(
+        reciprocal_features, "pair_feature_edge_vjp", lambda *_: torch.full_like(edges, 2.0)
+    )
+    monkeypatch.setattr(
+        reciprocal_features, "pair_feature_weight_vjp", lambda *_: torch.full_like(weights, 3.0)
+    )
+    output = reciprocal_features.PairFeatureTensorProductGradientBridge.apply(
+        torch.zeros((3, 5)), weights, nodes, edges, sender, receiver, "simple_l3_c128", 128
+    )
+    output.sum().backward()
+    torch.testing.assert_close(weights.grad, torch.full_like(weights, 3.0))
+    torch.testing.assert_close(edges.grad, torch.full_like(edges, 2.0))
 
 
 def test_bridge_routes_each_operand_gradient_once(
