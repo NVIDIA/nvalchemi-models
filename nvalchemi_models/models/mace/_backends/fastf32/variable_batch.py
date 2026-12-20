@@ -54,7 +54,17 @@ def _mark_variable_system_axes(batch):
     return marked
 
 
-class _MarkedVariableRunner(_ModelRunner):
+class _VariableRunner(_ModelRunner):
+    def _prepare_batch(self, batch):
+        prepared = super()._prepare_batch(batch)
+        # Strain and energy pooling save these indices for backward. Only
+        # inference tensors need a normal, versioned copy for autograd.
+        if (self._forces or self._stress) and torch.is_inference(prepared["batch_idx"]):
+            prepared["batch_idx"] = prepared["batch_idx"].clone()
+        return prepared
+
+
+class _MarkedVariableRunner(_VariableRunner):
     def _compiler_batch(self, batch):
         # Called on the normalized tensors immediately before the compiler.
         return _mark_variable_system_axes(super()._compiler_batch(batch))
@@ -269,7 +279,7 @@ class _MACEBatchPredictor:
                 support_ceiling=(prepared.report.derivatives, prepared.report.transforms),
             )
             prepared._validate_current_state()
-            runner_type = _MarkedVariableRunner if self._compile_derivatives else _ModelRunner
+            runner_type = _MarkedVariableRunner if self._compile_derivatives else _VariableRunner
             return runner_type(
                 execution,
                 batch,

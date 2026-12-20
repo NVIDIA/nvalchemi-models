@@ -54,6 +54,58 @@ def _execution():
     return prepare_execution(_PeriodicNative().eval(), mode="optimized", state="specialized")
 
 
+@pytest.mark.parametrize("complete", (False, True), ids=("separate", "complete"))
+@pytest.mark.parametrize(
+    "outputs", (("energy", "forces"), ("energy", "forces", "stress")), ids=("ef", "efs")
+)
+def test_live_predictor_accepts_inference_batch_indices(backend, monkeypatch, complete, outputs):
+    from nvalchemi_models._runtime import compile as runtime_compiler
+    from nvalchemi_models.models.mace import model
+    from nvalchemi_models.models.mace._kernels.indexed_skip import variable_schedule
+    from nvalchemi_models.nn._graph import sum_nodes_by_graph
+    from nvalchemi_models.nn._species import SpeciesLookup
+
+    class LiveNative(_PeriodicNative):
+        _prepare_inputs = model.MACEModel._prepare_inputs
+
+        def __init__(self):
+            super().__init__()
+            self.species_lookup = SpeciesLookup((1, 6))
+
+        def _forward_impl(self, edges, prepared, vectors, distances=None, **options):
+            atoms, _ = super()._forward_impl(edges, prepared, vectors, distances, **options)
+            return atoms, sum_nodes_by_graph(atoms, prepared.batch_idx, prepared.num_graphs)
+
+    class HostSchedule(torch.nn.Module):
+        plans = counts = groups = zero_backward = ()
+
+        def bind(self, species):
+            return variable_schedule._LiveSystemPlan(species.shape[0], ())
+
+    # Exercise the real router and derivative runners with the CPU model and schedule.
+    monkeypatch.setattr(model, "MACEModel", LiveNative)
+    monkeypatch.setattr(variable_schedule, "VariableSkipSchedule", lambda _: HostSchedule())
+    monkeypatch.setattr(
+        runtime_compiler,
+        "_default_inductor_backend",
+        lambda options: lambda graph, inputs: graph.forward,
+    )
+    batch = periodic_batch()
+    execution = prepare_execution(LiveNative().eval(), mode="optimized")
+    predictor = make_predictor(
+        execution, batch, PotentialRequest(outputs), compile_derivatives=complete
+    )
+    expected = predictor(batch)
+    assert predictor.variable is None
+    for _ in range(2):
+        with torch.inference_mode():
+            labels = batch["batch_idx"].clone()
+        live = {**batch, "batch_idx": labels}
+        torch.testing.assert_close(predictor(live), expected)
+        assert live["batch_idx"] is labels and torch.is_inference(labels)
+        assert predictor.variable is not None
+
+
 def _owner(batch):
     return _execution()._call_model._bind_optimized_execution(
         example_batch=batch, request=PotentialRequest(("energy", "forces", "stress"))
