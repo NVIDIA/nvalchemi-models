@@ -15,6 +15,7 @@ import hashlib
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,24 @@ def _periodic_frame(
         "edge_shifts": shifts,
         "cell": cell,
         "pbc": torch.ones((1, 3), dtype=torch.bool, device=device),
+    }
+
+
+def _periodic_batch(frames):
+    """Join disconnected systems, preserving the original binding for singleton calls."""
+    if len(frames) == 1:
+        return frames[0]
+    offsets = list(accumulate((len(frame["positions"]) for frame in frames), initial=0))
+    return {
+        **{
+            name: torch.cat([frame[name] for frame in frames])
+            for name in ("atomic_numbers", "positions", "edge_shifts", "cell", "pbc")
+        },
+        "batch_idx": torch.cat([frame["batch_idx"] + i for i, frame in enumerate(frames)]),
+        "batch_ptr": frames[0]["batch_ptr"].new_tensor(offsets),
+        "edge_index": torch.cat(
+            [frame["edge_index"] + offsets[i] for i, frame in enumerate(frames)], dim=1
+        ),
     }
 
 
@@ -365,6 +384,21 @@ def _assert_accuracy(actual, reference, *, label, atom_count):
         )
 
 
+def _assert_batch_accuracy(actual, references, *, label):
+    """Apply all gates per system against independently evaluated native frames."""
+    parts = {
+        name: value.split([reference[name].shape[0] for reference in references])
+        for name, value in actual.items()
+    }
+    for i, reference in enumerate(references):
+        _assert_accuracy(
+            {name: values[i] for name, values in parts.items()},
+            reference,
+            label=f"{label} system={i}",
+            atom_count=reference["forces"].shape[0],
+        )
+
+
 @pytest.fixture
 def native_mixed_precision_outputs():
     return {
@@ -381,6 +415,15 @@ def test_accuracy_helper_accepts_native_mixed_precision_energy_and_derivatives(
     reference = native_mixed_precision_outputs
     actual = {name: value.clone() for name, value in reference.items()}
     _assert_accuracy(actual, reference, label="CPU native dtype regression", atom_count=4)
+
+
+def test_batch_accuracy_does_not_dilute_per_system_energy_error(native_mixed_precision_outputs):
+    reference = native_mixed_precision_outputs
+    actual = {name: torch.cat((value, value)) for name, value in reference.items()}
+    # Exceeds the per-atom cap for four atoms, but not if divided by all eight.
+    actual["energy"][1] += 5e-5
+    with pytest.raises(AssertionError, match="system=1: energy/atom"):
+        _assert_batch_accuracy(actual, (reference, reference), label="per-system cap")
 
 
 @pytest.mark.parametrize("force_error,accepted", ((4.9e-5, True), (5.1e-5, False)))
@@ -572,13 +615,18 @@ def test_real_mpa_stack_live_periodic_graphs_match_native(
         # not a bitwise or deterministic-kernel promise.
         initial_report = predictor.report
         report_after_live = None
-        for index in (0, 4, 0, 1, 2, 3, 0):
-            batch = stack.frames[index]
+        # Reuse one live runner across 2 -> 3 -> 4 -> 2 systems (8/12/16/8 atoms).
+        # Reverse the final two-system batch to catch stale atom/system assignments.
+        single = ((0,), (4,), (0,), (1,), (2,), (3,), (0,))
+        multi = ((1, 4), (2, 4, 1), (3, 1, 2, 4), (4, 1))
+        sequence = (*single, *multi, (0,))
+        for indices in sequence:
+            batch = _periodic_batch([stack.frames[i] for i in indices])
             original = {name: value.clone() for name, value in batch.items()}
             actual = predictor(batch)
-            if index == 0 and report_after_live is None:
+            if indices == (0,) and report_after_live is None:
                 assert predictor.report is initial_report
-            if index == 4:
+            if indices == (4,):
                 report_after_live = predictor.report
                 assert predictor.variable is not None
                 assert report_after_live is predictor.variable.report
@@ -586,16 +634,15 @@ def test_real_mpa_stack_live_periodic_graphs_match_native(
             elif report_after_live is not None:
                 assert predictor.report is report_after_live
             assert set(actual) == set(outputs)
-            _assert_accuracy(
+            _assert_batch_accuracy(
                 actual,
-                stack.references[index],
-                label=f"{stack.architecture} {outputs} complete={compile_derivatives} frame={index}",
-                atom_count=4,
+                [stack.references[i] for i in indices],
+                label=f"{stack.architecture} {outputs} complete={compile_derivatives} frames={indices}",
             )
             for name, expected in original.items():
                 torch.testing.assert_close(batch[name], expected, rtol=0, atol=0)
             assert all(value.grad is None for value in batch.values())
-        assert route_decisions == ["fixed", "live", "fixed", "live", "live", "live", "fixed"]
+        assert route_decisions == ["fixed" if indices == (0,) else "live" for indices in sequence]
         # Prove diagnostics are enabled, not merely that good graphs execute.
         malformed = dict(stack.frames[0])
         malformed["edge_index"] = malformed["edge_index"].flip(1)
