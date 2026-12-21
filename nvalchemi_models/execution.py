@@ -1589,6 +1589,7 @@ def prepare_execution(
     *,
     mode: str = "canonical",
     state: _ExecutionState = "specialized",
+    overrides: Mapping[str, object] | None = None,
 ) -> _PreparedExecution:
     """Prepare a callable over a native model's selected numerical route.
 
@@ -1605,6 +1606,10 @@ def prepare_execution(
     state : {"live", "specialized"}, default="specialized"
         ``"live"`` observes in-place parameter and buffer value updates.
         ``"specialized"`` reconstructs an independent frozen-parameter snapshot.
+    overrides : mapping of str to object, optional
+        Model-specific options for optimized execution. Supported keys depend
+        on the model; unsupported keys raise an error. Omitted options keep
+        their defaults.
 
     Returns
     -------
@@ -1616,10 +1621,10 @@ def prepare_execution(
     Raises
     ------
     TypeError
-        If the model or state has an invalid type, or specialized preparation
+        If the model, state or overrides have an invalid type, or specialized preparation
         lacks either construction method.
     ValueError
-        If the mode is unknown or the selected route is unavailable.
+        If the mode or an override is unsupported, or the selected route is unavailable.
     RuntimeError
         If specialized reconstruction detects source-state changes.
 
@@ -1660,6 +1665,11 @@ def prepare_execution(
         raise ValueError("state must be 'live' or 'specialized'")
     if mode == "optimized" and state != "specialized":
         raise ValueError("optimized execution currently requires state='specialized'")
+    if overrides is not None and not isinstance(overrides, Mapping):
+        raise TypeError("overrides must be a mapping or None")
+    options = dict(overrides) if overrides is not None else {}
+    if options and mode != "optimized":
+        raise ValueError("execution overrides require mode='optimized'")
     spec, canonical_derivatives, canonical_transforms = _model_declarations(model)
     if not canonical_derivatives.forward:
         raise ValueError("canonical model execution does not support forward")
@@ -1669,6 +1679,11 @@ def prepare_execution(
             raise ValueError(f"{type(model).__name__} does not support optimized execution")
         if not callable(hook):
             raise TypeError("_prepare_optimized_execution must be callable")
+        for key in options:
+            if not isinstance(key, str):
+                raise TypeError("execution override names must be strings")
+            if key not in getattr(model, "_optimized_execution_overrides", ()):
+                raise ValueError(f"{type(model).__name__} does not support override {key!r}")
         # Private construction may initialize temporary modules. Do not consume
         # the application's CPU or already-used CUDA random streams on success
         # or failure, and do not initialize unrelated devices.
@@ -1677,7 +1692,7 @@ def prepare_execution(
             torch.random.fork_rng(devices=_optimized_rng_devices(model)),
         ):
             snapshot = _specialize_native_model(model)
-            owner = snapshot._prepare_optimized_execution(example_inputs=None)
+            owner = snapshot._prepare_optimized_execution(example_inputs=None, **options)
             _validate_optimized_owner(owner, spec=spec)
             return _assemble_execution(
                 model,

@@ -550,8 +550,10 @@ class PETModel(NativeModelBase):
             expected_model_type=cls,
         )
 
+    _optimized_execution_overrides = ("save_qkv",)
+
     def _prepare_optimized_execution(
-        self, *, example_inputs: Mapping[str, torch.Tensor] | None
+        self, *, example_inputs: Mapping[str, torch.Tensor] | None, save_qkv: bool = True
     ) -> nn.Module:
         """Prepare the optimized owner from the runtime's private snapshot.
 
@@ -559,6 +561,9 @@ class PETModel(NativeModelBase):
         ----------
         example_inputs : mapping of str to torch.Tensor or None
             Unused; the owner does not depend on the system.
+        save_qkv : bool, default=True
+            Save projected queries, keys and values for backward. Set to False
+            to recompute them during backward and reduce memory use.
 
         Returns
         -------
@@ -568,7 +573,7 @@ class PETModel(NativeModelBase):
         """
         from nvalchemi_models.models.pet._backends.fastf32.execution import prepare_optimized_pet
 
-        return prepare_optimized_pet(self, example_inputs=example_inputs)
+        return prepare_optimized_pet(self, example_inputs=example_inputs, save_qkv=save_qkv)
 
     def make_predictor(
         self,

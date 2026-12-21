@@ -197,6 +197,19 @@ def test_unsupported_and_live_are_explicit():
         prepare_execution(_GeometryToyModel(), mode="optimized", state="specialized")
 
 
+def test_execution_overrides_require_explicit_family_support():
+    model = _OptimizedModel()
+    prepare_execution(model, mode="optimized", overrides={})
+    with pytest.raises(ValueError, match="require mode='optimized'"):
+        prepare_execution(model, overrides={"unsupported_option": False})
+    with pytest.raises(TypeError, match="mapping"):
+        prepare_execution(model, mode="optimized", overrides=[])
+    with pytest.raises(TypeError, match="names must be strings"):
+        prepare_execution(model, mode="optimized", overrides={1: False})
+    with pytest.raises(ValueError, match="does not support override 'unsupported_option'"):
+        prepare_execution(model, mode="optimized", overrides={"unsupported_option": False})
+
+
 def test_two_predictors_share_packs_not_binding_and_source_is_independent():
     source = _OptimizedModel().eval()
     original = source.scale.detach().clone()

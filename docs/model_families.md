@@ -267,6 +267,27 @@ Training runners require `adaptive_sizing="exact"` when adaptive cutoffs are
 enabled. Capped predictors can still compute forces and stress. Without
 adaptive cutoffs, `adaptive_sizing` has no effect.
 
+### Reduce memory use for inference
+
+Optimized PET saves the projected queries, keys and values (QKV) so it can
+reuse them during backward. If peak GPU memory limits your system size,
+set `save_qkv` to `False` when preparing the execution. This keeps fused
+attention enabled and repeats the QKV projection during backward, which
+reduces memory use at the cost of extra computation.
+
+```python
+from nvalchemi_models.execution import prepare_execution
+from nvalchemi_models.runners import make_predictor
+
+execution = prepare_execution(model, mode="optimized", overrides={"save_qkv": False})
+predictor = make_predictor(execution, batch, request, compile_derivatives=True)
+```
+
+Omit `overrides` or use `{"save_qkv": True}` for the default behavior.
+The setting applies to the prepared execution and leaves the source model
+unchanged. Only optimized PET accepts `save_qkv`. Unsupported overrides
+raise an error.
+
 ### PET citations
 
 The upstream reference implementation is [PET in metatrain](https://github.com/metatensor/metatrain/tree/main/src/metatrain/pet).

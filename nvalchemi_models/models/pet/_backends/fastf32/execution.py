@@ -102,7 +102,7 @@ class _PETOptimizedOwner(nn.Module):
 
 
 def prepare_optimized_pet(
-    model: PETModel, *, example_inputs: Mapping[str, torch.Tensor] | None
+    model: PETModel, *, example_inputs: Mapping[str, torch.Tensor] | None, save_qkv: bool = True
 ) -> _PETOptimizedOwner:
     """Build the optimized owner from the runtime's private snapshot of ``model``.
 
@@ -117,6 +117,9 @@ def prepare_optimized_pet(
         Specialized snapshot provided by ``prepare_execution``.
     example_inputs : mapping of str to torch.Tensor or None
         Unused; the owner does not depend on the system.
+    save_qkv : bool, default=True
+        Save attention projections for backward. Set to False to recompute
+        them during backward and reduce memory use.
 
     Returns
     -------
@@ -137,6 +140,8 @@ def prepare_optimized_pet(
     from nvalchemi_models.models.pet._kernels.attention._ops import MAX_SLOTS
     from nvalchemi_models.models.pet._precision import apply_matmul_precision
 
+    if not isinstance(save_qkv, bool):
+        raise TypeError("PET override 'save_qkv' must be a bool")
     if model.device.type != "cuda":
         reason = f"a CUDA model, got {model.device}"
     else:
@@ -162,7 +167,7 @@ def prepare_optimized_pet(
         model,
         scheme="fp16x3",
         fused=("attention",),
-        fused_options={"attention": {"save_qkv": True, "residual": True}},
+        fused_options={"attention": {"save_qkv": save_qkv, "residual": True}},
         fold=True,
         fp16x3_swiglu=True,
         fp16x3_residual=True,

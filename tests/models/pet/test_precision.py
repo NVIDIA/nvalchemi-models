@@ -523,6 +523,17 @@ def test_optimized_execution_raises_without_kernels():
         prepare_execution(model, mode="optimized")
 
 
+def test_optimized_execution_validates_overrides():
+    from nvalchemi_models.execution import prepare_execution
+
+    model = PETModel(PETConfig(atomic_numbers=(1, 8)), device="cpu")
+    with pytest.raises(ValueError, match="does not support override 'save_kv'"):
+        prepare_execution(model, mode="optimized", overrides={"save_kv": False})
+    for invalid in (0, "false", None):
+        with pytest.raises(TypeError, match="save_qkv.*bool"):
+            prepare_execution(model, mode="optimized", overrides={"save_qkv": invalid})
+
+
 def _with_limit(model: PETModel, max_adaptive_neighbors: int) -> PETModel:
     construction = model.export_construction().model_copy(
         update={"max_adaptive_neighbors": max_adaptive_neighbors}
@@ -608,9 +619,11 @@ def test_optimized_execution_installs_fast_path():
         pytest.param(True, id="compiled", marks=pytest.mark.compile),
     ],
 )
-def test_optimized_execution_predictor_matches_canonical(compile_derivatives):
+@pytest.mark.parametrize("save_qkv", [True, False])
+def test_optimized_execution_predictor_matches_canonical(compile_derivatives, save_qkv):
     """The runtime route: the owner survives the predictor's deep copy and compilation."""
     from nvalchemi_models.execution import prepare_execution
+    from nvalchemi_models.models.pet._kernels.attention import FusedPETAttention
     from nvalchemi_models.potentials import PotentialRequest
     from nvalchemi_models.runners import make_predictor
 
@@ -620,7 +633,9 @@ def test_optimized_execution_predictor_matches_canonical(compile_derivatives):
     batch = energy_and_forces.predictor_batch
     request = PotentialRequest(("energy", "forces", "stress", "neighbor_overflow"))
     expected = make_predictor(model, batch, request)(batch)
-    execution = prepare_execution(model, mode="optimized")
+    execution = prepare_execution(model, mode="optimized", overrides={"save_qkv": save_qkv})
+    layers = [m for m in execution._call_model.modules() if isinstance(m, FusedPETAttention)]
+    assert layers and all(m.save_qkv is save_qkv and m.adds_edge_residual for m in layers)
     options = {"compile_derivatives": compile_derivatives}
     predictor = make_predictor(execution, batch, request, **options)
     actual = predictor(batch)
