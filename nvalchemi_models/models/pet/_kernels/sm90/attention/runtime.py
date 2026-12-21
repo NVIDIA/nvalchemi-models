@@ -34,7 +34,11 @@ import torch
 from torch import Tensor
 
 from nvalchemi_models._kernels.fastf32._compilation import cached_kernel
-from nvalchemi_models.models.pet._kernels.attention._ops import ALIGNMENT, NUM_HEADS
+from nvalchemi_models.models.pet._kernels.attention._ops import (
+    ALIGNMENT,
+    NUM_HEADS,
+    core_math_unsupported_reason,
+)
 
 _COMPILE_OPTIONS = "--enable-tvm-ffi --gpu-arch sm_90a"
 _FFMA = "fp32"
@@ -72,6 +76,10 @@ def _compiled(
 @cached_kernel(_CACHE, _LOCK)
 def _compile_for_key(key: tuple[Any, ...]) -> Any:
     kind, index, _arch, d_model, head_dim, math = key
+    reason = core_math_unsupported_reason(math, torch.device("cuda", index), head_dim=head_dim)
+    if reason is not None:
+        raise ValueError(reason)
+
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor

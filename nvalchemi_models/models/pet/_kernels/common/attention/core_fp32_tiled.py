@@ -74,7 +74,8 @@ def supported(head_dim: int, slot_cap: int, rows: int) -> bool:
         Whether the head dimension, slot capacity, and rows per thread fit the layout.
     """
     cols = head_dim // 8
-    wide = min(4, cols)
+    # Three output columns per lane use a two-element vector and one scalar.
+    wide = 2 if cols == 3 else min(4, cols)
     return (
         head_dim % 8 == 0
         and wide in (1, 2, 4)
@@ -148,7 +149,7 @@ if CUTE_AVAILABLE:
             self.threads = 8 * slot_cap // rows
             self.xs = _odd_vectors(head_dim, 4)  # row stride of Q / K / V / dO tiles
             self.cols = head_dim // 8  # output columns per thread
-            self.wa = min(4, self.cols)  # First group of output columns per lane.
+            self.wa = 2 if self.cols == 3 else min(4, self.cols)
             self.wb = self.cols - self.wa  # Remaining columns after the first group for all lanes.
 
         # -----

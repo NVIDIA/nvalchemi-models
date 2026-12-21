@@ -84,7 +84,7 @@ class FusedPETAttention(nn.Module):
         core : str or None, optional
             Attention kernel arithmetic. Options are ``"fp32"``
             and ``"bf16x6"``. Core support is independent of ``gemm``. Use
-            :func:`core_math_unsupported_reason` to check a mode on the source GPU.
+            :func:`core_math_unsupported_reason` to check a mode for the source GPU and head size.
             Defaults to ``None``, which uses that GPU's default attention arithmetic.
         residual : bool, optional
             Whether to add the edge residual inside the output projection.
@@ -131,7 +131,9 @@ class FusedPETAttention(nn.Module):
         if gemm not in GEMM_SCHEMES:
             raise ValueError(f"gemm must be one of {GEMM_SCHEMES}, got {gemm!r}")
         if core is not None:
-            reason = core_math_unsupported_reason(core, w_in.weight.device)
+            reason = core_math_unsupported_reason(
+                core, w_in.weight.device, head_dim=module.head_dim
+            )
             if reason is not None:
                 raise ValueError(reason)
         converted = cls.__new__(cls)

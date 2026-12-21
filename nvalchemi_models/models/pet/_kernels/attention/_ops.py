@@ -59,7 +59,7 @@ _LIB = "nvalchemi_pet"
 ALIGNMENT = 16
 _INT32_MAX = 2**31 - 1
 NUM_HEADS = 8
-SUPPORTED_HEAD_DIM = {256: 32, 384: 48, 512: 64}
+SUPPORTED_HEAD_DIM = {192: 24, 256: 32, 384: 48, 512: 64}
 MAX_SLOTS = 64
 
 
@@ -468,8 +468,10 @@ def run_core_dx(
     return dqkv, dbias.sum(dim=1)
 
 
-def core_math_unsupported_reason(math: str, device: torch.device | None = None) -> str | None:
-    """Explain why the device cannot use ``math``, or return ``None`` if supported.
+def core_math_unsupported_reason(
+    math: str, device: torch.device | None = None, *, head_dim: int | None = None
+) -> str | None:
+    """Explain why an attention core mode is unsupported, or return ``None``.
 
     Parameters
     ----------
@@ -477,6 +479,8 @@ def core_math_unsupported_reason(math: str, device: torch.device | None = None) 
         Requested attention core arithmetic.
     device : torch.device or None, optional
         CUDA device to check. Defaults to ``None``, which uses the current CUDA device.
+    head_dim : int or None, optional
+        Number of features per head. Defaults to ``None`` to check only the device.
 
     Returns
     -------
@@ -488,6 +492,8 @@ def core_math_unsupported_reason(math: str, device: torch.device | None = None) 
     maths = backend.core_maths
     if math not in maths:
         return f"the attention core on this device runs {maths}, not {math!r}"
+    if math == "bf16x6" and head_dim is not None and head_dim % 16 != 0:
+        return f"the BF16x6 attention core needs head_dim divisible by 16, got {head_dim}"
     return None
 
 

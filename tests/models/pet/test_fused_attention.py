@@ -28,6 +28,7 @@ from nvalchemi_models.models.pet._kernels.attention import (
     attention_unsupported_reason,
     core_math_unsupported_reason,
 )
+from nvalchemi_models.models.pet._kernels.common.attention import core_fp32_tiled
 from nvalchemi_models.models.pet._layers import PETAttention
 from nvalchemi_models.models.pet._neighbors import (
     _AttentionLayout,
@@ -41,19 +42,20 @@ UNSUPPORTED = attention_unsupported_reason(384, 8) if CUDA else "fused attention
 requires_backend = pytest.mark.skipif(UNSUPPORTED is not None, reason=str(UNSUPPORTED))
 
 
-def _require(options: dict) -> None:
+def _require(options: dict, *, d_model: int | None = None) -> None:
     """Skip unless this device's backend and dense GEMM support ``options``."""
     if options.get("gemm") in (None, "fp16x3"):
         reason = fp16x3_unsupported_reason()
         if reason is not None:
             pytest.skip(reason)
-    if options.get("gemm") == "bf16x6" and torch.cuda.get_device_capability() not in (
-        (8, 0),
-        (9, 0),
-    ):
-        pytest.skip("BF16x6 projection GEMMs need sm80 or sm90")
+    if options.get("gemm") == "bf16x6":
+        if torch.cuda.get_device_capability() not in ((8, 0), (9, 0)):
+            pytest.skip("BF16x6 projection GEMMs need sm80 or sm90")
+        if d_model is not None and d_model % 128 != 0:
+            pytest.skip("BF16x6 projection GEMMs need widths divisible by 128")
     if options.get("core") is not None:
-        reason = core_math_unsupported_reason(options["core"])
+        head_dim = d_model // 8 if d_model is not None else None
+        reason = core_math_unsupported_reason(options["core"], head_dim=head_dim)
         if reason is not None:
             pytest.skip(reason)
 
@@ -198,19 +200,21 @@ MODES = {
     ("d_model", "capacity"),
     # Vary the slot count to exercise different SM90 FP32 tile configurations.
     [
-        pytest.param(256, 15, id="S-16-slots"),
-        pytest.param(256, 38, id="S-39-slots", marks=pytest.mark.slow),
-        pytest.param(384, 7, id="M-8-slots"),
-        pytest.param(384, 23, id="M-24-slots"),
-        pytest.param(384, 46, id="M-47-slots"),
-        pytest.param(384, 55, id="M-56-slots", marks=pytest.mark.slow),
-        pytest.param(384, 63, id="M-64-slots", marks=pytest.mark.slow),
-        pytest.param(512, 28, id="L-29-slots"),
-        pytest.param(512, 63, id="L-64-slots", marks=pytest.mark.slow),
+        pytest.param(192, 42, id="D192-43-slots"),
+        pytest.param(192, 63, id="D192-64-slots", marks=pytest.mark.slow),
+        pytest.param(256, 15, id="D256-16-slots"),
+        pytest.param(256, 38, id="D256-39-slots", marks=pytest.mark.slow),
+        pytest.param(384, 7, id="D384-8-slots"),
+        pytest.param(384, 23, id="D384-24-slots"),
+        pytest.param(384, 46, id="D384-47-slots"),
+        pytest.param(384, 55, id="D384-56-slots", marks=pytest.mark.slow),
+        pytest.param(384, 63, id="D384-64-slots", marks=pytest.mark.slow),
+        pytest.param(512, 28, id="D512-29-slots"),
+        pytest.param(512, 63, id="D512-64-slots", marks=pytest.mark.slow),
     ],
 )
 def test_forward_and_input_gradient_match_canonical(d_model: int, capacity: int, mode: str) -> None:
-    _require(MODES[mode])
+    _require(MODES[mode], d_model=d_model)
     layout, kept = _layout(capacity, side=4 if capacity < 63 else 3, target=capacity + 2.0)
     num_atoms, slots = layout.unpack_indices.shape
     assert slots == capacity + 1
@@ -388,7 +392,7 @@ def test_edge_residual_matches_output_plus_residual(
 @requires_backend
 @pytest.mark.parametrize(
     ("d_model", "capacity"),
-    [pytest.param(384, 46, id="M-47-slots"), pytest.param(512, 28, id="L-29-slots")],
+    [pytest.param(384, 46, id="D384-47-slots"), pytest.param(512, 28, id="D512-29-slots")],
 )
 def test_edge_residual_compiled_matches_eager(d_model: int, capacity: int) -> None:
     """Under ``torch.compile(fullgraph=True, dynamic=True)``: same bits, rows dynamic."""
@@ -452,12 +456,18 @@ def test_unsupported_shapes_report_a_reason() -> None:
     assert "d_model" in attention_unsupported_reason(128, 8)
 
 
-@pytest.mark.parametrize("d_model", [256, 384, 512], ids=["S", "M", "L"])
+@pytest.mark.parametrize("d_model", [192, 256, 384, 512], ids=["D192", "D256", "D384", "D512"])
 def test_supported_shapes_reach_backend_check(
     d_model: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert attention_unsupported_reason(d_model, 8) == "fused PET attention needs CUDA"
+
+
+@pytest.mark.parametrize("kind", ["core_fwd", "core_dx"])
+@pytest.mark.parametrize("slots", [43, 64])
+def test_head_dim_24_can_use_tiled_fp32_core(kind: str, slots: int) -> None:
+    assert core_fp32_tiled.plan(kind, 24, slots) is not None
 
 
 @pytest.mark.cuda
@@ -503,6 +513,11 @@ def test_core_modes_follow_backend_declaration(capability, monkeypatch: pytest.M
     assert core_math_unsupported_reason("fp32", device) is None
     bf16x6_reason = core_math_unsupported_reason("bf16x6", device)
     assert (bf16x6_reason is None) == (capability == (9, 0))
+    if capability == (9, 0):
+        assert core_math_unsupported_reason("bf16x6", device, head_dim=32) is None
+        assert "head_dim divisible by 16" in core_math_unsupported_reason(
+            "bf16x6", device, head_dim=24
+        )
 
 
 @pytest.mark.parametrize("option", ["forward", "backward", "stages", "backward_stages"])
@@ -529,6 +544,12 @@ def test_rejections() -> None:
         FusedPETAttention.from_attention(module, gemm="tf32x3")
     with pytest.raises(ValueError, match="attention core"):
         FusedPETAttention.from_attention(module, core="tf32x3")
+    spice_s = _attention(192)
+    with pytest.raises(ValueError, match="attention core"):
+        FusedPETAttention.from_attention(spice_s, core="bf16x6")
+    if torch.cuda.get_device_capability() in ((8, 0), (9, 0)):
+        with pytest.raises(ValueError, match="widths must be multiples of 128"):
+            FusedPETAttention.from_attention(spice_s, gemm="bf16x6")
     fused = FusedPETAttention.from_attention(module)
     # Default: the split paths keep qkv for the backward; False recomputes it.
     assert fused.save_qkv
