@@ -24,6 +24,7 @@ from nvalchemi_models._kernels.fastf32.fp16x3 import fp16x3_unsupported_reason
 from nvalchemi_models.models.pet._kernels.attention import (
     FusedPETAttention,
     _backends,
+    _ops,
     apply_fused_attention,
     attention_unsupported_reason,
 )
@@ -178,6 +179,29 @@ MODES = {
     "split-bf16x6": {"save_qkv": False, "gemm": "bf16x6"},
     "split-saved-bf16x6": {"save_qkv": True, "gemm": "bf16x6"},
 }
+
+
+@pytest.mark.parametrize("save_qkv", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+def test_backward_saves_tokens_only_for_recomputation(save_qkv: bool, residual: bool) -> None:
+    """Keep tokens only for recomputation, and infer gradient shapes in either mode."""
+    tokens = torch.empty(7, 192, device="meta", requires_grad=True)
+    bias = torch.empty(2, 4, device="meta", requires_grad=True)
+    unpack = torch.empty_like(bias, dtype=torch.int64)
+    pack = torch.empty(7, device="meta", dtype=torch.int64)
+    args = (unpack, bias, pack, -1, save_qkv, 0.25, 24, [], [])
+    if residual:
+        rows, edges, _ = _ops.split_pet_attention_residual(tokens, None, *args)
+        output = rows.sum() + edges.sum()
+    else:
+        rows, _ = _ops.split_pet_attention(tokens, *args)
+        output = rows.sum()
+    saved = rows.grad_fn.saved_tensors
+    assert any(t is tokens for t in saved) == (not save_qkv)
+    assert any(t is not None and t.shape == (7, 576) for t in saved) == save_qkv
+    grad_tokens, grad_bias = torch.autograd.grad(output, (tokens, bias))
+    assert grad_tokens.shape == tokens.shape
+    assert grad_bias.shape == bias.shape
 
 
 # --------

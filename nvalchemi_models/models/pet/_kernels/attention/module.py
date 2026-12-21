@@ -69,9 +69,10 @@ class FusedPETAttention(nn.Module):
         module : nn.Module
             Source ``PETAttention`` in evaluation mode with frozen FP32 CUDA weights.
         save_qkv : bool, optional
-            Whether to save the projected queries, keys, and values for backward.
-            ``True`` saves them. ``False`` recomputes them during backward and
-            saves ``12 * d_model`` bytes per row. Defaults to ``True``.
+            By default, save the projected queries, keys and values for backward.
+            With ``False``, save the input tokens and recompute the projections
+            during backward. This reduces the saved activations from three
+            FP32 vectors per token to one.
         gemm : str or None, optional
             Arithmetic for the input and output projections. Options are
             ``"fp32"``, ``"fp16x3"``, and ``"bf16x6"``. Availability depends

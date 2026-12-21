@@ -601,8 +601,15 @@ def _fake_split_pet_attention(
     return tokens.new_empty(tokens.shape), tokens.new_empty((rows, 3 * tokens.shape[1]))
 
 
+def _token_shape(tokens: Tensor | None, saved_qkv: Tensor) -> tuple[int, int]:
+    """Recover the token shape without retaining input storage alongside QKV."""
+    if tokens is None:
+        return saved_qkv.shape[0], saved_qkv.shape[1] // 3
+    return tokens.shape[0], tokens.shape[1]
+
+
 def run_split_dx(
-    x: Tensor,
+    x: Tensor | None,
     qkv: Tensor,
     dy: Tensor,
     unpack: Tensor,
@@ -616,8 +623,9 @@ def run_split_dx(
 
     Parameters
     ----------
-    x : torch.Tensor, shape (N + E, d_model)
-        Packed token rows, with central atoms first.
+    x : torch.Tensor or None
+        Packed token rows of shape (N + E, d_model), with central atoms first,
+        when recomputing QKV. None when using saved QKV.
     qkv : torch.Tensor
         Packed QKV, or an empty tensor to recompute it from the tokens.
     dy : torch.Tensor, shape (N + E, d_model)
@@ -642,13 +650,14 @@ def run_split_dx(
     grad_bias : torch.Tensor, shape (N, S)
         Gradient of the attention bias, summed over heads.
     """
-    d_model = int(x.shape[1])
-    _check_rows(x, d_model, "tokens")
+    rows, d_model = _token_shape(x, qkv)
+    if x is not None:
+        _check_rows(x, d_model, "tokens")
     _check_rows(dy, d_model, "grad_output")
-    if dy.shape[0] != x.shape[0]:
+    if dy.shape[0] != rows:
         raise ValueError("tokens and grad_output must have the same row count")
     with torch.no_grad():
-        if qkv.numel() == 0:
+        if x is not None and qkv.numel() == 0:
             qkv = plans.qkv(x)
         d_o = plans.out_t(dy)
         dqkv, dbias = run_core_dx(qkv, plans.b_qkv, d_o, unpack, bias, pack, scale, head_dim)
@@ -658,7 +667,7 @@ def run_split_dx(
 
 @torch.library.custom_op(f"{_LIB}::split_pet_attention_dx", mutates_args=(), device_types="cuda")
 def split_pet_attention_dx(
-    tokens: Tensor,
+    tokens: Tensor | None,
     saved_qkv: Tensor,
     grad_output: Tensor,
     unpack: Tensor,
@@ -678,8 +687,9 @@ def split_pet_attention_dx(
 
     Parameters
     ----------
-    tokens : torch.Tensor, shape (N + E, d_model)
-        Packed token rows, with central atoms first.
+    tokens : torch.Tensor or None
+        Packed token rows of shape (N + E, d_model), with central atoms first,
+        when recomputing QKV. None when using saved QKV.
     saved_qkv : torch.Tensor
         Packed QKV, or an empty tensor to recompute it from the tokens.
     grad_output : torch.Tensor, shape (N + E, d_model)
@@ -711,7 +721,7 @@ def split_pet_attention_dx(
     validate_cuda_autocast_disabled()
     check_guard_versions(guard_tensors, guard_sentinels)
     return run_split_dx(
-        tokens.detach(),
+        None if tokens is None else tokens.detach(),
         saved_qkv.detach(),
         grad_output.detach().contiguous(),
         unpack,
@@ -738,13 +748,14 @@ def _fake_split_pet_attention_dx(
     guard_sentinels,
 ):
     _pin_plans(plans)
-    return tokens.new_empty(tokens.shape), bias.new_empty(bias.shape)
+    return saved_qkv.new_empty(_token_shape(tokens, saved_qkv)), bias.new_empty(bias.shape)
 
 
 def _split_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
-    tokens, unpack, bias, pack, plans, _save, scale, head_dim, guards, sentinels = inputs
-    # tokens are alive upstream; saved_qkv is empty unless the caller asked to keep it.
-    ctx.save_for_backward(tokens, output[1], unpack, bias, pack, *guards, *sentinels)
+    tokens, unpack, bias, pack, plans, save_qkv, scale, head_dim, guards, sentinels = inputs
+    ctx.save_for_backward(
+        None if save_qkv else tokens, output[1], unpack, bias, pack, *guards, *sentinels
+    )
     ctx.mark_non_differentiable(output[1])
     ctx.plans = plans
     ctx.scale = scale
@@ -952,7 +963,7 @@ def _fake_split_pet_attention_residual(
 
 
 def run_split_residual_dx(
-    x: Tensor,
+    x: Tensor | None,
     qkv: Tensor,
     grad_center: Tensor,
     grad_rows: Tensor,
@@ -971,8 +982,9 @@ def run_split_residual_dx(
 
     Parameters
     ----------
-    x : torch.Tensor, shape (N + E, d_model)
-        Packed token rows, with central atoms first.
+    x : torch.Tensor or None
+        Packed token rows of shape (N + E, d_model), with central atoms first,
+        when recomputing QKV. None when using saved QKV.
     qkv : torch.Tensor
         Packed QKV, or an empty tensor to recompute it from the tokens.
     grad_center : torch.Tensor, shape (N, d_model)
@@ -999,17 +1011,18 @@ def run_split_residual_dx(
     grad_bias : torch.Tensor, shape (N, S)
         Gradient of the attention bias, summed over heads.
     """
-    d_model = int(x.shape[1])
+    rows, d_model = _token_shape(x, qkv)
     atoms = int(unpack.shape[0])
-    _check_rows(x, d_model, "tokens")
+    if x is not None:
+        _check_rows(x, d_model, "tokens")
     _check_rows(grad_center, d_model, "grad_center")
     _check_rows(grad_rows, d_model, "grad_rows")
-    if grad_center.shape[0] != atoms or grad_rows.shape[0] != x.shape[0] - atoms:
+    if grad_center.shape[0] != atoms or grad_rows.shape[0] != rows - atoms:
         raise ValueError("grad_center and grad_rows must have N and N+E - N rows")
     with torch.no_grad():
-        if qkv.numel() == 0:
+        if x is not None and qkv.numel() == 0:
             qkv = plans.qkv(x)
-        d_o = x.new_empty(x.shape)
+        d_o = qkv.new_empty((rows, d_model))
         plans.out_t(grad_center, out=d_o[:atoms])
         plans.out_t(grad_rows, out=d_o[atoms:])
         dqkv, dbias = run_core_dx(qkv, plans.b_qkv, d_o, unpack, bias, pack, scale, head_dim)
@@ -1021,7 +1034,7 @@ def run_split_residual_dx(
     f"{_LIB}::split_pet_attention_residual_dx", mutates_args=(), device_types="cuda"
 )
 def split_pet_attention_residual_dx(
-    tokens: Tensor,
+    tokens: Tensor | None,
     saved_qkv: Tensor,
     grad_center: Tensor,
     grad_rows: Tensor,
@@ -1038,8 +1051,9 @@ def split_pet_attention_residual_dx(
 
     Parameters
     ----------
-    tokens : torch.Tensor, shape (N + E, d_model)
-        Packed token rows, with central atoms first.
+    tokens : torch.Tensor or None
+        Packed token rows of shape (N + E, d_model), with central atoms first,
+        when recomputing QKV. None when using saved QKV.
     saved_qkv : torch.Tensor
         Packed QKV, or an empty tensor to recompute it from the tokens.
     grad_center : torch.Tensor, shape (N, d_model)
@@ -1073,7 +1087,7 @@ def split_pet_attention_residual_dx(
     validate_cuda_autocast_disabled()
     check_guard_versions(guard_tensors, guard_sentinels)
     return run_split_residual_dx(
-        tokens.detach(),
+        None if tokens is None else tokens.detach(),
         saved_qkv.detach(),
         grad_center.detach().contiguous(),
         grad_rows.detach().contiguous(),
@@ -1102,12 +1116,16 @@ def _fake_split_pet_attention_residual_dx(
     guard_sentinels,
 ):
     _pin_plans(plans)
-    return tokens.new_empty(tokens.shape), bias.new_empty(bias.shape)
+    return saved_qkv.new_empty(_token_shape(tokens, saved_qkv)), bias.new_empty(bias.shape)
 
 
 def _residual_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
-    tokens, _residual, unpack, bias, pack, plans, _save, scale, head_dim, guards, sentinels = inputs
-    ctx.save_for_backward(tokens, output[2], unpack, bias, pack, *guards, *sentinels)
+    tokens, _residual, unpack, bias, pack, plans, save_qkv, scale, head_dim, guards, sentinels = (
+        inputs
+    )
+    ctx.save_for_backward(
+        None if save_qkv else tokens, output[2], unpack, bias, pack, *guards, *sentinels
+    )
     ctx.mark_non_differentiable(output[2])
     ctx.plans = plans
     ctx.scale = scale
@@ -1122,11 +1140,12 @@ def _residual_backward(
     count = ctx.guard_count
     if ctx.needs_input_grad[2] or ctx.needs_input_grad[4]:
         raise RuntimeError("fused PET attention: layout.unpack / layout.pack take no gradient")
-    atoms, width = unpack.shape[0], tokens.shape[1]
+    atoms = unpack.shape[0]
+    rows, width = _token_shape(tokens, saved_qkv)
     if grad_center is None:
-        grad_center = tokens.new_zeros((atoms, width))
+        grad_center = saved_qkv.new_zeros((atoms, width))
     if grad_rows is None:
-        grad_rows = tokens.new_zeros((tokens.shape[0] - atoms, width))
+        grad_rows = saved_qkv.new_zeros((rows - atoms, width))
     grad_tokens = grad_bias = None
     if ctx.needs_input_grad[0] or ctx.needs_input_grad[3]:
         grad_tokens, grad_bias = split_pet_attention_residual_dx(
