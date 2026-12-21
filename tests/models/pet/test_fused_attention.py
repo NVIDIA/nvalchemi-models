@@ -26,7 +26,6 @@ from nvalchemi_models.models.pet._kernels.attention import (
     _backends,
     apply_fused_attention,
     attention_unsupported_reason,
-    core_math_unsupported_reason,
 )
 from nvalchemi_models.models.pet._kernels.common.attention import core_fp32_tiled
 from nvalchemi_models.models.pet._layers import PETAttention
@@ -53,11 +52,6 @@ def _require(options: dict, *, d_model: int | None = None) -> None:
             pytest.skip("BF16x6 projection GEMMs need sm80 or sm90")
         if d_model is not None and d_model % 128 != 0:
             pytest.skip("BF16x6 projection GEMMs need widths divisible by 128")
-    if options.get("core") is not None:
-        head_dim = d_model // 8 if d_model is not None else None
-        reason = core_math_unsupported_reason(options["core"], head_dim=head_dim)
-        if reason is not None:
-            pytest.skip(reason)
 
 
 TOLERANCE = 2e-5  # relative L2 error against the canonical FP32 path
@@ -175,7 +169,7 @@ def _exact_fp32_reference():
     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = matmul, cudnn
 
 
-# Projection precision, core math, and saved versus recomputed QKV.
+# Projection precision and saved versus recomputed QKV.
 MODES = {
     "split": {"save_qkv": False},
     "split-saved": {"save_qkv": True, "gemm": None},
@@ -183,10 +177,6 @@ MODES = {
     "split-saved-fp32": {"save_qkv": True, "gemm": "fp32"},
     "split-bf16x6": {"save_qkv": False, "gemm": "bf16x6"},
     "split-saved-bf16x6": {"save_qkv": True, "gemm": "bf16x6"},
-    # The core defaults to exact FP32; keep the emulated cores covered (FP16x3
-    # everywhere, BF16x6 on sm90).
-    "split-core6": {"save_qkv": False, "core": "bf16x6"},
-    "split-saved-core6": {"save_qkv": True, "core": "bf16x6"},
 }
 
 
@@ -497,30 +487,10 @@ def test_registered_backends_export_the_contract(capability) -> None:
     module = _backends.load_backend(backend)
     for name in _backends.REQUIRED:
         assert callable(getattr(module, name)), name
-    assert backend.core_maths[0] == "fp32"
     assert backend.default_gemm == "fp16x3"
 
 
-@pytest.mark.parametrize("capability", list(_backends.BACKENDS))
-def test_core_modes_follow_backend_declaration(capability, monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = _backends.BACKENDS[capability]
-    monkeypatch.setattr(_backends, "BACKENDS", {capability: backend})
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
-    monkeypatch.setattr(_backends.load_backend(backend), "unavailable_reason", lambda: None)
-
-    device = torch.device("cuda:0")
-    assert core_math_unsupported_reason("fp32", device) is None
-    bf16x6_reason = core_math_unsupported_reason("bf16x6", device)
-    assert (bf16x6_reason is None) == (capability == (9, 0))
-    if capability == (9, 0):
-        assert core_math_unsupported_reason("bf16x6", device, head_dim=32) is None
-        assert "head_dim divisible by 16" in core_math_unsupported_reason(
-            "bf16x6", device, head_dim=24
-        )
-
-
-@pytest.mark.parametrize("option", ["forward", "backward", "stages", "backward_stages"])
+@pytest.mark.parametrize("option", ["forward", "backward", "stages", "backward_stages", "core"])
 def test_removed_fused_options_are_rejected(option: str) -> None:
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         FusedPETAttention.from_attention(torch.nn.Identity(), **{option: "fused"})
@@ -542,14 +512,9 @@ def test_rejections() -> None:
 
     with pytest.raises(ValueError, match="gemm"):
         FusedPETAttention.from_attention(module, gemm="tf32x3")
-    with pytest.raises(ValueError, match="attention core"):
-        FusedPETAttention.from_attention(module, core="tf32x3")
-    spice_s = _attention(192)
-    with pytest.raises(ValueError, match="attention core"):
-        FusedPETAttention.from_attention(spice_s, core="bf16x6")
     if torch.cuda.get_device_capability() in ((8, 0), (9, 0)):
         with pytest.raises(ValueError, match="widths must be multiples of 128"):
-            FusedPETAttention.from_attention(spice_s, gemm="bf16x6")
+            FusedPETAttention.from_attention(_attention(192), gemm="bf16x6")
     fused = FusedPETAttention.from_attention(module)
     # Default: the split paths keep qkv for the backward; False recomputes it.
     assert fused.save_qkv

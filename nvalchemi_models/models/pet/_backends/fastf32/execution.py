@@ -162,7 +162,7 @@ def prepare_optimized_pet(
         model,
         scheme="fp16x3",
         fused=("attention",),
-        fused_options={"attention": {"core": "fp32", "save_qkv": True, "residual": True}},
+        fused_options={"attention": {"save_qkv": True, "residual": True}},
         fold=True,
         fp16x3_swiglu=True,
         fp16x3_residual=True,

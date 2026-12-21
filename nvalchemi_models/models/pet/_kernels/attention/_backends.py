@@ -8,9 +8,8 @@ declaration. :func:`backend_for` checks availability and opt-in settings.
 :func:`load_backend` loads the runtime named by the selected declaration.
 
 The runtime provides ``core_forward`` and ``core_dx`` for packed token rows,
-plus ``unavailable_reason()`` for reporting missing requirements. The
-declaration lists supported core modes with the default first. The backward
-kernel returns per-head attention bias gradients.
+plus ``unavailable_reason()`` for reporting missing requirements. The FP32
+backward kernel returns per-head attention bias gradients.
 
 ``_ops`` validates inputs, runs the projection GEMMs, and sums the bias
 gradients over heads. The backend declaration supplies the fallback GEMM mode.

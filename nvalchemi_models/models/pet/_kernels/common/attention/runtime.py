@@ -4,11 +4,10 @@
 """Shared split-path PET attention launch runtime.
 
 SM80 and SM120 use the per-row FP32 kernels.
-SM90 delegates its default FP32 core here, selecting register-tiled kernels
-when their layout supports the shape, otherwise the per-row FP32 kernels.
-The caller selects the core arithmetic and runs the projection GEMMs separately.
+SM90 uses register-tiled FP32 kernels when the layout supports the shape
+and per-row FP32 kernels otherwise. Projection GEMMs run separately.
 
-One kernel is compiled per (kind, device, d_model, head_dim, slot_pad, math).
+One kernel is compiled per (kind, device, d_model, head_dim, slot_pad).
 Slot capacity is rounded up to 16, or to 8 for the tiled FP32 kernels. Atom
 count, exact slot count and buffer row count remain runtime values. The
 actual device architecture is passed to cute.compile, so the shared kernels
@@ -53,38 +52,32 @@ def unavailable_reason() -> str | None:
 _BY_CALL: dict[tuple[Any, ...], Any] = {}
 
 
-def _compiled(
-    kind: str, d_model: int, head_dim: int, n_slots: int, device: torch.device, math: str
-) -> Any:
-    call_key = (kind, device, d_model, head_dim, n_slots, math)
+def _compiled(kind: str, d_model: int, head_dim: int, n_slots: int, device: torch.device) -> Any:
+    call_key = (kind, device, d_model, head_dim, n_slots)
     compiled = _BY_CALL.get(call_key)
     if compiled is None:
-        compiled = _build(kind, d_model, head_dim, n_slots, device, math)
+        compiled = _build(kind, d_model, head_dim, n_slots, device)
         if device.index is not None:
             _BY_CALL[call_key] = compiled
     return compiled
 
 
-def _build(
-    kind: str, d_model: int, head_dim: int, n_slots: int, device: torch.device, math: str
-) -> Any:
-    if math != "fp32":
-        raise ValueError(f"the shared attention core requires fp32, got {math!r}")
+def _build(kind: str, d_model: int, head_dim: int, n_slots: int, device: torch.device) -> Any:
     from nvalchemi_models.models.pet._kernels.common.attention import core_fp32_tiled as _core_tiled
     from nvalchemi_models.models.pet._kernels.common.attention.core_fp32 import slot_pad
 
     index = device.index if device.index is not None else torch.cuda.current_device()
     arch = torch.cuda.get_device_capability(index)
     # sm90: register-tiled FFMA kernels (``K'+1`` rounded up to 8); else the per-row ones.
-    tiled = _core_tiled.plan(kind, head_dim, n_slots) if _tiled(arch, math) else None
+    tiled = _core_tiled.plan(kind, head_dim, n_slots) if _tiled(arch) else None
     cap = tiled[0] if tiled else slot_pad(n_slots)
-    key = (kind, index, arch, d_model, head_dim, cap, math)
+    key = (kind, index, arch, d_model, head_dim, cap)
     return _compile_for_key(key)
 
 
 @cached_kernel(_CACHE, _LOCK)
 def _compile_for_key(key: tuple[Any, ...]) -> Any:
-    kind, index, arch, d_model, head_dim, cap, math = key
+    kind, index, arch, d_model, head_dim, cap = key
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
@@ -93,7 +86,7 @@ def _compile_for_key(key: tuple[Any, ...]) -> Any:
     from nvalchemi_models.models.pet._kernels.common.attention import core_fp32_tiled as _core_tiled
 
     # The padded capacity also determines the tiled layout on a cache miss.
-    tiled = _core_tiled.plan(kind, head_dim, cap) if _tiled(arch, math) else None
+    tiled = _core_tiled.plan(kind, head_dim, cap) if _tiled(arch) else None
     rows, atoms, slots = cute.sym_int32(), cute.sym_int32(), cute.sym_int32()
     d = d_model
 
@@ -129,9 +122,9 @@ def _compile_for_key(key: tuple[Any, ...]) -> Any:
         return cute.compile(op, *args, stream=stream, options=options)
 
 
-def _tiled(arch: tuple[int, int], math: str) -> bool:
+def _tiled(arch: tuple[int, int]) -> bool:
     """Whether the FP32 core uses the register-tiled kernels (sm90; :mod:`.core_fp32_tiled`)."""
-    return math == "fp32" and arch[0] == 9
+    return arch[0] == 9
 
 
 def _stream(device: torch.device) -> Any:
@@ -148,8 +141,6 @@ def core_forward(
     pack: Tensor,
     scale: float,
     head_dim: int,
-    *,
-    math: str,
 ) -> Tensor:
     """Compute attention for packed QKV rows.
 
@@ -169,8 +160,6 @@ def core_forward(
         Multiplier for query-key dot products.
     head_dim : int
         Number of features per attention head.
-    math : str
-        Arithmetic for the attention core, ``fp32``.
 
     Returns
     -------
@@ -179,7 +168,7 @@ def core_forward(
     """
     d_model = int(qkv.shape[1]) // 3
     out = qkv.new_empty((qkv.shape[0], d_model))
-    compiled = _compiled("core_fwd", d_model, head_dim, int(unpack.shape[1]), qkv.device, math)
+    compiled = _compiled("core_fwd", d_model, head_dim, int(unpack.shape[1]), qkv.device)
     with torch.cuda.device(qkv.device):
         compiled(qkv, b_qkv, unpack, bias, pack, out, scale, _stream(qkv.device))
     return out
@@ -194,8 +183,6 @@ def core_dx(
     pack: Tensor,
     scale: float,
     head_dim: int,
-    *,
-    math: str,
 ) -> tuple[Tensor, Tensor]:
     """Compute packed QKV and per-head attention bias gradients.
 
@@ -217,8 +204,6 @@ def core_dx(
         Multiplier for query-key dot products.
     head_dim : int
         Number of features per attention head.
-    math : str
-        Arithmetic for the attention core, ``fp32``.
 
     Returns
     -------
@@ -233,7 +218,7 @@ def core_dx(
     dbias = torch.empty(
         (unpack.shape[0], NUM_HEADS, unpack.shape[1]), dtype=torch.float32, device=unpack.device
     )
-    compiled = _compiled("core_dx", d_model, head_dim, int(unpack.shape[1]), qkv.device, math)
+    compiled = _compiled("core_dx", d_model, head_dim, int(unpack.shape[1]), qkv.device)
     with torch.cuda.device(qkv.device):
         compiled(qkv, b_qkv, d_o, unpack, bias, pack, out, dbias, scale, _stream(qkv.device))
     return out, dbias

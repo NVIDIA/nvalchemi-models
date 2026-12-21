@@ -421,31 +421,25 @@ def test_fused_attention_matches_fp32(save_qkv):
     assert force_error <= 1e-4 * scale, detail
 
 
+FAST_PATHS = [
+    pytest.param("fp16x3", (), False, id="fp16x3"),
+    pytest.param("fp16x3", ("attention",), True, id="fp16x3-fold-attention"),
+]
+
+
 @pytest.mark.cuda
 @pytest.mark.compile
-@pytest.mark.parametrize(
-    ("scheme", "fused", "fold", "core"),
-    [
-        ("fp16x3", (), False, None),
-        ("fp16x3", ("attention",), True, None),
-        ("fp16x3", ("attention",), True, "bf16x6"),
-    ],
-    ids=[
-        "fp16x3",
-        "fp16x3-fold-attention",
-        "fp16x3-fold-attention-core6",
-    ],
-)
-def test_stress_matches_fp32(scheme, fused, fold, core):
+@pytest.mark.parametrize(("scheme", "fused", "fold"), FAST_PATHS)
+def test_stress_matches_fp32(scheme, fused, fold):
     """Stress through the fast paths, compiled, against eager FP32.
 
     Stress comes from the same backward as the forces (a strain derivative),
     so it exercises the custom backward kernels along a different contraction:
     every edge vector times its gradient, summed over the system.
     """
-    _skip_unsupported(scheme, fused, core)
+    _skip_unsupported(scheme, fused)
     model = _s_widths_model()
-    prepared = _prepare(model, scheme, fused, fold, core)
+    prepared = _prepare(model, scheme, fused, fold)
     run = torch.compile(lambda inputs: prepared(inputs), fullgraph=True)
 
     positions, energy_and_forces = _water_inputs("cuda")
@@ -475,7 +469,7 @@ def _s_widths_model(adaptive_sizing: str = "exact") -> PETModel:
     return model.eval().requires_grad_(False)
 
 
-def _skip_unsupported(scheme: str, fused: tuple[str, ...], core: str | None = None) -> None:
+def _skip_unsupported(scheme: str, fused: tuple[str, ...]) -> None:
     if CAPABILITY not in SUPPORTED[scheme]:
         pytest.skip(f"{scheme} unsupported on sm{CAPABILITY[0]}{CAPABILITY[1]}")
     from nvalchemi_models.models.pet._kernels.attention import attention_unsupported_reason
@@ -484,34 +478,10 @@ def _skip_unsupported(scheme: str, fused: tuple[str, ...], core: str | None = No
     for block in fused:
         if reasons[block] is not None:
             pytest.skip(reasons[block])
-    if core is not None:
-        from nvalchemi_models.models.pet._kernels.attention import core_math_unsupported_reason
-
-        reason = core_math_unsupported_reason(core)
-        if reason is not None:
-            pytest.skip(reason)
 
 
-# (scheme, fused blocks, fold, attention core math or None for the default)
-FAST_PATHS = [
-    ("fp16x3", (), False, None),
-    ("fp16x3", ("attention",), True, None),
-    ("fp16x3", ("attention",), True, "bf16x6"),
-]
-FAST_PATH_IDS = [
-    "fp16x3",
-    "fp16x3-fold-attention",
-    "fp16x3-fold-attention-core6",
-]
-
-
-def _prepare(model, scheme, fused, fold, core=None):
-    options = {}
-    if core is not None:
-        options["attention"] = {"core": core}
-    prepared, _ = apply_matmul_precision(
-        model, scheme, fused=fused, fused_options=options, fold=fold
-    )
+def _prepare(model, scheme, fused, fold):
+    prepared, _ = apply_matmul_precision(model, scheme, fused=fused, fold=fold)
     return prepared
 
 
@@ -523,14 +493,14 @@ def _prepare(model, scheme, fused, fold, core=None):
         pytest.param(True, id="compiled", marks=pytest.mark.compile),
     ],
 )
-@pytest.mark.parametrize(("scheme", "fused", "fold", "core"), FAST_PATHS, ids=FAST_PATH_IDS)
-def test_predictor_runs_fast_paths(scheme, fused, fold, core, compile_derivatives):
+@pytest.mark.parametrize(("scheme", "fused", "fold"), FAST_PATHS)
+def test_predictor_runs_fast_paths(scheme, fused, fold, compile_derivatives):
     """nvalchemi_models predictors deep-copy and trace the model; packed layers survive both."""
     from nvalchemi_models.potentials import PotentialRequest
 
-    _skip_unsupported(scheme, fused, core)
+    _skip_unsupported(scheme, fused)
     model = _s_widths_model()
-    prepared = _prepare(model, scheme, fused, fold, core)
+    prepared = _prepare(model, scheme, fused, fold)
     _, energy_and_forces = _water_inputs("cuda")
     batch = energy_and_forces.predictor_batch
     request = PotentialRequest(("energy", "forces", "stress"))
@@ -615,7 +585,7 @@ def test_optimized_execution_installs_fast_path():
     assert not kinds & {PETAttention, PETFeedForward}
     for module in owned.modules():
         if isinstance(module, FusedPETAttention):
-            assert (module.gemm, module.core) == ("fp16x3", "fp32")
+            assert module.gemm == "fp16x3"
             assert module.save_qkv and module.adds_edge_residual
     assert owned.folded_combinations is not None
     assert all(layer.trans.fuse_residuals for layer in owned.gnn_layers)
@@ -717,14 +687,14 @@ def _guarded_modules(model) -> dict[str, torch.nn.Module]:
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize(("scheme", "fused", "fold", "core"), FAST_PATHS, ids=FAST_PATH_IDS)
-def test_deepcopy_of_packed_model(scheme, fused, fold, core):
+@pytest.mark.parametrize(("scheme", "fused", "fold"), FAST_PATHS)
+def test_deepcopy_of_packed_model(scheme, fused, fold):
     """A deep copy runs on its own state, keeps guarding, and stale sources are not copied."""
     import copy
     import gc
 
-    _skip_unsupported(scheme, fused, core)
-    prepared = _prepare(_s_widths_model(), scheme, fused, fold, core)
+    _skip_unsupported(scheme, fused)
+    prepared = _prepare(_s_widths_model(), scheme, fused, fold)
     positions, energy_and_forces = _water_inputs("cuda")
     energy, forces = energy_and_forces(prepared, positions)
 

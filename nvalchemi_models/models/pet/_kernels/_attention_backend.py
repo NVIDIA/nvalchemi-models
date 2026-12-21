@@ -16,8 +16,6 @@ class AttentionBackend:
     name: str
     capability: tuple[int, int]
     module: str
-    #: Supported attention arithmetic modes, with the default first.
-    core_maths: tuple[str, ...]
     #: Projection mode used when there is no supported model setting or override.
     default_gemm: str
     #: Environment variable that must be ``"1"`` to enable this backend.

@@ -23,7 +23,6 @@ from nvalchemi_models.models.pet._kernels.attention._backends import backend_for
 from nvalchemi_models.models.pet._kernels.attention._ops import (
     GEMM_SCHEMES,
     attention_unsupported_reason,
-    core_math_unsupported_reason,
     prepare_dense_plans,
     release_dense_plans,
     retain_dense_plans,
@@ -61,7 +60,6 @@ class FusedPETAttention(nn.Module):
         *,
         save_qkv: bool = True,
         gemm: str | None = None,
-        core: str | None = None,
         residual: bool = True,
     ) -> FusedPETAttention:
         """Prepare a fused replacement for a frozen attention layer.
@@ -81,11 +79,6 @@ class FusedPETAttention(nn.Module):
             precision settings. Defaults to ``None``, which uses the model's GEMM
             setting when fused attention supports it, or the GPU backend's
             projection default when there is no supported model setting.
-        core : str or None, optional
-            Attention kernel arithmetic. Options are ``"fp32"``
-            and ``"bf16x6"``. Core support is independent of ``gemm``. Use
-            :func:`core_math_unsupported_reason` to check a mode for the source GPU and head size.
-            Defaults to ``None``, which uses that GPU's default attention arithmetic.
         residual : bool, optional
             Whether to add the edge residual inside the output projection.
             ``True`` enables this with FP16x3 projections. ``False`` adds the
@@ -130,12 +123,6 @@ class FusedPETAttention(nn.Module):
             gemm = backend_for(w_in.weight.device).default_gemm
         if gemm not in GEMM_SCHEMES:
             raise ValueError(f"gemm must be one of {GEMM_SCHEMES}, got {gemm!r}")
-        if core is not None:
-            reason = core_math_unsupported_reason(
-                core, w_in.weight.device, head_dim=module.head_dim
-            )
-            if reason is not None:
-                raise ValueError(reason)
         converted = cls.__new__(cls)
         nn.Module.__init__(converted)
         converted.input_linear = w_in
@@ -146,9 +133,8 @@ class FusedPETAttention(nn.Module):
         converted.d_model = d_model
         converted.save_qkv = save_qkv
         converted.gemm = gemm
-        converted.core = core
         converted.residual = residual
-        converted._plans = prepare_dense_plans(*params, gemm=gemm, core=core)
+        converted._plans = prepare_dense_plans(*params, gemm=gemm)
         converted._register_guard_sentinels()
         nn.Module.train(converted, False)
         return converted

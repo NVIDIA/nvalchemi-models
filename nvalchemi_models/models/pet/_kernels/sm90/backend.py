@@ -20,7 +20,6 @@ BF16X6_OPTIONS: dict[str, int] = {
 ATTENTION_BACKEND = AttentionBackend(
     name="fused_attention_sm90",
     capability=(9, 0),
-    module="nvalchemi_models.models.pet._kernels.sm90.attention.runtime",
-    core_maths=("fp32", "bf16x6"),
+    module="nvalchemi_models.models.pet._kernels.common.attention.runtime",
     default_gemm="fp16x3",
 )

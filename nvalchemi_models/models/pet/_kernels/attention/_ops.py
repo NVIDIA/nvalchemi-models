@@ -21,7 +21,6 @@ from __future__ import annotations
 __all__ = (
     "ALIGNMENT",
     "DensePlans",
-    "core_math_unsupported_reason",
     "NUM_HEADS",
     "attention_unsupported_reason",
     "prepare_dense_plans",
@@ -47,7 +46,6 @@ from nvalchemi_models._kernels.fastf32.validation import (
     check_guard_versions,
     validate_cuda_autocast_disabled,
 )
-from nvalchemi_models.models.pet._kernels._attention_backend import AttentionBackend
 from nvalchemi_models.models.pet._kernels.attention import _backends
 from nvalchemi_models.models.pet._kernels.attention._backends import (
     attention_backend_unsupported_reason,
@@ -92,20 +90,20 @@ def attention_unsupported_reason(
     return attention_backend_unsupported_reason(device)
 
 
-# Cache the declaration and runtime per device after the first successful lookup.
+# Cache the runtime per device after the first successful lookup.
 # Opt-in backends are not cached, so their environment switch stays live; an
 # entry is used only while the registry it came from is still the registry.
-_DEVICE_KERNELS: dict[torch.device, tuple[dict, tuple[AttentionBackend, ModuleType]]] = {}
+_DEVICE_KERNELS: dict[torch.device, tuple[dict, ModuleType]] = {}
 
 
-def _get_attention_runtime(device: torch.device) -> tuple[AttentionBackend, ModuleType]:
-    """Return the declaration and runtime module selected for this CUDA device."""
+def _get_attention_runtime(device: torch.device) -> ModuleType:
+    """Return the runtime module selected for this CUDA device."""
     cached = _DEVICE_KERNELS.get(device)
     if cached is not None and cached[0] is _backends.BACKENDS:
         return cached[1]
     registry = _backends.BACKENDS
     backend = backend_for(device)
-    runtime = (backend, load_backend(backend))
+    runtime = load_backend(backend)
     if backend.opt_in is None and device.index is not None:
         _DEVICE_KERNELS[device] = (registry, runtime)
     return runtime
@@ -203,8 +201,7 @@ class DensePlans:
 
     In the backward pass, ``out_t`` computes ``dO = dY W_out`` and ``qkv_t``
     computes ``dX = dQKV W_qkv``. Their weights are prepared in the orientation
-    the same GEMM kernels expect. ``core`` selects the attention arithmetic,
-    with ``None`` using the backend default.
+    the same GEMM kernels expect.
     """
 
     scheme: str
@@ -214,7 +211,6 @@ class DensePlans:
     out: Any
     out_t: Any
     qkv_t: Any
-    core: str | None = None
 
 
 # Handles are plain ints so the ops stay graph-capturable, which means a traced
@@ -236,7 +232,6 @@ def prepare_dense_plans(
     b_out: Tensor,
     options: dict | None = None,
     gemm: str = "bf16x6",
-    core: str | None = None,
 ) -> int:
     """Build and register the four projection plans for one attention layer.
 
@@ -259,8 +254,6 @@ def prepare_dense_plans(
     gemm : str, optional
         Projection arithmetic. Options are ``fp32``, ``fp16x3``, and ``bf16x6``. Defaults to
         ``bf16x6``.
-    core : str or None, optional
-        Core arithmetic. Defaults to ``None``, which uses the backend's default.
 
     Returns
     -------
@@ -305,7 +298,6 @@ def prepare_dense_plans(
             out=prepare_projection(w_out.t(), bias=output_bias, **projection_options),
             out_t=prepare_projection(w_out, **projection_options),
             qkv_t=prepare_projection(w_qkv, **projection_options),
-            core=core,
         )
     handle = next(_PLAN_IDS)
     _PLANS[handle] = plans
@@ -379,7 +371,6 @@ def run_core_forward(
     pack: Tensor,
     scale: float,
     head_dim: int,
-    math: str | None = None,
 ) -> Tensor:
     """Compute packed attention outputs of shape ``[N+E, d]``.
 
@@ -399,8 +390,6 @@ def run_core_forward(
         Multiplier for query-key dot products.
     head_dim : int
         Number of features per attention head.
-    math : str or None, optional
-        Core arithmetic. Defaults to ``None``, which uses the backend's default.
 
     Returns
     -------
@@ -410,9 +399,8 @@ def run_core_forward(
     d_model = int(qkv.shape[1]) // 3
     _check_rows(qkv, 3 * d_model, "qkv")
     _check_layout(unpack, bias, pack, int(qkv.shape[0]))
-    backend, kernels = _get_attention_runtime(qkv.device)
-    math = backend.core_maths[0] if math is None else math
-    return kernels.core_forward(qkv, b_qkv, unpack, bias, pack, scale, head_dim, math=math)
+    kernels = _get_attention_runtime(qkv.device)
+    return kernels.core_forward(qkv, b_qkv, unpack, bias, pack, scale, head_dim)
 
 
 def run_core_dx(
@@ -424,7 +412,6 @@ def run_core_dx(
     pack: Tensor,
     scale: float,
     head_dim: int,
-    math: str | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Compute gradients for the QKV projection and attention bias.
 
@@ -446,8 +433,6 @@ def run_core_dx(
         Multiplier for query-key dot products.
     head_dim : int
         Number of features per attention head.
-    math : str or None, optional
-        Core arithmetic. Defaults to ``None``, which uses the backend's default.
 
     Returns
     -------
@@ -462,39 +447,9 @@ def run_core_dx(
     if d_o.shape[0] != qkv.shape[0]:
         raise ValueError("qkv and grad_attention must have the same row count")
     _check_layout(unpack, bias, pack, int(qkv.shape[0]))
-    backend, kernels = _get_attention_runtime(qkv.device)
-    math = backend.core_maths[0] if math is None else math
-    dqkv, dbias = kernels.core_dx(qkv, b_qkv, d_o, unpack, bias, pack, scale, head_dim, math=math)
+    kernels = _get_attention_runtime(qkv.device)
+    dqkv, dbias = kernels.core_dx(qkv, b_qkv, d_o, unpack, bias, pack, scale, head_dim)
     return dqkv, dbias.sum(dim=1)
-
-
-def core_math_unsupported_reason(
-    math: str, device: torch.device | None = None, *, head_dim: int | None = None
-) -> str | None:
-    """Explain why an attention core mode is unsupported, or return ``None``.
-
-    Parameters
-    ----------
-    math : str
-        Requested attention core arithmetic.
-    device : torch.device or None, optional
-        CUDA device to check. Defaults to ``None``, which uses the current CUDA device.
-    head_dim : int or None, optional
-        Number of features per head. Defaults to ``None`` to check only the device.
-
-    Returns
-    -------
-    str or None
-        Reason the configuration is unsupported, or ``None`` if supported.
-    """
-    device = torch.device("cuda", torch.cuda.current_device()) if device is None else device
-    backend, _ = _get_attention_runtime(device)
-    maths = backend.core_maths
-    if math not in maths:
-        return f"the attention core on this device runs {maths}, not {math!r}"
-    if math == "bf16x6" and head_dim is not None and head_dim % 16 != 0:
-        return f"the BF16x6 attention core needs head_dim divisible by 16, got {head_dim}"
-    return None
 
 
 # ----------------
@@ -547,7 +502,7 @@ def run_split_forward(
     pack : torch.Tensor, shape (N + E,)
         Int64 map from packed rows to flattened attention slots.
     plans : DensePlans
-        Prepared projection plans and attention core selection.
+        Prepared projection plans.
     scale : float
         Multiplier for query-key dot products.
     head_dim : int
@@ -567,7 +522,7 @@ def run_split_forward(
     _check_layout(unpack, bias, pack, int(x.shape[0]))
     with torch.no_grad():
         qkv = plans.qkv(x)
-        o = run_core_forward(qkv, plans.b_qkv, unpack, bias, pack, scale, head_dim, plans.core)
+        o = run_core_forward(qkv, plans.b_qkv, unpack, bias, pack, scale, head_dim)
         kept = qkv if save_qkv else qkv.new_empty((0, 3 * d_model))
         del qkv
         out = plans.out(o)
@@ -674,7 +629,7 @@ def run_split_dx(
     pack : torch.Tensor, shape (N + E,)
         Int64 map from packed rows to flattened attention slots.
     plans : DensePlans
-        Prepared projection plans and attention core selection.
+        Prepared projection plans.
     scale : float
         Multiplier for query-key dot products.
     head_dim : int
@@ -696,9 +651,7 @@ def run_split_dx(
         if qkv.numel() == 0:
             qkv = plans.qkv(x)
         d_o = plans.out_t(dy)
-        dqkv, dbias = run_core_dx(
-            qkv, plans.b_qkv, d_o, unpack, bias, pack, scale, head_dim, plans.core
-        )
+        dqkv, dbias = run_core_dx(qkv, plans.b_qkv, d_o, unpack, bias, pack, scale, head_dim)
         del qkv, d_o
         return plans.qkv_t(dqkv), dbias
 
@@ -864,7 +817,7 @@ def run_split_residual_forward(
     pack : torch.Tensor, shape (N + E,)
         Int64 map from packed rows to flattened attention slots.
     plans : DensePlans
-        Prepared projection plans and attention core selection.
+        Prepared projection plans.
     scale : float
         Multiplier for query-key dot products.
     head_dim : int
@@ -891,7 +844,7 @@ def run_split_residual_forward(
             raise ValueError("residual must have one row per edge row (N+E - N)")
     with torch.no_grad():
         qkv = plans.qkv(x)
-        o = run_core_forward(qkv, plans.b_qkv, unpack, bias, pack, scale, head_dim, plans.core)
+        o = run_core_forward(qkv, plans.b_qkv, unpack, bias, pack, scale, head_dim)
         kept = qkv if save_qkv else qkv.new_empty((0, 3 * d_model))
         del qkv
         center = plans.out(o[:atoms])
@@ -1033,7 +986,7 @@ def run_split_residual_dx(
     pack : torch.Tensor, shape (N + E,)
         Int64 map from packed rows to flattened attention slots.
     plans : DensePlans
-        Prepared projection plans and attention core selection.
+        Prepared projection plans.
     scale : float
         Multiplier for query-key dot products.
     head_dim : int
@@ -1059,9 +1012,7 @@ def run_split_residual_dx(
         d_o = x.new_empty(x.shape)
         plans.out_t(grad_center, out=d_o[:atoms])
         plans.out_t(grad_rows, out=d_o[atoms:])
-        dqkv, dbias = run_core_dx(
-            qkv, plans.b_qkv, d_o, unpack, bias, pack, scale, head_dim, plans.core
-        )
+        dqkv, dbias = run_core_dx(qkv, plans.b_qkv, d_o, unpack, bias, pack, scale, head_dim)
         del qkv, d_o
         return plans.qkv_t(dqkv), dbias
 
