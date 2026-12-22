@@ -87,6 +87,14 @@ def test_all_public_operations_resolve_without_loading_model_or_device_kernels()
     (
         ("spec", ("UMASpec", "UMA_S", "UMA_M", "get_uma_spec", "resolve_uma_spec")),
         ("conv1", ("PreparedUMASConv1", "UMASConv1RuntimeInfo", "prepare_uma_conv1")),
+        (
+            "grouped_mole",
+            (
+                "apply_uma_grouped_mole",
+                "build_route_row_schedule_device",
+                "prepare_uma_grouped_mole",
+            ),
+        ),
         ("post_reduce", ("PreparedUMASPostReduceConv2", "prepare_uma_post_reduce_conv2")),
         (
             "dual_radial_w1",

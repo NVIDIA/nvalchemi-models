@@ -191,7 +191,9 @@ def test_sm90_partial_folds_retire_wgmma_and_keep_transport_granularity(
     namespace = _namespace(asynchronous=True)
     _operands(namespace, blocks=block_k // 16)
     namespace["partial"].fill(123.0)
-    namespace.update(self=SimpleNamespace(block_k=block_k), consumer_state=SimpleNamespace(index=0))
+    namespace.update(
+        self=SimpleNamespace(block_k=block_k, fp16x3=False), consumer_state=SimpleNamespace(index=0)
+    )
     loop = _mma_loop("sm90")
     # Retain production coordinates and all arithmetic/synchronization from the
     # fence onward; A packing and TMA transport are outside this CPU backend.
