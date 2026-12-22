@@ -40,6 +40,10 @@ PUBLIC_MODULES = frozenset(
         "nvalchemi_models.models.mace.config",
         "nvalchemi_models.models.mace.model",
         "nvalchemi_models.models.mace.checkpoint",
+        "nvalchemi_models.models.pet",
+        "nvalchemi_models.models.pet.config",
+        "nvalchemi_models.models.pet.model",
+        "nvalchemi_models.models.pet.checkpoint",
         "nvalchemi_models.models.sevennet",
         "nvalchemi_models.models.sevennet.config",
         "nvalchemi_models.models.sevennet.model",
@@ -60,6 +64,8 @@ MODEL_EXPORTS = (
     "MACEConfig",
     "MACEModel",
     "NativeModel",
+    "PETConfig",
+    "PETModel",
     "SevenNetConfig",
     "SevenNetModel",
     "UMAConfig",
@@ -69,6 +75,7 @@ MODEL_EXPORTS = (
 FAMILY_EXPORTS = {
     "aimnet2": ("AIMNet2Config", "AIMNet2Model", "make_spec"),
     "mace": ("MACEConfig", "MACEModel", "make_spec"),
+    "pet": ("PETConfig", "PETModel", "make_spec"),
     "sevennet": ("SevenNetConfig", "SevenNetModel", "make_spec"),
     "uma": ("UMAConfig", "UMAMergeConditioning", "UMAModel", "make_spec"),
 }
@@ -173,6 +180,7 @@ def test_public_configuration_and_model_modules_export_the_same_classes(
 CHECKPOINT_EXPORTS = {
     "aimnet2": ("AIMNet2Construction",),
     "mace": ("MACEConstruction",),
+    "pet": ("PETConstruction",),
     "sevennet": ("SevenNetConstruction",),
     "uma": ("UMAConstruction",),
 }

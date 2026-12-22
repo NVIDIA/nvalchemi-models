@@ -14,6 +14,13 @@ if TYPE_CHECKING:
 
 SM80 = (8, 0)
 SM90 = (9, 0)
+SM120 = (12, 0)
+
+BACKEND_MODULES = {
+    SM80: "nvalchemi_models._kernels.fastf32.sm80.backend",
+    SM90: "nvalchemi_models._kernels.fastf32.sm90.backend",
+    SM120: "nvalchemi_models._kernels.fastf32.sm120.backend",
+}
 
 
 class _BackendSpec(Protocol):
@@ -28,8 +35,10 @@ def load_backend_spec(
     capability: tuple[int, int],
     modules: Mapping[tuple[int, int], str],
     backend_type: type[_Backend],
+    *,
+    export: str = "BACKEND",
 ) -> _Backend:
-    """Load a declared backend, with no architecture fallback."""
+    """Load a named kernel declaration, with no architecture fallback."""
     module_name = modules.get(capability)
     if module_name is None:
         major, minor = capability
@@ -37,9 +46,9 @@ def load_backend_spec(
         raise RuntimeError(
             f"FastF32 has no native backend for sm_{major}{minor}; supported architectures: {supported}"
         )
-    backend = getattr(importlib.import_module(module_name), "BACKEND", None)
+    backend = getattr(importlib.import_module(module_name), export, None)
     if not isinstance(backend, backend_type):
-        raise RuntimeError(f"{module_name} does not export a valid BACKEND spec")
+        raise RuntimeError(f"{module_name} does not export a valid {export} spec")
     if backend.capability != capability:
         raise RuntimeError(f"{module_name} declares {backend.capability}, expected {capability}")
     return backend
@@ -58,4 +67,11 @@ def import_backend_component(
     return importlib.import_module(module_name)
 
 
-__all__ = ("SM80", "SM90", "import_backend_component", "load_backend_spec")
+__all__ = (
+    "BACKEND_MODULES",
+    "SM80",
+    "SM90",
+    "SM120",
+    "import_backend_component",
+    "load_backend_spec",
+)

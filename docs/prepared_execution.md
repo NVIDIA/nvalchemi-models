@@ -22,6 +22,10 @@ specialized state and a supported model and GPU. Preparation takes no example
 input mapping. Pass a representative raw batch to `make_predictor` to bind an
 optimized execution.
 
+Pass model-specific preparation options through `overrides`. Supported keys
+depend on the model and execution mode; unsupported keys raise an error. See
+the [model family guide](model_families.md) for available options.
+
 ## Prepare a UMA calculation
 
 This complete example requires the [CUDA environment](installation.md), a GPU,

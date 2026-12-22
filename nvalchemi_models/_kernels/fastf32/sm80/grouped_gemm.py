@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from nvalchemi_models._kernels.fastf32.registry import SM80
 from nvalchemi_models._kernels.fastf32.runtime import (
     cached_kernel,
     compile_kernel,
@@ -1114,7 +1115,7 @@ def _unavailable_reason(device: torch.device) -> str | None:
         major, minor = torch.cuda.get_device_capability(device)
     except Exception as exc:  # pragma: no cover - runtime dependent
         return f"CUDA capability query failed: {type(exc).__name__}: {exc}"
-    if (major, minor) != (8, 0):
+    if (major, minor) != SM80:
         return f"SM80 HMMA requires compute capability 8.0, found sm_{major}{minor}"
     return None
 

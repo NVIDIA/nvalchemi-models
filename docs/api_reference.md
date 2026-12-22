@@ -23,13 +23,13 @@ and returned concrete runner/report classes are implementation details.
 | `nvalchemi_models.compilation` | `compile_calculation` | [Compiled calculations](compiled_calculations.md) |
 | `nvalchemi_models.execution` | `prepare_execution`, `validate_execution`, `DerivativeSupport`, `TransformSupport` | [Prepared execution](prepared_execution.md) |
 
-The architecture names are `aimnet2`, `mace`, `sevennet` and `uma`. Their
+The architecture names are `aimnet2`, `mace`, `pet`, `sevennet` and `uma`. Their
 construction records are `AIMNet2Construction`, `MACEConstruction`,
-`SevenNetConstruction` and `UMAConstruction`. A construction record describes
-how to rebuild a model; its tensors are stored separately in the native
-checkpoint. UMA also exports `UMAMergeConditioning` from its architecture package
-and public configuration module. This record supplies the fixed conditions for
-the factory's optional `merge_conditioning` argument.
+`PETConstruction`, `SevenNetConstruction` and `UMAConstruction`. A construction
+record describes how to rebuild a model. The native checkpoint stores its
+tensors separately. UMA also exports `UMAMergeConditioning` from its architecture
+package and public configuration module. This record supplies the fixed
+conditions for the factory's optional `merge_conditioning` argument.
 
 A request takes an iterable of output names, such as `("energy", "forces")`.
 Empty requests and invalid names raise `ValueError`; a bare string raises

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Private context for identifying derivative capture during FX tracing."""
+"""Private context for FX tracing of complete calculations."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-__all__ = ("capture_derivative_route", "record_derivative_route")
+__all__ = (
+    "capture_derivative_route",
+    "record_derivative_route",
+    "trace_module_is_validated",
+    "use_validated_trace_modules",
+)
 
 
 @dataclass
@@ -30,6 +35,47 @@ class _RouteCapture:
 _CURRENT_CAPTURE: ContextVar[_RouteCapture | None] = ContextVar(
     "nvalchemi_models_derivative_capture", default=None
 )
+_VALIDATED_TRACE_MODULES: ContextVar[frozenset[int]] = ContextVar(
+    "nvalchemi_models_validated_trace_modules", default=frozenset()
+)
+
+
+@contextmanager
+def use_validated_trace_modules(modules: frozenset[int]) -> Iterator[None]:
+    """Record which trace copies have their prepared state checked outside FX.
+
+    Parameters
+    ----------
+    modules : frozenset of int
+        Object identities of trace copies whose prepared state is checked outside FX.
+
+    Returns
+    -------
+    contextlib.AbstractContextManager
+        Context manager yielding None. Restore the previous set of validated
+        module identities on exit.
+    """
+    token = _VALIDATED_TRACE_MODULES.set(modules)
+    try:
+        yield
+    finally:
+        _VALIDATED_TRACE_MODULES.reset(token)
+
+
+def trace_module_is_validated(module: object) -> bool:
+    """Return whether this FX trace copy can omit its in-graph checks.
+
+    Parameters
+    ----------
+    module : object
+        FX trace copy whose validation status is queried.
+
+    Returns
+    -------
+    bool
+        Whether the active context marks this module as externally validated.
+    """
+    return id(module) in _VALIDATED_TRACE_MODULES.get()
 
 
 @contextmanager

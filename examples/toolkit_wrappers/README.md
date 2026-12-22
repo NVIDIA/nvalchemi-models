@@ -12,6 +12,7 @@ checkout with Ops `0.5.0` and Models’ locked Torch/cuEquivariance dependencies
 | UMA | `UMAWrapper` | COO |
 | SevenNet | `SevenNetWrapper` | COO |
 | AIMNet2, including NSE | `AIMNet2Wrapper` | Matrix |
+| PET | `PETWrapper` | Matrix |
 
 The wrapper registers the supplied model as a child. Its parameters remain the
 same objects used by the native model and optimizer. It calls the connected model
