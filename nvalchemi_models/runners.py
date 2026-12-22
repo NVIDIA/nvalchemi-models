@@ -888,10 +888,18 @@ class _ModelRunner:
             raise TypeError("request must be a PotentialRequest")
         if not training:
             model = _bind_optimized_execution(model, example_batch=example_batch, request=request)
-        canonical_model, execution_model, report, prepared = _execution_parts(model)
+        if (
+            compile_derivatives
+            and isinstance(model, _PreparedExecution)
+            and model._report.mode == "optimized"
+            and getattr(model._call_model, "_requires_optimized_rebind", None) is None
+        ):
+            # Use a private execution wrapper that references only the optimized
+            # snapshot, so the predictor does not keep the original model alive.
+            model = _specialized_execution_for_compilation(model)
+        _, execution_model, report, prepared = _execution_parts(model)
         self._report = report
         self._optimized = prepared and report.mode == "optimized"
-        self._canonical_model = canonical_model
         self._model = execution_model
         self._execution = model if prepared else None
         self._prepared_execution = self._execution
