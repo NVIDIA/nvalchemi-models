@@ -43,7 +43,7 @@ import torch
 from torch import Tensor
 
 from nvalchemi_models._kernels.fastf32.validation import (
-    check_guard_versions,
+    check_packed_parameter_bindings,
     validate_cuda_autocast_disabled,
 )
 from nvalchemi_models.models.pet._kernels.attention import _backends
@@ -54,6 +54,7 @@ from nvalchemi_models.models.pet._kernels.attention._backends import (
 )
 
 _LIB = "nvalchemi_pet"
+_REBUILD = "rebuild it with from_attention()"
 ALIGNMENT = 16
 _INT32_MAX = 2**31 - 1
 NUM_HEADS = 8
@@ -546,7 +547,7 @@ def split_pet_attention(
     scale: float,
     head_dim: int,
     guard_tensors: list[Tensor],
-    guard_sentinels: list[Tensor],
+    guard_identities: list[int] | None,
 ) -> tuple[Tensor, Tensor]:
     """Project QKV, run attention, and project the result back to the model width.
 
@@ -574,9 +575,9 @@ def split_pet_attention(
     head_dim : int
         Number of features per attention head.
     guard_tensors : list of torch.Tensor
-        Source weights and biases used to prepare the plans.
-    guard_sentinels : list of torch.Tensor
-        Version markers for the tensors in ``guard_tensors``.
+        Source weights and biases followed by their version markers.
+    guard_identities : list of int or None
+        Saved tensor identities and data pointers for direct compilation.
 
     Returns
     -------
@@ -586,7 +587,7 @@ def split_pet_attention(
         QKV with shape ``(N + E, 3 * d_model)`` if saved, or ``(0, 3 * d_model)`` otherwise.
     """
     validate_cuda_autocast_disabled()
-    check_guard_versions(guard_tensors, guard_sentinels)
+    check_packed_parameter_bindings(guard_tensors, guard_identities, _REBUILD)
     return run_split_forward(
         tokens.detach(), unpack, bias, pack, _plans(plans), scale, head_dim, save_qkv
     )
@@ -594,7 +595,7 @@ def split_pet_attention(
 
 @split_pet_attention.register_fake
 def _fake_split_pet_attention(
-    tokens, unpack, bias, pack, plans, save_qkv, scale, head_dim, guard_tensors, guard_sentinels
+    tokens, unpack, bias, pack, plans, save_qkv, scale, head_dim, guard_tensors, guard_identities
 ):
     _pin_plans(plans)
     rows = tokens.shape[0] if save_qkv else 0
@@ -677,7 +678,7 @@ def split_pet_attention_dx(
     scale: float,
     head_dim: int,
     guard_tensors: list[Tensor],
-    guard_sentinels: list[Tensor],
+    guard_identities: list[int] | None,
 ) -> tuple[Tensor, Tensor]:
     """Return gradients for the input tokens and attention bias.
 
@@ -707,9 +708,9 @@ def split_pet_attention_dx(
     head_dim : int
         Number of features per attention head.
     guard_tensors : list of torch.Tensor
-        Source weights and biases used to prepare the plans.
-    guard_sentinels : list of torch.Tensor
-        Version markers for the tensors in ``guard_tensors``.
+        Source weights and biases followed by their version markers.
+    guard_identities : list of int or None
+        Saved tensor identities and data pointers for direct compilation.
 
     Returns
     -------
@@ -719,7 +720,7 @@ def split_pet_attention_dx(
         Gradient of the attention bias, summed over heads.
     """
     validate_cuda_autocast_disabled()
-    check_guard_versions(guard_tensors, guard_sentinels)
+    check_packed_parameter_bindings(guard_tensors, guard_identities, _REBUILD)
     return run_split_dx(
         None if tokens is None else tokens.detach(),
         saved_qkv.detach(),
@@ -745,27 +746,24 @@ def _fake_split_pet_attention_dx(
     scale,
     head_dim,
     guard_tensors,
-    guard_sentinels,
+    guard_identities,
 ):
     _pin_plans(plans)
     return saved_qkv.new_empty(_token_shape(tokens, saved_qkv)), bias.new_empty(bias.shape)
 
 
 def _split_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
-    tokens, unpack, bias, pack, plans, save_qkv, scale, head_dim, guards, sentinels = inputs
-    ctx.save_for_backward(
-        None if save_qkv else tokens, output[1], unpack, bias, pack, *guards, *sentinels
-    )
+    tokens, unpack, bias, pack, plans, save_qkv, scale, head_dim, guards, identities = inputs
+    ctx.save_for_backward(None if save_qkv else tokens, output[1], unpack, bias, pack, *guards)
     ctx.mark_non_differentiable(output[1])
     ctx.plans = plans
     ctx.scale = scale
     ctx.head_dim = head_dim
-    ctx.guard_count = len(guards)
+    ctx.guard_identities = identities
 
 
 def _split_backward(ctx: Any, grad_output: Tensor, _grad_saved: Any) -> tuple[Any, ...]:
     tokens, saved_qkv, unpack, bias, pack, *rest = ctx.saved_tensors
-    count = ctx.guard_count
     if ctx.needs_input_grad[1] or ctx.needs_input_grad[3]:
         raise RuntimeError("fused PET attention: unpack_indices and pack_indices take no gradient")
     grad_tokens = grad_bias = None
@@ -780,13 +778,13 @@ def _split_backward(ctx: Any, grad_output: Tensor, _grad_saved: Any) -> tuple[An
             ctx.plans,
             ctx.scale,
             ctx.head_dim,
-            list(rest[:count]),
-            list(rest[count:]),
+            rest,
+            ctx.guard_identities,
         )
         grad_tokens = grad_tokens if ctx.needs_input_grad[0] else None
         grad_bias = grad_bias if ctx.needs_input_grad[2] else None
-    guard_grads = [None] * count
-    return (grad_tokens, None, grad_bias, *([None] * 5), guard_grads, guard_grads)
+    guard_grads = [None] * len(rest)
+    return (grad_tokens, None, grad_bias, *([None] * 5), guard_grads, None)
 
 
 split_pet_attention.register_autograd(_split_backward, setup_context=_split_setup_context)
@@ -880,7 +878,7 @@ def split_pet_attention_residual(
     scale: float,
     head_dim: int,
     guard_tensors: list[Tensor],
-    guard_sentinels: list[Tensor],
+    guard_identities: list[int] | None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return the central outputs, edge outputs, and saved QKV.
 
@@ -910,9 +908,9 @@ def split_pet_attention_residual(
     head_dim : int
         Number of features per attention head.
     guard_tensors : list of torch.Tensor
-        Source weights and biases used to prepare the plans.
-    guard_sentinels : list of torch.Tensor
-        Version markers for the tensors in ``guard_tensors``.
+        Source weights and biases followed by their version markers.
+    guard_identities : list of int or None
+        Saved tensor identities and data pointers for direct compilation.
 
     Returns
     -------
@@ -924,7 +922,7 @@ def split_pet_attention_residual(
         QKV with shape ``(N + E, 3 * d_model)`` if saved, or ``(0, 3 * d_model)`` otherwise.
     """
     validate_cuda_autocast_disabled()
-    check_guard_versions(guard_tensors, guard_sentinels)
+    check_packed_parameter_bindings(guard_tensors, guard_identities, _REBUILD)
     return run_split_residual_forward(
         tokens.detach(),
         None if residual is None else residual.detach().contiguous(),
@@ -950,7 +948,7 @@ def _fake_split_pet_attention_residual(
     scale,
     head_dim,
     guard_tensors,
-    guard_sentinels,
+    guard_identities,
 ):
     _pin_plans(plans)
     atoms, width = unpack.shape[0], tokens.shape[1]
@@ -1045,7 +1043,7 @@ def split_pet_attention_residual_dx(
     scale: float,
     head_dim: int,
     guard_tensors: list[Tensor],
-    guard_sentinels: list[Tensor],
+    guard_identities: list[int] | None,
 ) -> tuple[Tensor, Tensor]:
     """Return token and attention bias gradients from central and edge gradients.
 
@@ -1073,9 +1071,9 @@ def split_pet_attention_residual_dx(
     head_dim : int
         Number of features per attention head.
     guard_tensors : list of torch.Tensor
-        Source weights and biases used to prepare the plans.
-    guard_sentinels : list of torch.Tensor
-        Version markers for the tensors in ``guard_tensors``.
+        Source weights and biases followed by their version markers.
+    guard_identities : list of int or None
+        Saved tensor identities and data pointers for direct compilation.
 
     Returns
     -------
@@ -1085,7 +1083,7 @@ def split_pet_attention_residual_dx(
         Gradient of the attention bias, summed over heads.
     """
     validate_cuda_autocast_disabled()
-    check_guard_versions(guard_tensors, guard_sentinels)
+    check_packed_parameter_bindings(guard_tensors, guard_identities, _REBUILD)
     return run_split_residual_dx(
         None if tokens is None else tokens.detach(),
         saved_qkv.detach(),
@@ -1113,31 +1111,28 @@ def _fake_split_pet_attention_residual_dx(
     scale,
     head_dim,
     guard_tensors,
-    guard_sentinels,
+    guard_identities,
 ):
     _pin_plans(plans)
     return saved_qkv.new_empty(_token_shape(tokens, saved_qkv)), bias.new_empty(bias.shape)
 
 
 def _residual_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
-    tokens, _residual, unpack, bias, pack, plans, save_qkv, scale, head_dim, guards, sentinels = (
+    tokens, _residual, unpack, bias, pack, plans, save_qkv, scale, head_dim, guards, identities = (
         inputs
     )
-    ctx.save_for_backward(
-        None if save_qkv else tokens, output[2], unpack, bias, pack, *guards, *sentinels
-    )
+    ctx.save_for_backward(None if save_qkv else tokens, output[2], unpack, bias, pack, *guards)
     ctx.mark_non_differentiable(output[2])
     ctx.plans = plans
     ctx.scale = scale
     ctx.head_dim = head_dim
-    ctx.guard_count = len(guards)
+    ctx.guard_identities = identities
 
 
 def _residual_backward(
     ctx: Any, grad_center: Tensor | None, grad_rows: Tensor | None, _grad_saved: Any
 ) -> tuple[Any, ...]:
     tokens, saved_qkv, unpack, bias, pack, *rest = ctx.saved_tensors
-    count = ctx.guard_count
     if ctx.needs_input_grad[2] or ctx.needs_input_grad[4]:
         raise RuntimeError("fused PET attention: layout.unpack / layout.pack take no gradient")
     atoms = unpack.shape[0]
@@ -1159,15 +1154,15 @@ def _residual_backward(
             ctx.plans,
             ctx.scale,
             ctx.head_dim,
-            list(rest[:count]),
-            list(rest[count:]),
+            rest,
+            ctx.guard_identities,
         )
         grad_tokens = grad_tokens if ctx.needs_input_grad[0] else None
         grad_bias = grad_bias if ctx.needs_input_grad[3] else None
     # The residual enters the edge rows unchanged: its gradient is theirs.
     grad_residual = grad_rows if ctx.needs_input_grad[1] else None
-    guard_grads = [None] * count
-    return (grad_tokens, grad_residual, None, grad_bias, *([None] * 5), guard_grads, guard_grads)
+    guard_grads = [None] * len(rest)
+    return (grad_tokens, grad_residual, None, grad_bias, *([None] * 5), guard_grads, None)
 
 
 split_pet_attention_residual.register_autograd(

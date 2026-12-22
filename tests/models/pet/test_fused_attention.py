@@ -189,7 +189,7 @@ def test_backward_saves_tokens_only_for_recomputation(save_qkv: bool, residual: 
     bias = torch.empty(2, 4, device="meta", requires_grad=True)
     unpack = torch.empty_like(bias, dtype=torch.int64)
     pack = torch.empty(7, device="meta", dtype=torch.int64)
-    args = (unpack, bias, pack, -1, save_qkv, 0.25, 24, [], [])
+    args = (unpack, bias, pack, -1, save_qkv, 0.25, 24, [], None)
     if residual:
         rows, edges, _ = _ops.split_pet_attention_residual(tokens, None, *args)
         output = rows.sum() + edges.sum()
@@ -593,25 +593,126 @@ def _attention_module():
     module.output_linear = nn.Linear(32, 32).eval().requires_grad_(False)
     module._plans = -1
     module.d_model = 32
-    module._register_guard_sentinels()
+    module._record_parameter_bindings()
     return module
 
 
-@pytest.mark.parametrize("replace", [False, True], ids=["mutate", "replace"])
-def test_attention_copy_rejects_stale_sources(replace):
+def _change_attention_weight(module, change):
+    weight = module.input_linear.weight
+    version = weight._version
+    if change == "replace":
+        # Keep both the version and storage so only the identity check can catch it.
+        replacement = nn.Parameter(weight.detach(), requires_grad=False)
+        assert replacement._version == version
+        assert replacement.data_ptr() == weight.data_ptr()
+        module.input_linear.weight = replacement
+    elif change == "storage":
+        storage = weight.data_ptr()
+        weight.data = weight.detach().clone()
+        assert weight._version == version
+        assert weight.data_ptr() != storage
+    else:
+        weight.add_(1.0)
+
+
+@pytest.mark.parametrize("change", ["replace", "mutate", "storage"])
+def test_attention_copy_rejects_stale_sources(change):
     source = _attention_module()
     clone = copy.deepcopy(source)
-    weight = clone.input_linear.weight
-    if replace:
-        clone.input_linear.weight = nn.Parameter(weight.detach().clone(), requires_grad=False)
-        assert clone.input_linear.weight._version == weight._version
-    else:
-        weight.add_(0.0)
+    clone._prepared_parameter_sources()
+    _change_attention_weight(clone, change)
     with pytest.raises(RuntimeError, match="changed after|replaced after"):
         clone._check_call(torch.empty(2, 32), double_backward=False)
     with pytest.raises(RuntimeError, match="changed after|replaced after"):
         copy.deepcopy(clone)
     copy.deepcopy(source)
+
+
+@pytest.mark.compile
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("mutate", "packed parameters changed after preparation"),
+        ("storage", "calculation state, module structure or mode changed"),
+    ],
+)
+def test_compiled_calculation_validates_attention_sources_outside_graph(
+    monkeypatch, change, message
+):
+    from nvalchemi_models import compilation
+
+    class Calculation(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = _attention_module()
+            self.attention.save_qkv = True
+            self.attention.scale = 0.25
+            self.attention.head_dim = 4
+
+        def forward(self, batch):
+            layout = _AttentionLayout(batch["bias"], batch["unpack"], batch["pack"])
+            return self.attention(batch["tokens"], layout, double_backward=False)
+
+    def compile_graph(graph, **kwargs):
+        target = torch.ops.nvalchemi_pet.split_pet_attention.default
+        (attention,) = [node for node in graph.graph.nodes if node.target is target]
+        assert attention.args[-2] == []
+        assert attention.args[-1] is None
+        # The FX graph is inspected above. Skip the CUDA kernel when replaying on CPU.
+        return lambda *args: None
+
+    monkeypatch.setattr(compilation, "create_compiled_runner", compile_graph)
+    model = Calculation()
+    inputs = {
+        "tokens": torch.randn(2, 32),
+        "bias": torch.zeros(1, 1, 1, 2),
+        "unpack": torch.tensor([[0, 1]]),
+        "pack": torch.arange(2),
+    }
+    run = compilation.compile_calculation(model, inputs, fullgraph=True)
+    run(inputs)
+    _change_attention_weight(model.attention, change)
+    with pytest.raises(RuntimeError, match=message):
+        run(inputs)
+
+
+@pytest.mark.cuda
+@pytest.mark.compile
+@requires_backend
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("change", ["replace", "mutate", "storage", "storage-before-backward"])
+def test_compiled_attention_rejects_stale_sources(residual, change):
+    _require({"gemm": "fp16x3"})
+    source = FusedPETAttention.from_attention(_attention(384), gemm="fp16x3")
+    fused = copy.deepcopy(source)
+    layout = _AttentionLayout(
+        attention_bias=torch.zeros(1, 1, 1, 2, device="cuda"),
+        unpack_indices=torch.tensor([[0, 1]], device="cuda"),
+        pack_indices=torch.arange(2, device="cuda"),
+    )
+    tokens = torch.randn(2, 384, device="cuda", requires_grad=True)
+    edges = torch.randn_like(tokens[1:])
+
+    def forward(x):
+        if residual:
+            center, rows = fused.forward_residual(x, layout, edges, double_backward=False)
+            return torch.cat((center, rows))
+        return fused(x, layout, double_backward=False)
+
+    compiled = torch.compile(forward, backend="aot_eager", fullgraph=True)
+    output = compiled(tokens)
+    torch.testing.assert_close(output, forward(tokens))
+    torch.autograd.grad(output.sum(), tokens)
+
+    if change == "storage-before-backward":
+        output = compiled(tokens)
+        _change_attention_weight(fused, "storage")
+        with pytest.raises(RuntimeError, match="changed after preparation; rebuild it with"):
+            torch.autograd.grad(output.sum(), tokens)
+    else:
+        _change_attention_weight(fused, change)
+        with pytest.raises(RuntimeError, match="changed after preparation; rebuild it with"):
+            compiled(tokens)
 
 
 def test_attention_copy_retains_shared_plan_ownership(monkeypatch):

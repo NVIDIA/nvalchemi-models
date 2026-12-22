@@ -16,8 +16,9 @@ from torch import nn
 
 from nvalchemi_models._kernels.fastf32.validation import (
     ParameterBinding,
-    TensorGuard,
     is_compiler_visible_tracing,
+    packed_parameter_guard_inputs,
+    register_packed_parameter_guards,
 )
 from nvalchemi_models.models.pet._kernels.attention._backends import backend_for
 from nvalchemi_models.models.pet._kernels.attention._ops import (
@@ -42,7 +43,7 @@ class FusedPETAttention(nn.Module):
     Use :meth:`from_attention` to prepare and configure the module. The two
     linear layers keep their original names so state-dict keys stay the same.
     Copies share the packed weights. Parameter bindings detect replaced or
-    modified source weights and biases during eager calls and copying.
+    modified source weights and biases during eager calls, compiled calls, and copying.
 
     The module targets FP32 accuracy for inference, including first derivatives
     for forces and stress. Training, weight gradients, second derivatives,
@@ -136,7 +137,7 @@ class FusedPETAttention(nn.Module):
         converted.gemm = gemm
         converted.residual = residual
         converted._plans = prepare_dense_plans(*params, gemm=gemm)
-        converted._register_guard_sentinels()
+        converted._record_parameter_bindings()
         nn.Module.train(converted, False)
         return converted
 
@@ -148,15 +149,13 @@ class FusedPETAttention(nn.Module):
             self.output_linear.bias,
         ]
 
-    def _register_guard_sentinels(self) -> None:
+    def _record_parameter_bindings(self) -> None:
         """Save markers for detecting changes to the source weights and biases."""
         self._parameter_bindings = (
             ParameterBinding.capture(self.input_linear.weight, self.input_linear.bias),
             ParameterBinding.capture(self.output_linear.weight, self.output_linear.bias),
         )
-        for index, source in enumerate(self._guarded_sources()):
-            marker = TensorGuard.capture(f"attention source {index}", source).version_sentinel
-            self.register_buffer(f"_version_sentinel_{index}", marker, persistent=False)
+        self._guard_identities = register_packed_parameter_guards(self, self._guarded_sources())
 
     def _check_parameter_bindings(self) -> None:
         for binding, linear in zip(
@@ -169,16 +168,17 @@ class FusedPETAttention(nn.Module):
                 rebuild="rebuild it with from_attention()",
             )
 
-    def _guard_sentinels(self) -> list[torch.Tensor]:
-        return [
-            getattr(self, f"_version_sentinel_{index}")
-            for index in range(len(self._guarded_sources()))
-        ]
+    def _prepared_parameter_sources(self) -> list[torch.Tensor]:
+        self._check_parameter_bindings()
+        return self._guarded_sources()
+
+    def _parameter_guards(self) -> tuple[list[torch.Tensor], list[int] | None]:
+        return packed_parameter_guard_inputs(self, self._guarded_sources(), self._guard_identities)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> FusedPETAttention:
         """Copy the module, sharing its packed weights.
 
-        Register new version checks against the copy's weights and biases.
+        Register new parameter guards against the copy's weights and biases.
         """
         self._check_parameter_bindings()
         clone = type(self).__new__(type(self))
@@ -188,7 +188,7 @@ class FusedPETAttention(nn.Module):
         for key, value in self.__dict__.items():
             if key != "_plans":
                 clone.__dict__[key] = copy.deepcopy(value, memo)
-        clone._register_guard_sentinels()
+        clone._record_parameter_bindings()
         if self._plans >= 0:
             retain_dense_plans(self._plans)
             clone._plans = self._plans
@@ -262,8 +262,7 @@ class FusedPETAttention(nn.Module):
         self._check_call(tokens, double_backward)
         unpack = layout.unpack_indices
         bias = layout.attention_bias.reshape(unpack.shape)
-        guard_tensors = self._guarded_sources()
-        guard_sentinels = self._guard_sentinels()
+        guard_tensors, guard_identities = self._parameter_guards()
         out, _ = split_pet_attention(
             tokens.contiguous(),
             unpack.contiguous(),
@@ -274,7 +273,7 @@ class FusedPETAttention(nn.Module):
             self.scale,
             self.head_dim,
             guard_tensors,
-            guard_sentinels,
+            guard_identities,
         )
         # Outside the custom op so a compiled graph fuses it into the consumer.
         return out.masked_fill(slack_rows(unpack, layout.pack_indices), 0.0)
@@ -337,6 +336,7 @@ class FusedPETAttention(nn.Module):
             return attended[:atoms], residual + attended[atoms:]
         self._check_call(tokens, double_backward)
         unpack = layout.unpack_indices
+        guard_tensors, guard_identities = self._parameter_guards()
         center, rows, _ = split_pet_attention_residual(
             tokens.contiguous(),
             residual.contiguous(),
@@ -347,8 +347,8 @@ class FusedPETAttention(nn.Module):
             self.save_qkv,
             self.scale,
             self.head_dim,
-            self._guarded_sources(),
-            self._guard_sentinels(),
+            guard_tensors,
+            guard_identities,
         )
         return center, rows
 
