@@ -76,6 +76,7 @@ class MaceSession:
         self.device = torch.device(seed_request["device"])
         self.model: torch.nn.Module
         self.predictor: Any | None = None
+        self._optimized_execution: Any | None = None
         self.compiled: Any | None = None
         self.training_predictor: Any | None = None
         self.elements: tuple[int, ...]
@@ -129,7 +130,7 @@ class MaceSession:
             self.optimizer_state = None
 
     def _prepare_execution(self, seed_batch: dict[str, torch.Tensor | int]) -> None:
-        """Construct the selected native predictor or upstream execution wrapper.
+        """Prepare the native or upstream execution for subsequent points.
 
         Parameters
         ----------
@@ -154,6 +155,13 @@ class MaceSession:
                     )
                 except Exception as error:
                     raise _CompileFailed(str(error)) from error
+                return
+            if self.seed_request.get("variant") == "fastf32":
+                from nvalchemi_models.execution import prepare_execution
+
+                self._optimized_execution = prepare_execution(
+                    self.model, mode="optimized", state="specialized"
+                )
                 return
             self.predictor = self.model.make_predictor(
                 seed_batch,
@@ -181,6 +189,22 @@ class MaceSession:
             compatibility.__exit__(None, None, None)
             self._compatibility_context = None
             raise _CompileFailed(str(error)) from error
+
+    def _bind_optimized_predictor(self, batch: dict[str, torch.Tensor | int]) -> None:
+        """Bind a fresh predictor outside timing; system sizes are not interchangeable."""
+        from nvalchemi_models.runners import make_predictor
+
+        if self._optimized_execution is None:
+            raise RuntimeError("MACE optimized execution was not prepared")
+        self.predictor = make_predictor(
+            self._optimized_execution,
+            batch,
+            predictor_request(self.seed_request["mode"]),
+            compile_derivatives=True,
+        )
+        selected = self.predictor.report.selected_implementations
+        if not any("fastf32" in implementation.lower() for implementation in selected):
+            raise RuntimeError("MACE capacity did not select FastF32")
 
     def _build_batch(self, request: dict[str, Any]) -> dict[str, torch.Tensor | int]:
         """Materialize this point's geometry and directed neighbor batch.
@@ -323,7 +347,15 @@ class MaceSession:
             for name in ("implementation", "execution", "mode", "checkpoint_path", "device"):
                 if request[name] != self.seed_request[name]:
                     raise ValueError(f"MACE session point changes {name}")
+            if request.get("variant") != self.seed_request.get("variant"):
+                raise ValueError("MACE session point changes variant")
+            fastf32 = self.seed_request.get("variant") == "fastf32"
+            if fastf32:
+                # Release the prior point's GPU buffers before allocating the next batch.
+                self.predictor = None
             batch = self._build_batch(request)
+            if fastf32:
+                self._bind_optimized_predictor(batch)
             point_input = self._prepare_point_input(batch)
             self._restore()
             device = torch.device(request["device"])
@@ -444,6 +476,7 @@ class MaceSession:
         """Release retained wrappers and restore any scoped e3nn compatibility shim."""
         self._closed = True
         self.predictor = None
+        self._optimized_execution = None
         self.compiled = None
         self.training_predictor = None
         if self._compatibility_context is not None:
@@ -1181,6 +1214,12 @@ def _validate(request: dict[str, Any]) -> None:
         raise ValueError("MACE adapter execution is invalid")
     if request["mode"] not in {"E", "EF", "EFS", "training"}:
         raise ValueError("MACE adapter mode is invalid")
+    if request.get("variant") == "fastf32" and (
+        request["implementation"] != "native"
+        or request["mode"] != "EFS"
+        or request["execution"] != "compiled"
+    ):
+        raise ValueError("FastF32 capacity supports native MACE compiled EFS inference only")
     if (
         request["implementation"] == "upstream"
         and request["mode"] == "training"

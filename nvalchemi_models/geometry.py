@@ -442,6 +442,7 @@ def coo_geometry(
         validate_inputs=validate_inputs,
         single_system=False,
         edge_derivatives=False,
+        position_cell_stress=False,
     )
 
 
@@ -454,9 +455,12 @@ def _coo_geometry(
     validate_inputs: bool,
     single_system: bool,
     edge_derivatives: bool,
-    position_cell_stress: bool = False,
+    position_cell_stress: bool,
 ) -> tuple[dict[str, torch.Tensor], GeometryContext]:
-    """Share COO checks while allowing a private, proven inference geometry route."""
+    """Share COO checks while allowing a private, proven inference geometry route.
+
+    Prepared operations may reference this helper directly because it has no defaults.
+    """
     if forces or stress:
         require_derivative_grad_context()
     if mode not in {"positions", "independent_edges"}:

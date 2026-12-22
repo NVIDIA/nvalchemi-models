@@ -14,6 +14,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
+from ._protocol import FASTF32_MODELS
+
 _MODEL_STYLE = {
     "sevennet-omni-i8": ("SevenNet-Omni-I8", "*", "#3b3d7f"),
     "sevennet-omni-i12": ("SevenNet-Omni-I12", "h", "#22b8c7"),
@@ -281,12 +283,12 @@ def _require_capacity_row(row: dict[str, object]) -> None:
     if row.get("model") == _UMA_M_MODEL and row.get("mode") != "EFS":
         raise ValueError("UMA-M plot rows support EFS inference only")
     if row.get("variant") == "fastf32" and (
-        row.get("model") not in {_UMA_S_MODEL, _UMA_M_MODEL}
+        row.get("model") not in FASTF32_MODELS
         or row.get("implementation") != "native"
         or row.get("execution") != "compiled"
         or row.get("mode") != "EFS"
     ):
-        raise ValueError("FastF32 plot rows require compiled native UMA EFS")
+        raise ValueError("FastF32 plot rows require compiled native EFS for a supported model")
 
 
 def _model_styles(models: Iterable[str]) -> dict[str, tuple[str, str, str]]:
