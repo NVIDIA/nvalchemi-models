@@ -1,4 +1,4 @@
-CUTLASS CuTe DSL Ampere layout source attribution
+CUTLASS CuTe DSL source attributions
 
 Adapted source: examples/python/CuTeDSL/ampere/tensorop_gemm.py,
 TensorOpGemm._make_smem_layout_AB, CUTLASS release v4.4.2,
@@ -7,6 +7,15 @@ https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/
 
 The FastF32 adaptation separates the layout and swizzle and retains its tuned
 swizzle base of four. See nvalchemi_models/_kernels/fastf32/sm80/_layouts.py.
+
+Vendored source: examples/python/CuTeDSL/cute/hopper/kernel/dense_gemm/dense_gemm_persistent.py,
+HopperWgmmaGemmPersistentKernel, CUTLASS v4.8.0-11-g91843b71,
+commit 91843b71d90737e0a9b86f7d9df213cff5a3526f.
+https://github.com/NVIDIA/cutlass/blob/91843b71d90737e0a9b86f7d9df213cff5a3526f/examples/python/CuTeDSL/cute/hopper/kernel/dense_gemm/dense_gemm_persistent.py
+
+See nvalchemi_models/models/sevennet/_kernels/_dense_gemm_persistent.py for its
+local changes.
+
 The inherited BSD notice follows, with Python comment prefixes removed.
 
 Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
