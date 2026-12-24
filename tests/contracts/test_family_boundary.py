@@ -23,21 +23,19 @@ from tests._support.assertions import (
     assert_outputs_close,
     parameter_gradients,
 )
-from tests._support.families import AIMNET2, FAMILY_CASES, MACE, SEVENNET, UMA
+from tests._support.families import AIMNET2, MACE, SEVENNET, UMA
 from tests._support.family import FamilyCase, family_index_key, family_shift_key
 from tests._support.family_test_data import (
     THREE_SYSTEMS_WITH_EMPTY_MIDDLE,
     family_batch,
+    family_params,
 )
 
-_PUBLIC_BOUNDARY_CASES = tuple(
-    case
-    if case.capabilities.supports_cpu_construction
-    else pytest.param(case, marks=pytest.mark.cuda, id=case.name)
-    for case in FAMILY_CASES
-)
-_CPU_BOUNDARY_CASES = tuple(
-    case for case in FAMILY_CASES if case.capabilities.supports_cpu_construction
+# Every boundary test builds both shared runner conveniences.
+_PUBLIC_BOUNDARY_CASES = family_params("predictor", "training")
+_CPU_BOUNDARY_CASES = family_params("predictor", "training", cpu_only=True)
+_CPU_NEIGHBOR_BOUNDARY_CASES = family_params(
+    "predictor", "training", neighbor_inputs=True, cpu_only=True
 )
 
 
@@ -284,7 +282,7 @@ def _exercise_graph_boundary_training_dtype_parity(
 @pytest.mark.parametrize(
     "compile_derivatives", (False, True), ids=("derivatives-outside", "derivatives-compiled")
 )
-def test_graph_boundary_predictor_accepts_wide_mixed_indices_with_cpu_parity(
+def test_graph_boundary_predictor_accepts_long_range_mixed_indices_with_cpu_parity(
     family: FamilyCase,
     compile_derivatives: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -298,7 +296,7 @@ def test_graph_boundary_predictor_accepts_wide_mixed_indices_with_cpu_parity(
 
 
 @pytest.mark.parametrize("family", (SEVENNET, UMA), ids=lambda family: family.name)
-def test_graph_boundary_training_accepts_wide_mixed_indices_with_cpu_parity(
+def test_graph_boundary_training_accepts_long_range_mixed_indices_with_cpu_parity(
     family: FamilyCase,
     monkeypatch: pytest.MonkeyPatch,
     naive_sevennet_backend: None,
@@ -403,7 +401,7 @@ def _assert_boundary_rejects_wrapping_values(
             training_runner(invalid)
 
 
-@pytest.mark.parametrize("family", _CPU_BOUNDARY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize("family", _CPU_NEIGHBOR_BOUNDARY_CASES, ids=lambda family: family.name)
 def test_enabled_graph_diagnostics_reject_int64_values_that_wrap_on_cpu(
     family: FamilyCase,
     monkeypatch: pytest.MonkeyPatch,
@@ -416,7 +414,11 @@ def test_enabled_graph_diagnostics_reject_int64_values_that_wrap_on_cpu(
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("family", FAMILY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize(
+    "family",
+    family_params("predictor", "training", neighbor_inputs=True, mark_cuda=False),
+    ids=lambda family: family.name,
+)
 def test_enabled_graph_diagnostics_reject_int64_values_that_wrap_on_cuda(
     family: FamilyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -425,7 +427,7 @@ def test_enabled_graph_diagnostics_reject_int64_values_that_wrap_on_cuda(
     )
 
 
-def test_aimnet2_wide_padding_values_normalize_at_cpu_boundary(
+def test_aimnet2_long_range_padding_values_normalize_at_cpu_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: list[dict[str, torch.Tensor]] = []
@@ -468,26 +470,26 @@ def test_aimnet2_wide_padding_values_normalize_at_cpu_boundary(
     reference["neighbor_matrix_shifts"] = torch.zeros((6, 2, 3), dtype=torch.int32)
 
     wide = dict(reference)
-    wide_matrix = reference_matrix.to(torch.int64)
+    long_range_matrix = reference_matrix.to(torch.int64)
     int32 = torch.iinfo(torch.int32)
-    wide_matrix[0, 1] = int32.max
-    wide_matrix[1, 1] = int32.min
-    wide_matrix[2, 0] = int32.max
-    wide_matrix[2, 1] = int32.min
-    wide_matrix[3, 0] = int32.max
-    wide_matrix[3, 1] = int32.min
-    wide_matrix[4, 1] = int32.max
-    wide_matrix[5, 1] = int32.min
-    wide["neighbor_matrix"] = wide_matrix
+    long_range_matrix[0, 1] = int32.max
+    long_range_matrix[1, 1] = int32.min
+    long_range_matrix[2, 0] = int32.max
+    long_range_matrix[2, 1] = int32.min
+    long_range_matrix[3, 0] = int32.max
+    long_range_matrix[3, 1] = int32.min
+    long_range_matrix[4, 1] = int32.max
+    long_range_matrix[5, 1] = int32.min
+    wide["neighbor_matrix"] = long_range_matrix
     wide["batch_idx"] = reference["batch_idx"].to(torch.int64)
     wide["batch_ptr"] = reference["batch_ptr"].to(torch.int64)
-    original_wide_matrix = wide_matrix.clone()
+    original_long_range_matrix = long_range_matrix.clone()
 
     inference_request = PotentialRequest(("energy",))
     predictor = model.make_predictor(reference, inference_request, auto_convert_inputs=True)
     expected = predictor(reference)
     overflowing_padding = dict(wide)
-    overflowing_matrix = wide_matrix.clone()
+    overflowing_matrix = long_range_matrix.clone()
     overflowing_matrix[2, 0] = 2**32 + 1
     overflowing_padding["neighbor_matrix"] = overflowing_matrix
     with pytest.raises(ValueError, match="neighbor_matrix values are not representable"):
@@ -495,7 +497,7 @@ def test_aimnet2_wide_padding_values_normalize_at_cpu_boundary(
     assert_outputs_close(predictor(wide), expected)
 
     alternate_tails = dict(wide)
-    alternate_matrix = wide_matrix.clone()
+    alternate_matrix = long_range_matrix.clone()
     alternate_matrix[0, 1] = 1
     alternate_matrix[1, 1] = 0
     alternate_tails["neighbor_matrix"] = alternate_matrix
@@ -508,12 +510,12 @@ def test_aimnet2_wide_padding_values_normalize_at_cpu_boundary(
     assert captured[1]["batch_ptr"].dtype == torch.int32
     assert captured[2]["neighbor_matrix"][0, 1].item() == 1
     assert captured[2]["neighbor_matrix"][1, 1].item() == 0
-    torch.testing.assert_close(wide["neighbor_matrix"], original_wide_matrix)
+    torch.testing.assert_close(wide["neighbor_matrix"], original_long_range_matrix)
 
 
 @pytest.mark.cuda
 @pytest.mark.compile
-def test_aimnet2_wide_padding_values_and_ignored_tails_preserve_results_cuda() -> None:
+def test_aimnet2_long_range_padding_values_and_ignored_tails_preserve_results_cuda() -> None:
     family = AIMNET2
     device = torch.device("cuda")
     batch = family_batch(family, device, scenario=THREE_SYSTEMS_WITH_EMPTY_MIDDLE)
@@ -526,20 +528,20 @@ def test_aimnet2_wide_padding_values_and_ignored_tails_preserve_results_cuda() -
     reference["neighbor_matrix_shifts"] = torch.zeros((6, 2, 3), dtype=torch.int32, device=device)
 
     wide = dict(reference)
-    wide_matrix = reference_matrix.to(torch.int64)
+    long_range_matrix = reference_matrix.to(torch.int64)
     int32 = torch.iinfo(torch.int32)
-    wide_matrix[0, 1] = int32.max
-    wide_matrix[1, 1] = int32.min
-    wide_matrix[2, 0] = int32.max
-    wide_matrix[2, 1] = int32.min
-    wide_matrix[3, 0] = int32.max
-    wide_matrix[3, 1] = int32.min
-    wide_matrix[4, 1] = int32.max
-    wide_matrix[5, 1] = int32.min
-    wide["neighbor_matrix"] = wide_matrix
+    long_range_matrix[0, 1] = int32.max
+    long_range_matrix[1, 1] = int32.min
+    long_range_matrix[2, 0] = int32.max
+    long_range_matrix[2, 1] = int32.min
+    long_range_matrix[3, 0] = int32.max
+    long_range_matrix[3, 1] = int32.min
+    long_range_matrix[4, 1] = int32.max
+    long_range_matrix[5, 1] = int32.min
+    wide["neighbor_matrix"] = long_range_matrix
     wide["batch_idx"] = reference["batch_idx"].to(torch.int64)
     wide["batch_ptr"] = reference["batch_ptr"].to(torch.int64)
-    original_wide_matrix = wide_matrix.clone()
+    original_long_range_matrix = long_range_matrix.clone()
 
     model = family.make_model(device).eval()
     predictor = model.make_predictor(
@@ -550,7 +552,7 @@ def test_aimnet2_wide_padding_values_and_ignored_tails_preserve_results_cuda() -
     )
     expected = predictor(reference)
     overflowing_padding = dict(wide)
-    overflowing_matrix = wide_matrix.clone()
+    overflowing_matrix = long_range_matrix.clone()
     overflowing_matrix[2, 0] = 2**32 + 1
     overflowing_padding["neighbor_matrix"] = overflowing_matrix
     with pytest.raises(ValueError, match="neighbor_matrix values are not representable"):
@@ -558,7 +560,7 @@ def test_aimnet2_wide_padding_values_and_ignored_tails_preserve_results_cuda() -
     assert_outputs_close(predictor(wide), expected)
 
     alternate_tails = dict(wide)
-    alternate_matrix = wide_matrix.clone()
+    alternate_matrix = long_range_matrix.clone()
     alternate_matrix[0, 1] = 1
     alternate_matrix[1, 1] = 0
     alternate_tails["neighbor_matrix"] = alternate_matrix
@@ -574,7 +576,7 @@ def test_aimnet2_wide_padding_values_and_ignored_tails_preserve_results_cuda() -
     observed_training = training_runner(wide)
     assert_outputs_close(observed_training, expected_training)
     assert_gradients_close(parameter_gradients(model, observed_training), expected_gradients)
-    torch.testing.assert_close(wide["neighbor_matrix"], original_wide_matrix)
+    torch.testing.assert_close(wide["neighbor_matrix"], original_long_range_matrix)
 
 
 @pytest.mark.parametrize("family", _CPU_BOUNDARY_CASES, ids=lambda family: family.name)
@@ -651,7 +653,7 @@ def _oversized_atom_boundary_batch(family: FamilyCase) -> dict[str, torch.Tensor
     return batch
 
 
-@pytest.mark.parametrize("family", _CPU_BOUNDARY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize("family", _CPU_NEIGHBOR_BOUNDARY_CASES, ids=lambda family: family.name)
 def test_public_factories_reject_capacity_before_pointer_allocation(
     family: FamilyCase,
     monkeypatch: pytest.MonkeyPatch,

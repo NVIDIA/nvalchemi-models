@@ -9,8 +9,8 @@ import pytest
 import torch
 
 from nvalchemi_models.potentials import PotentialRequest
-from tests._support.families import FAMILY_CASES
 from tests._support.family import FamilyCase
+from tests._support.family_test_data import family_params
 from tests._support.scenarios import DERIVATIVE_VALUE_SCENARIO
 
 
@@ -64,7 +64,11 @@ def _energy_difference_reference(
 
 @pytest.mark.cuda
 @pytest.mark.compile
-@pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize(
+    "case",
+    family_params("predictor", neighbor_inputs=True, mark_cuda=False),
+    ids=lambda case: case.name,
+)
 def test_family_predictors_match_raw_energy_and_finite_difference_derivatives(
     case: FamilyCase,
 ) -> None:

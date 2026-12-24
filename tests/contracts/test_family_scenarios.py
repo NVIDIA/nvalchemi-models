@@ -55,9 +55,38 @@ _COMMON_EXPECTED_FIELDS = {
 
 @pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
 def test_family_case_capabilities_are_explicit(case) -> None:
-    assert case.capabilities.layout in {"coo", "matrix"}
+    assert case.capabilities.layout in {"coo", "matrix", "graph_free"}
     assert case.capabilities.geometry_modes
     assert isinstance(case.capabilities.supports_cpu_construction, bool)
+    assert set(case.capabilities.runner_factories) <= {"predictor", "training"}
+    assert case.capabilities.derivatives in {"autograd", "direct"}
+    graph_free_modes = {"positions_cell"}
+    if case.capabilities.layout == "graph_free":
+        assert set(case.capabilities.geometry_modes) <= graph_free_modes
+    else:
+        assert not set(case.capabilities.geometry_modes) & graph_free_modes
+
+
+@pytest.mark.parametrize(
+    "case",
+    tuple(case for case in FAMILY_CASES if case.capabilities.layout == "graph_free"),
+    ids=lambda case: case.name,
+)
+def test_graph_free_adapter_matches_literal_public_batch(case) -> None:
+    batch = case.encode(PERIODIC_THREE_SYSTEMS, torch.device("cpu"), "positions_cell")
+    _assert_tensor_fields(batch, _COMMON_EXPECTED_FIELDS)
+    _assert_tensor_fields(batch, {"pbc": (((True, True, True),) * 3, torch.bool)})
+    neighbor_fields = {
+        "edge_index",
+        "edge_shifts",
+        "edge_vectors",
+        "edge_distances",
+        "neighbor_matrix",
+        "neighbor_matrix_shifts",
+        "num_neighbors",
+    }
+    assert not batch.keys() & neighbor_fields
+    assert set(case.capabilities.conditioning) <= batch.keys()
 
 
 @pytest.mark.parametrize("case", (MACE, SEVENNET, UMA), ids=lambda case: case.name)

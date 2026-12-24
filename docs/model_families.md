@@ -17,6 +17,7 @@ weights retain the terms supplied with their upstream checkpoint.
 | `models.uma` | `UMAModel`, `UMAConfig` | COO `[2,E]` | Task; optional charge and spin |
 | `models.sevennet` | `SevenNetModel`, `SevenNetConfig` | COO `[2,E]` | Task for multimodal checkpoints |
 | `models.aimnet2` | `AIMNet2Model`, `AIMNet2Config` | Matrix `[N,K]` | Charge; spin for NSE |
+| `models.chi` | `ChiModel`, `ChiConfig` | None (graph-free: positions, cell and periodicity) | Preset; charge, spin and dataset index |
 
 The module paths above are relative to `nvalchemi_models`. Raw calls return
 float64 `atomic_energies [N]` and `energy [B,1]`. Shared runners add conservative
@@ -232,6 +233,19 @@ an NSE checkpoint entry. Consult the
 [base model card](https://huggingface.co/isayevlab/aimnet2-wb97m-d3) and the
 [upstream model guide](https://isayevlab.github.io/aimnetcentral/models/guide/)
 for model-specific sources, ensemble members, citations, and weight terms.
+
+## Chi
+
+Chi is a graph-free transformer potential: attention runs over atom lists that the model builds from positions, cell and
+periodicity, so it takes no neighbor list. Direct heads output energy, forces and stress; gradient heads differentiate the
+energy. The canonical execution runs on CPU and CUDA; the optimized execution runs on CUDA.
+
+A Chi checkpoint serves several presets, each a dataset and level of theory. Select one before evaluating with
+`model.select_preset(name)`; an unknown name raises `PresetError` listing the checkpoint's presets. A periodic structure needs
+a periodic preset (for example `omat-pbe`, `salex-pbe`, `oc20`, `oc22` or `r2scan-matpes`); the molecular presets
+(`omol`, `omol_base`, `omol_nodisp`) refuse periodic samples. Optional per-system inputs are `charge`, `spin` (public
+`2S`, as for UMA) and `dataset_index`; the selected preset sets the dataset index. Chi checkpoints are native files, loaded with
+`load_model`.
 
 ## Shared numerical references
 

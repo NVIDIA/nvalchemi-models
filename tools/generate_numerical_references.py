@@ -20,9 +20,9 @@ from typing import Any
 
 import torch
 
-from tests._support.families import FAMILY_CASES
 from tests._support.family_runtime import raw_energy_efs
 from tests._support.family_test_data import family_lifecycle_batches, lifecycle_index_variants
+from tests._support.seeded_lifecycle import LIFECYCLE_FAMILY_CASES as FAMILY_CASES
 from tests._support.seeded_references import (
     SEED,
     ReferenceFormatError,

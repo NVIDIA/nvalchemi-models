@@ -1,0 +1,5 @@
+# Tests moved out of the per-landing gates to the nightly (CHI_NIGHTLY=1 runs them). One node-id suffix per line (matched with endswith on
+# the pytest node id, parametrisation included). Each >= ~100 s, the same
+# behaviour is kept in the gate by a sibling parameter (see the comment on each group). Add a test here only with its measured time.
+# periodic tiles stale-table test: the 17,664-row teacher sequence (TR 138,
+ the held_smaller / held_larger parameters keep the same logic in the gate (30-43 s / 103 s)

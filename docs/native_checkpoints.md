@@ -70,11 +70,12 @@ intact. Coordinate application writes to the same explicit destination.
 
 ## Reconstruct an architecture
 
-The four built-in construction records live in public checkpoint modules:
+The five built-in construction records live in public checkpoint modules:
 
 | Module | Record |
 | --- | --- |
 | `nvalchemi_models.models.aimnet2.checkpoint` | `AIMNet2Construction` |
+| `nvalchemi_models.models.chi.checkpoint` | `ChiConstruction` |
 | `nvalchemi_models.models.mace.checkpoint` | `MACEConstruction` |
 | `nvalchemi_models.models.sevennet.checkpoint` | `SevenNetConstruction` |
 | `nvalchemi_models.models.uma.checkpoint` | `UMAConstruction` |

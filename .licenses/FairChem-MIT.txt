@@ -2,12 +2,25 @@ FairChem source attribution
 
 Portions of the UMA implementation are adapted from public FairChem releases:
 https://github.com/facebookresearch/fairchem
+Portions of the Chi implementation are adapted from the same releases, as listed below.
 
 fairchem_core-2.22.0, commit bb0a062a9a08d8b3ad3995aca5b9765e07804990:
   src/fairchem/core/models/uma/common/quaternion/quaternion_utils.py
   src/fairchem/core/models/uma/common/quaternion/wigner_d_custom_kernels.py
   Quaternion charts, blend window, smooth step, quaternion multiplication,
   and the quaternion-to-rotation expressions.
+  src/fairchem/core/models/allscaip/modules/input_block.py
+  src/fairchem/core/models/uma/nn/embedding.py
+  src/fairchem/core/models/escaip/utils/nn_utils.py
+  Chi: the atomic-number embedding initialisation, the node and charge / spin
+  linear layers, and the linear charge / spin embedding with spin 0 mapped to
+  -100, adapted by NVIDIA to per-atom charge and spin on the packed layout.
+  src/fairchem/core/models/escaip/utils/graph_utils.py
+  Chi: the strain displacement for gradient stress, adapted by NVIDIA to one
+  strain per sample on the packed layout.
+  src/fairchem/core/models/uma/nn/radial.py
+  Chi: the envelope call shape and masked return, with the polynomial replaced
+  locally by NVIDIA with a learnable envelope.
 
 fairchem_core-2.23.0, commit db9b17fc6eff8bd167fc2174fddc8f43bab34629:
   src/fairchem/core/models/uma/triton/kernels.py

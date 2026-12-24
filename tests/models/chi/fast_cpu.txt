@@ -1,0 +1,79 @@
+# The fast CPU selection of the chi family on nvalchemi-models: a CURATED fast set chosen by
+# what it covers. Every other chi test that is not `cuda` gets `slow` (the nightly selection). One node-id prefix per line, relative to
+# tests/models/chi/ (a file, a file::test, or a file::test[param]). Budget: <= ~15 min on 4 vCPU with their command, collection included.
+# public entry points: ChiSettings / ChiModel build, forward on the CPU reference (direct + gradient heads, stress), save / load round trip
+# through their codec, presets by name
+model/inputs/test_native_model.py
+# strict config + the construction record (what a checkpoint carries)
+model/api/test_strict_config.py
+model/api/test_construction_record.py
+model/geometry/test_list_builder_hook.py
+# the release file format: identity, code-name refusal, the iso_atom_refs table checks; presets; the isolated-atom lookup
+model/presets/test_release_format.py
+model/presets/test_presets.py
+model/presets/test_iso_atoms.py
+# the model needs no toolkit / transformers import
+# registry rows per arch, unknown GPU / no device, the DSL release check; the typed refusals: dsl_version_unsupported / arch_unsupported
+# at load, kernel package absent / broken, no silent fallback to canonical execution (the property the fast selection should cover)
+backends/cute/planning/test_registry.py
+backends/cute/runtime/test_dense_periodic_check.py
+backends/cute/runtime/test_release_no_silent_fallback.py
+# model build and the canonical call leave the process numerics alone
+model/api/test_inference_options.py
+model/api/test_class_weights_rule.py
+# two models of different configs (taper width, precision line) in one process: each computes what it computes alone
+model/network/test_two_models_one_process.py
+# the static release rules (CuTe only, the kernel package extractable)
+test_release_rules.py
+
+# the GPU architecture guard on a faked sm_120 (_arch_guard.py; CPU only)
+test_arch_guard.py
+# the registry finds the family in a fresh process; the 131,072-row release scope
+test_registration.py
+test_package_paths.py
+backends/cute/planning/test_rows_above_max.py
+
+# the canonical import closure: every entry point with the optimized packages blocked, bitwise the run with them present
+model/api/test_canonical_import_closure.py::test_canonical_execution_runs_with_the_optimized_packages_blocked[cpu]
+# the bf16w decoder linears' canonical arithmetic (emulate) on CPU, no kernel module imported
+model/layers/test_bf16w_canonical_emulate.py::test_canonical_bf16w_linears_run_the_emulate_arithmetic_on_cpu
+
+# moved to slow: each duplicates coverage kept above
+-model/inputs/test_native_model.py::test_reference_outputs_equal_the_packer_reference_and_spin_is_2s[True]
+-model/inputs/test_native_model.py::test_positions_only_calls_reuse_the_packed_structure
+-backends/cute/runtime/test_release_no_silent_fallback.py::test_capacity_retries_exhausted_carries_a_code
+-model/presets/test_iso_atoms.py::test_a_charge_or_element_miss_is_the_models
+# execution modes (canonical call, optimized binding) and the exact-capability backend registry, with the selection pinned to its pre-registry table
+test_execution_modes.py
+kernels/loader/test_backend_registry.py
+kernels/loader/test_selection_unchanged.py
+model/network/test_dataset_embedding_single_group.py
+model/api/test_shipped_runtime_options.py
+training/test_fused_norms.py
+training/test_fused_swiglu.py
+training/test_weight_gradient_route.py
+training/test_force_vjp.py
+training/test_cuda_graph_guard.py
+training/test_kernel_switches.py
+training/test_fused_image_lists.py
+training/test_fused_list_attention_fallbacks.py
+training/test_training_routes.py
+training/test_bf16_backbone.py
+# domain decomposition (s11): the seconds-class tests that spawn no ranks (27 s together at -n 24; the spawned-rank tests of the directory stay slow / nightly)
+backends/cute/domain_decomposition/test_save_mode_agreement.py
+backends/cute/domain_decomposition/test_fused_long_range_embedding_options.py
+backends/cute/domain_decomposition/test_key_staging.py
+backends/cute/domain_decomposition/test_force_model_cell.py
+backends/cute/domain_decomposition/test_predictor_scope.py
+backends/cute/domain_decomposition/test_scope_refusals.py
+backends/cute/domain_decomposition/test_rank_geometry.py
+backends/cute/domain_decomposition/test_atom_partition_and_halo_columns.py
+backends/cute/domain_decomposition/test_chunk_geometry.py
+kernels/loader/test_load_bundle.py
+kernels/loader/test_training_ops_arch_cover.py
+training/test_fused_head_gemm.py
+model/heads/test_six_term_matmul_hook.py
+# the MD cell fold's staging buffer (a new cell tensor per call is one re-bind, a changed value is used)
+backends/cute/packer/test_cell_fold_staging.py
+backends/cute/embedding/test_cs_row.py
+backends/cute/runtime/test_memory_eviction_retry.py

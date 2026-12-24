@@ -7,6 +7,46 @@ https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/
 
 The FastF32 adaptation separates the layout and swizzle and retains its tuned
 swizzle base of four. See nvalchemi_models/_kernels/fastf32/sm80/_layouts.py.
+CUTLASS CuTe DSL Ampere GEMM kernel source attribution
+
+Adapted source: examples/python/CuTeDSL/ampere/tensorop_gemm.py,
+TensorOpGemm.kernel, CUTLASS release v4.4.2, commit
+da5e086dab31d63815acafdac9a9c5893b1c69e2.
+https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/ampere/tensorop_gemm.py
+
+The SM80 layer GEMMs keep the kernel's shared-memory layouts, tiled copies and
+tiled-MMA partitioning and add their own k-split, fused epilogues and shape
+planners. See
+nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/
+(down_dispatch.py, down_mid_m_narrow_n.py, down_small_m.py, layer_fwd_prologue_rows.py,
+phase_gemm.py, phase_gemm_warp_k.py).
+
+CUTLASS CuTe DSL Blackwell persistent GEMM source attribution
+
+Adapted source: examples/python/CuTeDSL/blackwell/dense_gemm_persistent.py,
+PersistentDenseGemmKernel with _compute_stages and bmm, CUTLASS release v4.4.2,
+commit da5e086dab31d63815acafdac9a9c5893b1c69e2.
+https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/blackwell/dense_gemm_persistent.py
+
+The SM100 down-projection GEMM keeps the kernel class and adds a
+programmatic-dependent-launch option, a kernel-class hook and its launcher; its
+validity checks follow the check_* names of later CUTLASS releases. See
+nvalchemi_models/models/chi/_kernels/sm100/layer_gemm_forward/dense_down.py.
+
+CUTLASS CuTe DSL Blackwell persistent prefetch GEMM source attribution
+
+Adapted source:
+examples/python/CuTeDSL/blackwell/dense_gemm_persistent_prefetch.py,
+PersistentDenseGemmKernel.kernel, CUTLASS release v4.4.2, commit
+da5e086dab31d63815acafdac9a9c5893b1c69e2.
+https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/blackwell/dense_gemm_persistent_prefetch.py
+
+The SM100 backward down-projection GEMM keeps the kernel's TMA / tcgen05
+warp-specialised persistent-tile structure, takes a row subset and a second A
+source and adds a programmatic-dependent-launch trigger and its tile planner.
+See
+nvalchemi_models/models/chi/_kernels/sm100/layer_gemm_backward/layer_bwd_down_mid_m.py.
+
 The inherited BSD notice follows, with Python comment prefixes removed.
 
 Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

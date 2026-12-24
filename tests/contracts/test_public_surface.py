@@ -36,6 +36,13 @@ PUBLIC_MODULES = frozenset(
         "nvalchemi_models.models.aimnet2.config",
         "nvalchemi_models.models.aimnet2.model",
         "nvalchemi_models.models.aimnet2.checkpoint",
+        "nvalchemi_models.models.chi",
+        "nvalchemi_models.models.chi.config",
+        "nvalchemi_models.models.chi.model",
+        "nvalchemi_models.models.chi.checkpoint",
+        "nvalchemi_models.models.chi.spec",
+        "nvalchemi_models.models.chi.training",
+        "nvalchemi_models.models.chi.domain_decomposition",
         "nvalchemi_models.models.mace",
         "nvalchemi_models.models.mace.config",
         "nvalchemi_models.models.mace.model",
@@ -58,6 +65,8 @@ PUBLIC_MODULES = frozenset(
 MODEL_EXPORTS = (
     "AIMNet2Config",
     "AIMNet2Model",
+    "ChiConfig",
+    "ChiModel",
     "MACEConfig",
     "MACEModel",
     "NativeModel",
@@ -72,6 +81,7 @@ FAMILY_EXPORTS = {
     "mace": ("MACEConfig", "MACEModel", "make_spec"),
     "sevennet": ("SevenNetConfig", "SevenNetModel", "make_spec"),
     "uma": ("UMAConfig", "UMAMergeConditioning", "UMAModel", "make_spec"),
+    "chi": ("ChiConfig", "ChiModel", "make_spec"),
 }
 
 PUBLIC_COMPONENT_EXPORTS = {

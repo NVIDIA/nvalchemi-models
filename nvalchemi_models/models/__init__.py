@@ -6,6 +6,8 @@
 __all__ = (
     "AIMNet2Config",
     "AIMNet2Model",
+    "ChiConfig",
+    "ChiModel",
     "MACEConfig",
     "MACEModel",
     "NativeModel",
@@ -18,6 +20,8 @@ __all__ = (
 _EXPORT_MODULES = {
     "AIMNet2Config": "nvalchemi_models.models.aimnet2.config",
     "AIMNet2Model": "nvalchemi_models.models.aimnet2.model",
+    "ChiConfig": "nvalchemi_models.models.chi.config",
+    "ChiModel": "nvalchemi_models.models.chi.model",
     "MACEConfig": "nvalchemi_models.models.mace.config",
     "MACEModel": "nvalchemi_models.models.mace.model",
     "NativeModel": "nvalchemi_models.models.protocols",

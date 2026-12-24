@@ -1,0 +1,5 @@
+# chi GPU tests that MUST run on a GPU the release registry does not list (the sm_120 row): they check the typed refusal there.
+# Every other chi GPU test skips on such a GPU with a [requires-arch:...] reason (_arch_guard.py). Node-id prefixes, relative to
+# tests/models/chi/.
+backends/cute/runtime/test_release_no_silent_fallback.py::test_load_release_on_this_gpu_follows_its_registry_row
+backends/cute/runtime/test_release_no_silent_fallback.py::test_load_release_on_an_unlisted_gpu_is_arch_unsupported_at_load

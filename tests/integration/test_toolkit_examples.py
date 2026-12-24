@@ -42,9 +42,9 @@ from nvalchemi_models.specs import (
     StressFromEnergy,
     TensorSpec,
 )
-from tests._support.families import AIMNET2, FAMILY_CASES, MACE, SEVENNET, UMA
+from tests._support.families import AIMNET2, MACE, SEVENNET, UMA
 from tests._support.family import FamilyCase
-from tests._support.family_test_data import TWO_ATOM_PERIODIC
+from tests._support.family_test_data import TWO_ATOM_PERIODIC, family_params
 
 _WRAPPERS = {
     "aimnet2": AIMNet2Wrapper,
@@ -400,7 +400,11 @@ def _toy_data(
     return AtomicData(**values)
 
 
-@pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize(
+    "case",
+    family_params(neighbor_inputs=True, mark_cuda=False),
+    ids=lambda case: case.name,
+)
 def test_wrapper_matches_native_energy_force_stress_and_direct_outputs(case: FamilyCase) -> None:
     """Adapt actual family geometry and preserve each native output and derivative."""
     if not torch.cuda.is_available():

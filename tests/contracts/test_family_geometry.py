@@ -14,7 +14,7 @@ import torch
 from nvalchemi_models import runners as shared_runners
 from nvalchemi_models.geometry import coo_geometry, matrix_geometry
 from nvalchemi_models.potentials import PotentialRequest
-from tests._support.families import FAMILY_CASES, MACE, SEVENNET, UMA
+from tests._support.families import MACE, SEVENNET, UMA
 from tests._support.family_runtime import (
     assert_batch_unchanged,
     compare_outputs,
@@ -23,6 +23,7 @@ from tests._support.family_runtime import (
 )
 from tests._support.family_test_data import (
     family_batch,
+    family_params,
     float32_geometry_batch,
     float64_geometry_batch,
     mixed_geometry_batch,
@@ -60,9 +61,7 @@ _GEOMETRY_FIELDS = frozenset(
         "matrix_distances",
     }
 )
-_CPU_SUPPORTED_CASES = tuple(
-    case for case in FAMILY_CASES if case.capabilities.supports_cpu_construction
-)
+_CPU_SUPPORTED_CASES = family_params("predictor", "training", cpu_only=True)
 
 
 def _geometry_variants(
@@ -75,13 +74,13 @@ def _geometry_variants(
 
 
 def test_matrix_geometry_treats_out_of_range_neighbor_indices_as_padding() -> None:
-    wide_neighbors = torch.tensor([[2**32 + 1], [-(2**32)]], dtype=torch.int64)
+    long_range_neighbors = torch.tensor([[2**32 + 1], [-(2**32)]], dtype=torch.int64)
     batch = {
         "atomic_numbers": torch.ones(2, dtype=torch.int32),
         "batch_idx": torch.zeros(2, dtype=torch.int32),
         "batch_ptr": torch.tensor([0, 2], dtype=torch.int32),
         "positions": torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
-        "neighbor_matrix": wide_neighbors,
+        "neighbor_matrix": long_range_neighbors,
         "num_neighbors": torch.ones(2, dtype=torch.int32),
     }
 
@@ -89,7 +88,7 @@ def test_matrix_geometry_treats_out_of_range_neighbor_indices_as_padding() -> No
 
     torch.testing.assert_close(inputs["neighbor_matrix"], torch.full((2, 1), 2, dtype=torch.int64))
     torch.testing.assert_close(inputs["matrix_vectors"], torch.zeros((2, 1, 3)))
-    torch.testing.assert_close(batch["neighbor_matrix"], wide_neighbors)
+    torch.testing.assert_close(batch["neighbor_matrix"], long_range_neighbors)
     assert geometry._position_target is not None
     gradient = torch.autograd.grad(inputs["matrix_vectors"].sum(), geometry._position_target)[0]
     torch.testing.assert_close(gradient, torch.zeros_like(gradient))
@@ -366,7 +365,9 @@ def test_graph_training_normalizes_factory_geometry_on_cpu(
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize(
+    "case", family_params(autograd_derivatives=True, mark_cuda=False), ids=lambda case: case.name
+)
 def test_raw_geometry_normalizes_to_float32_with_cuda_gradient_parity(case) -> None:
     _check_raw_geometry_precision(case, torch.device("cuda"))
 
@@ -406,7 +407,9 @@ def test_geometry_rejects_nonfloating_fields_at_cpu_boundaries(
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize(
+    "case", family_params(autograd_derivatives=True, mark_cuda=False), ids=lambda case: case.name
+)
 def test_model_keeps_neural_state_float32_and_preflights_direct_casts(case) -> None:
     previous_dtype = torch.get_default_dtype()
     try:

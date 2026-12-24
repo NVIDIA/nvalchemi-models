@@ -33,8 +33,8 @@ from nvalchemi_models.execution import prepare_execution
 from nvalchemi_models.geometry import coo_geometry, matrix_geometry
 from nvalchemi_models.potentials import PotentialRequest
 from nvalchemi_models.specs import DirectOutput, ForcesFromEnergy, TensorSpec
-from tests._support.families import AIMNET2, FAMILY_CASES
-from tests._support.family_test_data import TWO_ATOM_PERIODIC
+from tests._support.families import AIMNET2
+from tests._support.family_test_data import TWO_ATOM_PERIODIC, family_params
 from tests.integration.test_toolkit_examples import (
     _TOY_MODEL_TYPES,
     _to_toolkit,
@@ -43,6 +43,11 @@ from tests.integration.test_toolkit_examples import (
 )
 
 REQUEST = PotentialRequest(("energy", "forces", "stress"))
+# Toolkit oracles adapt public neighbor inputs; graph-free families have none.
+_NEIGHBOR_FAMILY_CASES = family_params(neighbor_inputs=True, mark_cuda=False)
+_TRAINING_NEIGHBOR_FAMILY_CASES = family_params(
+    "training", neighbor_inputs=True, autograd_derivatives=True, mark_cuda=False
+)
 
 
 class _ChargedNative(_TOY_MODEL_TYPES["sevennet"]):
@@ -500,7 +505,7 @@ def _physics_toolkit_batch(case, tensors, physics_inputs):
     return toolkit_batch
 
 
-@pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize("case", _NEIGHBOR_FAMILY_CASES, ids=lambda case: case.name)
 def test_physics_oracle_batch_preserves_atom_field_levels(case):
     tensors = case.encode(TWO_ATOM_PERIODIC, torch.device("cpu"), "lattice_shifts")
     physics_inputs = prepare_physics_inputs(tensors)
@@ -518,7 +523,7 @@ def test_physics_oracle_batch_preserves_atom_field_levels(case):
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("case", FAMILY_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize("case", _TRAINING_NEIGHBOR_FAMILY_CASES, ids=lambda case: case.name)
 def test_actual_d3_all_families_compiled_training(case):
     """Qualify actual Toolkit/Ops D3 on COO and matrix native adaptations."""
     from nvalchemi.models.dftd3 import DFTD3ModelWrapper

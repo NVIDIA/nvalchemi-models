@@ -25,6 +25,11 @@ from tests._support.seeded_references import (
 
 _REFERENCE_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "numerical_references.json"
 _GEOMETRY_MODES = ("lattice_shifts", "edge_vectors")
+# Lifecycle references are keyed by neighbor-input geometry: every recorded
+# family has a lattice-shift encoding, and graph-free families have none.
+LIFECYCLE_FAMILY_CASES = tuple(
+    case for case in FAMILY_CASES if "lattice_shifts" in case.capabilities.geometry_modes
+)
 
 
 def _case_id(family: str, geometry_mode: str, scenario: str, variant: str = "base") -> str:
@@ -36,7 +41,7 @@ def _case_id(family: str, geometry_mode: str, scenario: str, variant: str = "bas
 def expected_lifecycle_case_ids() -> tuple[str, ...]:
     """Derive the complete generated fixture inventory from shared public cases."""
     expected: list[str] = []
-    for case in FAMILY_CASES:
+    for case in LIFECYCLE_FAMILY_CASES:
         for geometry_mode in _GEOMETRY_MODES:
             if geometry_mode not in case.capabilities.geometry_modes:
                 continue
@@ -74,7 +79,7 @@ def load_lifecycle_references() -> dict[str, Any]:
     return load_document(
         _REFERENCE_PATH,
         expected_case_ids=expected_lifecycle_case_ids(),
-        expected_families=[case.name for case in FAMILY_CASES],
+        expected_families=[case.name for case in LIFECYCLE_FAMILY_CASES],
     )
 
 

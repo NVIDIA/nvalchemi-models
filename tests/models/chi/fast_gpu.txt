@@ -1,0 +1,36 @@
+# The fast GPU selection of the chi family: a CURATED set
+# chosen by what it covers. Every other `cuda` chi test gets `slow` (the nightly selection). Node-id prefixes relative to tests/models/chi/.
+# ChiModel on the kernel path (the cuda cases of the public-surface test file)
+model/inputs/test_native_model.py
+# release runtime: eager + captured predict, output ownership, two runtimes in one process (switch scoping)
+backends/cute/runtime/test_release_output_ownership_gpu.py
+backends/cute/runtime/test_release_two_runtimes_gpu.py
+# the isolated-atom lookup and the path-1 class weights on a device
+backends/cute/runtime/test_iso_atoms_gpu.py
+backends/cute/runtime/test_path1_class_weights_gpu.py
+# the spatial sort on a device
+backends/cute/runtime/test_spatial_sort_gpu.py
+# a GPU without a registry row degrades to a typed refusal
+kernels/attention/test_unsupported_gpu_degrades.py
+training/test_double_backward_degrades.py
+# the training list-attention route: FusedListAttention + DoubleBackward against the reference, both precision classes
+training/test_fused_list_attention_route.py
+# the training image-list route: kernel-built lists equal the torch builder's, and a training step on either builder
+training/test_fused_image_lists_equivalence.py
+training/test_fused_image_lists.py
+# a CUDA-graph force backward with a frozen backbone
+training/test_force_vjp_graph_trainable_subset.py
+kernels/loader/test_selection_matches_runtime_gate.py
+# the typed refusal on a GPU outside the release registry (arch_any.txt): per PR on every GPU row, sm_120 included
+backends/cute/runtime/test_release_no_silent_fallback.py::test_load_release_on_this_gpu_follows_its_registry_row
+backends/cute/runtime/test_release_no_silent_fallback.py::test_load_release_on_an_unlisted_gpu_is_arch_unsupported_at_load
+# a fresh model's call runs no CuTe kernel; its optimized execution does
+test_execution_modes.py::test_fresh_cuda_model_runs_no_cute_kernel_until_prepared
+# the canonical import closure on CUDA: the blocked run (typed RuntimeError from the optimized mode) bitwise the run with the packages present
+model/api/test_canonical_import_closure.py::test_canonical_execution_runs_with_the_optimized_packages_blocked[cuda]
+# preset switching never double-rounds (fp32 masters untouched by an optimized base call; needs CHI_NATIVES)
+model/api/test_preset_switch_gpu.py::test_a_base_call_leaves_the_masters_and_a_later_adapter_preset_serves_the_fresh_weights
+kernels/attention/test_dispatcher_isolation_gpu.py
+# the periodic dense route's forces against the torch reference and a finite difference (A100 high-precision backward fix; needs a native checkpoint in CHI_TEST_V3_EXPORT)
+backends/cute/periodic_dense/test_tiles_forces_match_reference.py
+training/test_fused_head_gemm.py

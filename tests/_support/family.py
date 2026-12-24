@@ -18,19 +18,46 @@ class LogicalScenario(Protocol):
     name: str
 
 
-GeometryInputMode = Literal["lattice_shifts", "cartesian_shifts", "edge_vectors"]
+# ``positions_cell`` is the graph-free encoding: positions, per-system cells and
+# periodic flags with no neighbor input, for families that build their own
+# neighbor or image lists.
+GeometryInputMode = Literal["lattice_shifts", "cartesian_shifts", "edge_vectors", "positions_cell"]
+RunnerFactory = Literal["predictor", "training"]
 
 
 @dataclass(frozen=True)
 class FamilyCapabilities:
-    """Public input capabilities and CPU model-construction support."""
+    """Public input capabilities and CPU model-construction support.
 
-    layout: Literal["coo", "matrix"]
-    # CPU construction and boundary checks; operator execution is tested separately.
+    Attributes
+    ----------
+    layout : {"coo", "matrix", "graph_free"}
+        Neighbor input layout; ``graph_free`` families take no neighbor input.
+    supports_cpu_construction : bool
+        CPU construction and boundary checks; operator execution is tested
+        separately.
+    geometry_modes : tuple of GeometryInputMode
+        Public geometry encodings the family accepts.
+    conditioning : tuple of str
+        Conditioning inputs added by the family encoder.
+    extra_outputs : tuple of str
+        Direct outputs beyond energy returned by the output evaluator.
+    runner_factories : tuple of {"predictor", "training"}
+        Shared runner conveniences exposed by the model as ``make_predictor``
+        and ``make_training_runner``. An inference-only family omits
+        ``training``.
+    derivatives : {"autograd", "direct"}
+        Whether forces and stress come from autograd through the geometry
+        inputs or are direct model outputs with no input adjoints.
+    """
+
+    layout: Literal["coo", "matrix", "graph_free"]
     supports_cpu_construction: bool
     geometry_modes: tuple[GeometryInputMode, ...]
     conditioning: tuple[str, ...] = ()
     extra_outputs: tuple[str, ...] = ()
+    runner_factories: tuple[RunnerFactory, ...] = ("predictor", "training")
+    derivatives: Literal["autograd", "direct"] = "autograd"
 
 
 @dataclass(frozen=True)
@@ -80,6 +107,59 @@ class FamilyCase:
                 f"{self.name} output evaluator omitted capabilities: {sorted(missing)}"
             )
         return outputs
+
+
+def family_unsupported_reason(
+    case: FamilyCase,
+    *factories: RunnerFactory,
+    neighbor_inputs: bool = False,
+    autograd_derivatives: bool = False,
+) -> str | None:
+    """Return why a family's declared capabilities do not cover a shared test.
+
+    Parameters
+    ----------
+    case : FamilyCase
+        Family under test.
+    *factories : {"predictor", "training"}
+        Shared runner conveniences the test calls on the model.
+    neighbor_inputs : bool, default=False
+        Whether the test builds or edits public neighbor inputs.
+    autograd_derivatives : bool, default=False
+        Whether the test differentiates energy through the geometry inputs.
+
+    Returns
+    -------
+    str or None
+        The missing capability, or ``None`` when the family covers the test.
+    """
+    capabilities = case.capabilities
+    missing = sorted(set(factories) - set(capabilities.runner_factories))
+    if missing:
+        return f"{case.name}: no {' / '.join(missing)} runner"
+    if neighbor_inputs and capabilities.layout == "graph_free":
+        return f"{case.name}: graph-free, takes no neighbor inputs"
+    if autograd_derivatives and capabilities.derivatives != "autograd":
+        return f"{case.name}: {capabilities.derivatives} forces and stress, no autograd through the geometry"
+    return None
+
+
+def family_supports(
+    case: FamilyCase,
+    *factories: RunnerFactory,
+    neighbor_inputs: bool = False,
+    autograd_derivatives: bool = False,
+) -> bool:
+    """Return whether a family declares every capability a shared test needs."""
+    return (
+        family_unsupported_reason(
+            case,
+            *factories,
+            neighbor_inputs=neighbor_inputs,
+            autograd_derivatives=autograd_derivatives,
+        )
+        is None
+    )
 
 
 def family_index_key(case: FamilyCase) -> str:
@@ -143,6 +223,23 @@ def encode_coo_batch(
         batch["edge_distances"] = torch.linalg.vector_norm(vectors, dim=1)
     else:  # pragma: no cover - Literal plus capabilities make this unreachable.
         raise ValueError(f"unknown COO geometry input mode {geometry_mode!r}")
+    return batch
+
+
+def encode_graph_free_batch(
+    scenario: Any,
+    device: torch.device,
+    geometry_mode: GeometryInputMode,
+) -> dict[str, torch.Tensor]:
+    """Encode logical atoms, batching and periodic cells without neighbor inputs.
+
+    Every scenario cell is a periodic box, so each system is periodic along all
+    three axes. The scenario's edge literals are not encoded.
+    """
+    if geometry_mode != "positions_cell":
+        raise ValueError(f"graph-free inputs do not accept {geometry_mode!r} geometry")
+    batch = common_graph_tensors(scenario, device)
+    batch["pbc"] = torch.ones((batch["cell"].shape[0], 3), dtype=torch.bool, device=device)
     return batch
 
 

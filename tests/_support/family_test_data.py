@@ -5,9 +5,19 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
 import torch
 
-from tests._support.family import FamilyCase, GeometryInputMode, family_index_key
+from tests._support.families import FAMILY_CASES
+from tests._support.family import (
+    FamilyCase,
+    GeometryInputMode,
+    RunnerFactory,
+    family_index_key,
+    family_unsupported_reason,
+)
 from tests._support.scenarios import PERIODIC_THREE_SYSTEMS, GraphScenario
 
 TWO_ATOM_PERIODIC = GraphScenario(
@@ -57,11 +67,64 @@ def family_batch(
     case: FamilyCase,
     device: torch.device,
     *,
-    geometry_mode: GeometryInputMode = "lattice_shifts",
+    geometry_mode: GeometryInputMode | None = None,
     scenario: GraphScenario = TWO_ATOM_PERIODIC,
 ) -> dict[str, torch.Tensor]:
-    """Encode one named literal scenario through a family adapter."""
+    """Encode one named literal scenario through a family adapter.
+
+    An omitted ``geometry_mode`` selects the family's first declared mode.
+    """
+    if geometry_mode is None:
+        geometry_mode = case.capabilities.geometry_modes[0]
     return case.encode(scenario, device, geometry_mode)
+
+
+def family_params(
+    *factories: RunnerFactory,
+    neighbor_inputs: bool = False,
+    autograd_derivatives: bool = False,
+    cpu_only: bool = False,
+    mark_cuda: bool = True,
+) -> tuple[Any, ...]:
+    """Return every registered family as a parameter of one shared test.
+
+    A family whose declared capabilities do not cover the test stays in the
+    parameter list as a skipped ``pytest.param`` with the missing capability
+    as its reason, so its test id is reported, never dropped.
+
+    Parameters
+    ----------
+    *factories : {"predictor", "training"}
+        Shared runner conveniences the test calls on the model.
+    neighbor_inputs : bool, default=False
+        Whether the test builds or edits public neighbor inputs.
+    autograd_derivatives : bool, default=False
+        Whether the test differentiates energy through the geometry inputs.
+    cpu_only : bool, default=False
+        Keep only families constructible on CPU.
+    mark_cuda : bool, default=True
+        Mark families without CPU construction ``cuda``.
+
+    Returns
+    -------
+    tuple
+        Family cases or marked ``pytest.param`` entries.
+    """
+    params = []
+    for case in FAMILY_CASES:
+        if cpu_only and not case.capabilities.supports_cpu_construction:
+            continue
+        reason = family_unsupported_reason(
+            case,
+            *factories,
+            neighbor_inputs=neighbor_inputs,
+            autograd_derivatives=autograd_derivatives,
+        )
+        marks = [] if reason is None else [pytest.mark.skip(reason=reason)]
+        if mark_cuda and not case.capabilities.supports_cpu_construction:
+            marks.append(pytest.mark.cuda)
+        params.append(pytest.param(case, marks=marks, id=case.name) if marks else case)
+    return tuple(params)
 
 
 def _lifecycle_scenario(

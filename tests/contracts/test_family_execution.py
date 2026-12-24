@@ -21,14 +21,14 @@ from tests._support.family import FamilyCase, family_index_key, family_shift_key
 from tests._support.family_test_data import (
     THREE_SYSTEMS_WITH_EMPTY_MIDDLE,
     family_batch,
+    family_params,
 )
 
-_PUBLIC_BOUNDARY_CASES = tuple(
-    family
-    if family.capabilities.supports_cpu_construction
-    else pytest.param(family, marks=pytest.mark.cuda, id=family.name)
-    for family in FAMILY_CASES
-)
+_PUBLIC_BOUNDARY_CASES = family_params("predictor", "training")
+_TRAINING_BOUNDARY_CASES = family_params("training")
+_PREDICTOR_BOUNDARY_CASES = family_params("predictor")
+_DERIVATIVE_BOUNDARY_CASES = family_params("predictor", autograd_derivatives=True)
+_NEIGHBOR_BOUNDARY_CASES = family_params("predictor", neighbor_inputs=True)
 _ENERGY_INFERENCE_CASES = (
     pytest.param(AIMNET2, torch.device("cuda"), marks=pytest.mark.cuda, id="aimnet2"),
     pytest.param(MACE, torch.device("cuda"), marks=pytest.mark.cuda, id="mace"),
@@ -65,7 +65,7 @@ def _stub_compilation_with_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-@pytest.mark.parametrize("family", _PUBLIC_BOUNDARY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize("family", _TRAINING_BOUNDARY_CASES, ids=lambda family: family.name)
 def test_all_training_requests_reject_inference_mode(
     family: FamilyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -108,7 +108,7 @@ def test_energy_predictor_runs_inside_inference_mode(
     torch.testing.assert_close(outputs["energy"], expected)
 
 
-@pytest.mark.parametrize("family", _PUBLIC_BOUNDARY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize("family", _DERIVATIVE_BOUNDARY_CASES, ids=lambda family: family.name)
 @pytest.mark.parametrize("output_name", ("forces", "stress"))
 def test_all_families_reject_derivative_prediction_in_inference_mode(
     family: FamilyCase, output_name: str, monkeypatch: pytest.MonkeyPatch
@@ -174,7 +174,7 @@ def test_all_families_validate_typed_output_requests(family: FamilyCase) -> None
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("family", _PUBLIC_BOUNDARY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize("family", _PREDICTOR_BOUNDARY_CASES, ids=lambda family: family.name)
 @pytest.mark.parametrize("supply_batch_ptr", (True, False))
 @pytest.mark.parametrize("supply_num_systems", (True, False))
 def test_execution_batch_ptr_and_num_systems_are_optional(
@@ -229,7 +229,7 @@ def _assert_predictor_rejects(
         predictor(batch)
 
 
-@pytest.mark.parametrize("family", _PUBLIC_BOUNDARY_CASES, ids=lambda family: family.name)
+@pytest.mark.parametrize("family", _NEIGHBOR_BOUNDARY_CASES, ids=lambda family: family.name)
 def test_predictor_rejects_conflicting_geometry_and_stress_without_cell(
     family: FamilyCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2,7 +2,7 @@
   "schema": 1,
   "components": [
     {
-      "name": "CUTLASS Ampere shared-memory B layout",
+      "name": "CUTLASS CuTe DSL examples",
       "repository": "https://github.com/NVIDIA/cutlass",
       "release": "v4.4.2",
       "revision": "da5e086dab31d63815acafdac9a9c5893b1c69e2",
@@ -21,6 +21,47 @@
             "TensorOpGemm._make_smem_layout_AB row-major layout recipe"
           ],
           "adaptation": "Separate layout/swizzle return values and existing FastF32 swizzle base of four are preserved."
+        },
+        {
+          "path": "examples/python/CuTeDSL/ampere/tensorop_gemm.py",
+          "url": "https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/ampere/tensorop_gemm.py",
+          "git_blob_sha": "ad3fe0f0ba6a6976a158e799af3114b147b66962",
+          "local_files": [
+            "nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/down_mid_m_narrow_n.py",
+            "nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/phase_gemm.py",
+            "nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/down_dispatch.py",
+            "nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/layer_fwd_prologue_rows.py",
+            "nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/down_small_m.py",
+            "nvalchemi_models/models/chi/_kernels/sm80/layer_gemm_forward/phase_gemm_warp_k.py"
+          ],
+          "portions": [
+            "TensorOpGemm.kernel shared-memory layouts, tiled copies and tiled-MMA partitioning"
+          ],
+          "adaptation": "The SM80 layer GEMMs keep the kernel's shared-memory, copy and MMA setup and add their own k-split, fused epilogues and shape planners."
+        },
+        {
+          "path": "examples/python/CuTeDSL/blackwell/dense_gemm_persistent.py",
+          "url": "https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/blackwell/dense_gemm_persistent.py",
+          "git_blob_sha": "731624b24d626de3284499a7159a3991a2df07cd",
+          "local_files": [
+            "nvalchemi_models/models/chi/_kernels/sm100/layer_gemm_forward/dense_down.py"
+          ],
+          "portions": [
+            "PersistentDenseGemmKernel with _compute_stages and the bmm entry"
+          ],
+          "adaptation": "The SM100 down-projection GEMM keeps the kernel class and adds a programmatic-dependent-launch option, a kernel-class hook and its launcher; the validity checks follow the later check_* names."
+        },
+        {
+          "path": "examples/python/CuTeDSL/blackwell/dense_gemm_persistent_prefetch.py",
+          "url": "https://github.com/NVIDIA/cutlass/blob/da5e086dab31d63815acafdac9a9c5893b1c69e2/examples/python/CuTeDSL/blackwell/dense_gemm_persistent_prefetch.py",
+          "git_blob_sha": "1892a842cbd056d61e6c7d5f1be1283306a70c12",
+          "local_files": [
+            "nvalchemi_models/models/chi/_kernels/sm100/layer_gemm_backward/layer_bwd_down_mid_m.py"
+          ],
+          "portions": [
+            "PersistentDenseGemmKernel.kernel TMA / tcgen05 warp-specialised persistent-tile structure"
+          ],
+          "adaptation": "The SM100 backward down-projection GEMM takes a row subset and a second A source and adds a programmatic-dependent-launch trigger and its tile planner."
         }
       ]
     },
@@ -104,6 +145,79 @@
             "axis_angle_wigner_hybrid compact_l2 flatten/transpose format"
           ],
           "adaptation": "NVIDIA generalized the compact format to retained rows and additional degrees; the named generalized packing helper is not a public FairChem symbol."
+        }
+      ]
+    },
+    {
+      "name": "FairChem Chi charge / spin embedding, strain and envelope",
+      "repository": "https://github.com/facebookresearch/fairchem",
+      "release": "fairchem_core-2.22.0",
+      "revision": "bb0a062a9a08d8b3ad3995aca5b9765e07804990",
+      "license": "MIT",
+      "notice": ".licenses/FairChem-MIT.txt",
+      "copyright": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+      "upstream_files": [
+        {
+          "path": "src/fairchem/core/models/allscaip/modules/input_block.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/allscaip/modules/input_block.py",
+          "git_blob_sha": "c7b70488c9b2fe0aaf815184fd0fd4055a685c80",
+          "local_files": [
+            "nvalchemi_models/models/chi/_layers/_fairchem_charge_spin.py"
+          ],
+          "portions": [
+            "InputBlock atomic_embedding initialisation, uniform in [-0.001, 0.001]",
+            "InputBlock node_linear and charge_spin_linear on concatenated embeddings",
+            "InputBlock charge / spin block: charge and spin embeddings and charge_spin_linear on their concatenation"
+          ],
+          "adaptation": "Chi embeds charge and spin per atom on the packed (P, N) layout instead of per graph, with bias-free linear layers, an RMSNorm after each embedding and masking by atom_mask."
+        },
+        {
+          "path": "src/fairchem/core/models/uma/nn/embedding.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/uma/nn/embedding.py",
+          "git_blob_sha": "3f25be41fcd10dac81186115e3131fae92208fa4",
+          "local_files": [
+            "nvalchemi_models/models/chi/_layers/_fairchem_charge_spin.py"
+          ],
+          "portions": [
+            "ChgSpinEmbedding lin_emb: nn.Linear(1, embedding_size) charge / spin embedding with spin 0 mapped to -100"
+          ],
+          "adaptation": "Chi applies it to per-atom charge and spin on the packed (P, N) layout and maps spin 0 with torch.where instead of an in-place assignment."
+        },
+        {
+          "path": "src/fairchem/core/models/escaip/utils/nn_utils.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/escaip/utils/nn_utils.py",
+          "git_blob_sha": "7999628cc6d7c082f431698b80d3b6c03727dce5",
+          "local_files": [
+            "nvalchemi_models/models/chi/_layers/_fairchem_charge_spin.py"
+          ],
+          "portions": [
+            "get_linear: a Linear layer followed by its activation in an nn.Sequential"
+          ],
+          "adaptation": "Chi builds it without bias and without dropout for node_linear and charge_spin_linear."
+        },
+        {
+          "path": "src/fairchem/core/models/escaip/utils/graph_utils.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/escaip/utils/graph_utils.py",
+          "git_blob_sha": "36c849083464e66c42082f4def54c678314b0a82",
+          "local_files": [
+            "nvalchemi_models/models/chi/_geometry/_fairchem_cell_displacement.py"
+          ],
+          "portions": [
+            "get_displacement_and_cell: symmetric strain displacement applied to positions and cell for gradient stress"
+          ],
+          "adaptation": "Chi builds one strain leaf per sample on the packed (P, N) layout, gathers it per atom by sample_id, and the caller restores the original positions and cell."
+        },
+        {
+          "path": "src/fairchem/core/models/uma/nn/radial.py",
+          "url": "https://github.com/facebookresearch/fairchem/blob/bb0a062a9a08d8b3ad3995aca5b9765e07804990/src/fairchem/core/models/uma/nn/radial.py",
+          "git_blob_sha": "2e5dfcb3d4fbe80259ba80f0c207b75345d5a191",
+          "local_files": [
+            "nvalchemi_models/models/chi/_layers/_fairchem_envelope.py"
+          ],
+          "portions": [
+            "PolynomialEnvelope.forward signature and masked return for d_scaled >= 1"
+          ],
+          "adaptation": "Chi replaces the polynomial with the learnable (1 - x^alpha)^beta envelope and its softplus-clamped exponents; only the call shape is inherited."
         }
       ]
     }
